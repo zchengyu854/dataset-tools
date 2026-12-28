@@ -194,7 +194,8 @@ def lerobot_convert_cmd(
     if batch:
         batch_report = convert_lerobot_batch(path, output_root=output, config=cfg)
         render_batch_convert_report(batch_report, console=console)
-        if batch_report.fail_count > 0:
+        has_convert_error = any(r.error is not None for r in batch_report.rows)
+        if has_convert_error or (strict and batch_report.fail_count > 0):
             raise typer.Exit(code=1)
         return
 

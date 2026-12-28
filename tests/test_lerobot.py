@@ -502,3 +502,69 @@ def test_av1_libdav1d_lossless_remux_and_codec_normalization(tmp_path: Path) -> 
     assert report.verification is not None
     assert report.verification.overall_status == Severity.PASS
 
+
+def test_output_path_overlap_guard(tmp_path: Path) -> None:
+    """Reject output directories that equal, contain, or reside inside source_dir."""
+    src = _create_synthetic_v30_dataset(
+        tmp_path / "parent" / "src_ds", episode_lengths=[4, 4], video_keys=[]
+    )
+    cfg = ConvertConfig(overwrite=True)
+
+    for bad_dst in (src, src.parent, src / "nested_out"):
+        with pytest.raises(ValueError, match="non-destructive"):
+            convert_lerobot_dataset(src, bad_dst, cfg)
+
+    # Source dataset must remain completely intact
+    assert (src / "meta" / "info.json").is_file()
+
+
+def test_v30_omitted_video_path_populates_v21_template(tmp_path: Path) -> None:
+    """If v3.0 info.json omits video_path but has video features, v2.1 info.json sets template."""
+    src = _create_synthetic_v30_dataset(
+        tmp_path / "no_vpath_v3",
+        episode_lengths=[5, 5],
+        video_keys=["observation.images.top"],
+    )
+    info_path = src / "meta" / "info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    info["video_path"] = None
+    info_path.write_text(json.dumps(info, indent=2), encoding="utf-8")
+
+    dst = tmp_path / "no_vpath_v21"
+    report = convert_lerobot_dataset(src, dst, ConvertConfig(verify_all=True))
+    assert report.overall_status == Severity.PASS
+    dst_info = json.loads((dst / "meta" / "info.json").read_text(encoding="utf-8"))
+    assert (
+        dst_info["video_path"]
+        == "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4"
+    )
+
+
+def test_inspect_v21_malformed_jsonl_and_bad_template_returns_fail(tmp_path: Path) -> None:
+    """Malformed JSONL and invalid path templates yield structured FAIL reports without crashing."""
+    src = _create_synthetic_v30_dataset(
+        tmp_path / "ok_v3", episode_lengths=[5, 5], video_keys=[]
+    )
+    dst = tmp_path / "bad_v21"
+    convert_lerobot_dataset(src, dst, ConvertConfig(verify=False))
+
+    # Corrupt data_path template with unknown placeholder + corrupt tasks.jsonl
+    info_path = dst / "meta" / "info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    info["data_path"] = "data/{bad_placeholder}/episode_{episode_index:06d}.parquet"
+    info_path.write_text(json.dumps(info, indent=2), encoding="utf-8")
+    (dst / "meta" / "tasks.jsonl").write_text("{not-valid-json\n", encoding="utf-8")
+
+    rep1 = inspect_lerobot_dataset(dst)
+    assert rep1.overall_status == Severity.FAIL
+    codes1 = {f.code for f in rep1.findings}
+    assert "V21_INVALID_DATA_PATH_TEMPLATE" in codes1
+    assert "TASKS_FILE_INVALID" in codes1
+
+    # Also corrupt episodes.jsonl
+    (dst / "meta" / "episodes.jsonl").write_text("corrupted line\n", encoding="utf-8")
+    rep2 = inspect_lerobot_dataset(dst)
+    assert rep2.overall_status == Severity.FAIL
+    assert any(f.code == "EPISODES_FILE_INVALID" for f in rep2.findings)
+
+

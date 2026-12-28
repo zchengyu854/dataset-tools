@@ -306,54 +306,67 @@ def _remux_segments_linear(
             last_dts = -1
 
         pkt_idx = 0
-        for pkt in in_container.demux(in_stream):
-            if pkt.dts is None:
-                continue
+        try:
+            for pkt in in_container.demux(in_stream):
+                if pkt.dts is None:
+                    continue
 
-            while plan_pos < len(plans_sorted) and pkt_idx >= plans_sorted[plan_pos][2]:
+                while plan_pos < len(plans_sorted) and pkt_idx >= plans_sorted[plan_pos][2]:
+                    _close_current(plans_sorted[plan_pos][0], plans_sorted[plan_pos][3])
+                    plan_pos += 1
+
+                if plan_pos >= len(plans_sorted):
+                    break
+
+                spec, start_idx, end_idx, _warn = plans_sorted[plan_pos]
+                if start_idx <= pkt_idx < end_idx:
+                    if current_out is None:
+                        spec.dest_path.parent.mkdir(parents=True, exist_ok=True)
+                        current_out = av.open(str(spec.dest_path), mode="w")
+                        current_stream = current_out.add_stream_from_template(
+                            in_stream, opaque=True
+                        )
+                        dts_offset = pkt.dts
+                        pts_offset = pkt.pts if pkt.pts is not None else pkt.dts
+                        # Keep min(pts_offset, dts_offset) as common shift when B-frames exist
+                        # so pts >= dts is strictly preserved.
+                        common_offset = min(pts_offset, dts_offset)
+                        pts_offset = common_offset
+                        dts_offset = common_offset
+
+                    # Rebase timestamps cleanly to start near 0
+                    raw_dts = pkt.dts - (dts_offset or 0)
+                    if raw_dts <= last_dts:
+                        raw_dts = last_dts + 1
+                    raw_pts = (
+                        (pkt.pts - (pts_offset or 0))
+                        if pkt.pts is not None
+                        else raw_dts
+                    )
+                    raw_pts = max(raw_pts, raw_dts)
+
+                    pkt.stream = current_stream
+                    pkt.time_base = in_tb
+                    pkt.dts = raw_dts
+                    pkt.pts = raw_pts
+                    last_dts = raw_dts
+                    current_out.mux(pkt)
+                    written_frames += 1
+
+                pkt_idx += 1
+
+            if current_out is not None and plan_pos < len(plans_sorted):
                 _close_current(plans_sorted[plan_pos][0], plans_sorted[plan_pos][3])
-                plan_pos += 1
+        finally:
+            if current_out is not None:
+                current_out.close()
 
-            if plan_pos >= len(plans_sorted):
-                break
-
-            spec, start_idx, end_idx, _warn = plans_sorted[plan_pos]
-            if start_idx <= pkt_idx < end_idx:
-                if current_out is None:
-                    spec.dest_path.parent.mkdir(parents=True, exist_ok=True)
-                    current_out = av.open(str(spec.dest_path), mode="w")
-                    current_stream = current_out.add_stream_from_template(in_stream, opaque=True)
-                    dts_offset = pkt.dts
-                    pts_offset = pkt.pts if pkt.pts is not None else pkt.dts
-                    # Keep min(pts_offset, dts_offset) as common shift when B-frames exist
-                    # so pts >= dts is strictly preserved.
-                    common_offset = min(pts_offset, dts_offset)
-                    pts_offset = common_offset
-                    dts_offset = common_offset
-
-                # Rebase timestamps cleanly to start near 0
-                raw_dts = pkt.dts - (dts_offset or 0)
-                if raw_dts <= last_dts:
-                    raw_dts = last_dts + 1
-                raw_pts = (
-                    (pkt.pts - (pts_offset or 0))
-                    if pkt.pts is not None
-                    else raw_dts
-                )
-                raw_pts = max(raw_pts, raw_dts)
-
-                pkt.stream = current_stream
-                pkt.time_base = in_tb
-                pkt.dts = raw_dts
-                pkt.pts = raw_pts
-                last_dts = raw_dts
-                current_out.mux(pkt)
-                written_frames += 1
-
-            pkt_idx += 1
-
-        if current_out is not None and plan_pos < len(plans_sorted):
-            _close_current(plans_sorted[plan_pos][0], plans_sorted[plan_pos][3])
+    if len(results) != len(plans_sorted):
+        produced = {r.episode_index for r in results}
+        missing = [p[0].episode_index for p in plans_sorted if p[0].episode_index not in produced]
+        raise RuntimeError(
+            f"Failed to remux video packets for episode(s) {missing} from '{src}'"
+        )
 
     return results
 
@@ -471,66 +484,70 @@ def _reencode_segments_linear(
             written = 0
 
         decoded_idx = 0
-        for frame in in_container.decode(in_stream):
-            if spec_pos >= len(specs_sorted):
-                break
+        try:
+            for frame in in_container.decode(in_stream):
+                if spec_pos >= len(specs_sorted):
+                    break
 
-            pts_s = (
-                float(frame.pts * in_tb)
-                if frame.pts is not None
-                else decoded_idx * frame_period
-            )
-            decoded_idx += 1
+                pts_s = (
+                    float(frame.pts * in_tb)
+                    if frame.pts is not None
+                    else decoded_idx * frame_period
+                )
+                decoded_idx += 1
 
-            # Advance if current frame already passed current episode
-            while spec_pos < len(specs_sorted):
-                cur = specs_sorted[spec_pos]
-                if cur.expected_length is not None and out_container is not None:
-                    if written >= cur.expected_length:
+                # Advance if current frame already passed current episode
+                while spec_pos < len(specs_sorted):
+                    cur = specs_sorted[spec_pos]
+                    if cur.expected_length is not None and out_container is not None:
+                        if written >= cur.expected_length:
+                            _finish_episode(cur)
+                            spec_pos += 1
+                            continue
+                        break
+                    if pts_s >= cur.to_timestamp - 0.1 * frame_period and out_container is not None:
                         _finish_episode(cur)
                         spec_pos += 1
                         continue
+                    if pts_s < cur.from_timestamp - half_frame:
+                        break
                     break
-                if pts_s >= cur.to_timestamp - 0.1 * frame_period and out_container is not None:
+
+                if spec_pos >= len(specs_sorted):
+                    break
+
+                cur = specs_sorted[spec_pos]
+                if pts_s < cur.from_timestamp - half_frame:
+                    continue
+
+                if out_container is None:
+                    out_container, out_stream, out_tb = _open_encoder(
+                        cur.dest_path,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                        vcodec=vcodec,
+                        pix_fmt=pix_fmt,
+                        crf=crf,
+                        preset=preset,
+                    )
+
+                out_frame = frame.reformat(width=width, height=height, format=pix_fmt)
+                out_frame.pts = written * ticks_per_frame
+                out_frame.time_base = out_tb
+                for pkt in out_stream.encode(out_frame):
+                    out_container.mux(pkt)
+                written += 1
+
+                if cur.expected_length is not None and written >= cur.expected_length:
                     _finish_episode(cur)
                     spec_pos += 1
-                    continue
-                if pts_s < cur.from_timestamp - half_frame:
-                    break
-                break
 
-            if spec_pos >= len(specs_sorted):
-                break
-
-            cur = specs_sorted[spec_pos]
-            if pts_s < cur.from_timestamp - half_frame:
-                continue
-
-            if out_container is None:
-                out_container, out_stream, out_tb = _open_encoder(
-                    cur.dest_path,
-                    width=width,
-                    height=height,
-                    fps=fps,
-                    vcodec=vcodec,
-                    pix_fmt=pix_fmt,
-                    crf=crf,
-                    preset=preset,
-                )
-
-            out_frame = frame.reformat(width=width, height=height, format=pix_fmt)
-            out_frame.pts = written * ticks_per_frame
-            out_frame.time_base = out_tb
-            for pkt in out_stream.encode(out_frame):
-                out_container.mux(pkt)
-            written += 1
-
-            if cur.expected_length is not None and written >= cur.expected_length:
-                _finish_episode(cur)
-                spec_pos += 1
-
-        if out_container is not None and spec_pos < len(specs_sorted):
-            _finish_episode(specs_sorted[spec_pos])
+            if out_container is not None and spec_pos < len(specs_sorted):
+                _finish_episode(specs_sorted[spec_pos])
+        finally:
+            if out_container is not None:
+                out_container.close()
 
     if len(results) != len(specs_sorted):
         produced = {r.episode_index for r in results}

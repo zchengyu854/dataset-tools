@@ -123,7 +123,7 @@ def _inspect_v21(
     data_tpl = info.get("data_path") or V21_DATA_PATH_TEMPLATE
     video_tpl = info.get("video_path") or V21_VIDEO_PATH_TEMPLATE
 
-    # Check v2.1 info.json schema conventions
+    # Check v2.1 info.json schema conventions & safe template formatting
     if "data_files_size_in_mb" in info or "video_files_size_in_mb" in info:
         findings.append(
             Finding(
@@ -133,7 +133,11 @@ def _inspect_v21(
                 message="v2.1 的 meta/info.json 中仍残留 v3.0 专属字段 (data_files_size_in_mb / video_files_size_in_mb)",
             )
         )
-    if "{episode_index" not in str(data_tpl):
+    try:
+        if "{episode_index" not in str(data_tpl):
+            raise ValueError("missing {episode_index}")
+        str(data_tpl).format(episode_chunk=0, episode_index=0)
+    except (KeyError, ValueError, IndexError):
         findings.append(
             Finding(
                 code="V21_INVALID_DATA_PATH_TEMPLATE",
@@ -142,15 +146,22 @@ def _inspect_v21(
                 message=f"v2.1 data_path 模板不符合规范: {data_tpl}",
             )
         )
-    if video_keys and (not info.get("video_path") or "{episode_index" not in str(video_tpl)):
-        findings.append(
-            Finding(
-                code="V21_INVALID_VIDEO_PATH_TEMPLATE",
-                severity=Severity.FAIL,
-                category="meta",
-                message=f"v2.1 video_path 模板缺失或不符合规范: {info.get('video_path')}",
+        data_tpl = V21_DATA_PATH_TEMPLATE
+    if video_keys:
+        try:
+            if not info.get("video_path") or "{episode_index" not in str(video_tpl):
+                raise ValueError("missing video_path or {episode_index}")
+            str(video_tpl).format(episode_chunk=0, video_key=video_keys[0], episode_index=0)
+        except (KeyError, ValueError, IndexError):
+            findings.append(
+                Finding(
+                    code="V21_INVALID_VIDEO_PATH_TEMPLATE",
+                    severity=Severity.FAIL,
+                    category="meta",
+                    message=f"v2.1 video_path 模板缺失或不符合规范: {info.get('video_path')}",
+                )
             )
-        )
+            video_tpl = V21_VIDEO_PATH_TEMPLATE
 
     # 1. Tasks
     tasks_path = root / V21_TASKS_PATH
@@ -165,28 +176,39 @@ def _inspect_v21(
             )
         )
     else:
-        with jsonlines.open(tasks_path, mode="r") as reader:
-            for row in reader:
-                t_idx = int(row["task_index"])
-                if t_idx in tasks_map:
-                    findings.append(
-                        Finding(
-                            code="DUPLICATE_TASK_INDEX",
-                            severity=Severity.FAIL,
-                            category="meta",
-                            message=f"meta/tasks.jsonl 中存在重复的 task_index={t_idx}",
+        try:
+            with jsonlines.open(tasks_path, mode="r") as reader:
+                for row in reader:
+                    t_idx = int(row["task_index"])
+                    if t_idx in tasks_map:
+                        findings.append(
+                            Finding(
+                                code="DUPLICATE_TASK_INDEX",
+                                severity=Severity.FAIL,
+                                category="meta",
+                                message=f"meta/tasks.jsonl 中存在重复的 task_index={t_idx}",
+                            )
                         )
-                    )
-                tasks_map[t_idx] = str(row.get("task", ""))
-        if info.get("total_tasks") is not None and len(tasks_map) != int(info["total_tasks"]):
+                    tasks_map[t_idx] = str(row.get("task", ""))
+        except (OSError, jsonlines.InvalidLineError, KeyError, TypeError, ValueError) as exc:
             findings.append(
                 Finding(
-                    code="TOTAL_TASKS_MISMATCH",
-                    severity=Severity.WARN,
+                    code="TASKS_FILE_INVALID",
+                    severity=Severity.FAIL,
                     category="meta",
-                    message=f"tasks.jsonl 条数 ({len(tasks_map)}) != info.json total_tasks ({info['total_tasks']})",
+                    message=f"解析 {V21_TASKS_PATH} 失败: {exc}",
                 )
             )
+        else:
+            if info.get("total_tasks") is not None and len(tasks_map) != int(info["total_tasks"]):
+                findings.append(
+                    Finding(
+                        code="TOTAL_TASKS_MISMATCH",
+                        severity=Severity.WARN,
+                        category="meta",
+                        message=f"tasks.jsonl 条数 ({len(tasks_map)}) != info.json total_tasks ({info['total_tasks']})",
+                    )
+                )
 
     # 2. Episodes
     episodes_path = root / V21_EPISODES_PATH
@@ -202,9 +224,20 @@ def _inspect_v21(
         )
         return 0, 0, len(tasks_map), 0, [], []
 
-    with jsonlines.open(episodes_path, mode="r") as reader:
-        episodes = list(reader)
-    episodes.sort(key=lambda r: int(r["episode_index"]))
+    try:
+        with jsonlines.open(episodes_path, mode="r") as reader:
+            episodes = list(reader)
+        episodes.sort(key=lambda r: int(r["episode_index"]))
+    except (OSError, jsonlines.InvalidLineError, KeyError, TypeError, ValueError) as exc:
+        findings.append(
+            Finding(
+                code="EPISODES_FILE_INVALID",
+                severity=Severity.FAIL,
+                category="meta",
+                message=f"解析 {V21_EPISODES_PATH} 失败: {exc}",
+            )
+        )
+        return 0, 0, len(tasks_map), 0, [], []
 
     ep_indices = [int(r["episode_index"]) for r in episodes]
     if ep_indices != list(range(len(episodes))):
@@ -271,30 +304,43 @@ def _inspect_v21(
         )
     else:
         stats_by_ep: dict[int, dict[str, Any]] = {}
-        with jsonlines.open(stats_path, mode="r") as reader:
-            for row in reader:
-                stats_by_ep[int(row["episode_index"])] = row.get("stats") or {}
-        stats_coverage = sum(1 for ep_i in ep_indices if bool(stats_by_ep.get(ep_i)))
-        missing_rows = [ep_i for ep_i in ep_indices if ep_i not in stats_by_ep]
-        empty_rows = [ep_i for ep_i in ep_indices if ep_i in stats_by_ep and not stats_by_ep[ep_i]]
-        if missing_rows:
+        try:
+            with jsonlines.open(stats_path, mode="r") as reader:
+                for row in reader:
+                    stats_by_ep[int(row["episode_index"])] = row.get("stats") or {}
+        except (OSError, jsonlines.InvalidLineError, KeyError, TypeError, ValueError) as exc:
             findings.append(
                 Finding(
-                    code="EPISODES_STATS_INCOMPLETE",
+                    code="EPISODES_STATS_INVALID",
                     severity=Severity.FAIL,
                     category="stats",
-                    message=f"episodes_stats.jsonl 缺少 {len(missing_rows)} 条 episode 记录（如 {missing_rows[:5]}）",
+                    message=f"解析 {V21_EPISODES_STATS_PATH} 失败: {exc}",
                 )
             )
-        if empty_rows:
-            findings.append(
-                Finding(
-                    code="EPISODES_STATS_EMPTY",
-                    severity=Severity.WARN,
-                    category="stats",
-                    message=f"episodes_stats.jsonl 中有 {len(empty_rows)}/{total_episodes} 条 episode 的 stats 为空",
+        else:
+            stats_coverage = sum(1 for ep_i in ep_indices if bool(stats_by_ep.get(ep_i)))
+            missing_rows = [ep_i for ep_i in ep_indices if ep_i not in stats_by_ep]
+            empty_rows = [
+                ep_i for ep_i in ep_indices if ep_i in stats_by_ep and not stats_by_ep[ep_i]
+            ]
+            if missing_rows:
+                findings.append(
+                    Finding(
+                        code="EPISODES_STATS_INCOMPLETE",
+                        severity=Severity.FAIL,
+                        category="stats",
+                        message=f"episodes_stats.jsonl 缺少 {len(missing_rows)} 条 episode 记录（如 {missing_rows[:5]}）",
+                    )
                 )
-            )
+            if empty_rows:
+                findings.append(
+                    Finding(
+                        code="EPISODES_STATS_EMPTY",
+                        severity=Severity.WARN,
+                        category="stats",
+                        message=f"episodes_stats.jsonl 中有 {len(empty_rows)}/{total_episodes} 条 episode 的 stats 为空",
+                    )
+                )
 
     # 4. Fast file existence scan across ALL episodes
     missing_data_files: list[str] = []
@@ -305,11 +351,11 @@ def _inspect_v21(
     for ep in episodes:
         ep_idx = int(ep["episode_index"])
         ep_chunk = ep_idx // chunks_size
-        rel_data = data_tpl.format(episode_chunk=ep_chunk, episode_index=ep_idx)
+        rel_data = str(data_tpl).format(episode_chunk=ep_chunk, episode_index=ep_idx)
         if not (root / rel_data).is_file():
             missing_data_files.append(rel_data)
         for vk in video_keys:
-            rel_vid = video_tpl.format(
+            rel_vid = str(video_tpl).format(
                 episode_chunk=ep_chunk, video_key=vk, episode_index=ep_idx
             )
             if not (root / rel_vid).is_file():

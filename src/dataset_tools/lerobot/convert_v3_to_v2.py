@@ -501,7 +501,7 @@ def _build_v21_info(
 
     out["codebase_version"] = LEROBOT_V21
     out["data_path"] = V21_DATA_PATH_TEMPLATE
-    if out.get("video_path") is not None and len(video_keys) > 0:
+    if len(video_keys) > 0:
         out["video_path"] = V21_VIDEO_PATH_TEMPLATE
     else:
         out["video_path"] = None
@@ -565,8 +565,11 @@ def convert_v30_to_v21(
         if output_dir is not None
         else (src.parent / f"{src.name}_{LEROBOT_V21}").resolve()
     )
-    if dst == src:
-        raise ValueError("Output directory cannot be identical to source directory (non-destructive mode)")
+    if dst == src or dst.is_relative_to(src) or src.is_relative_to(dst):
+        raise ValueError(
+            f"Output directory ({dst}) cannot equal, contain, or be inside "
+            f"source directory ({src}) in non-destructive mode"
+        )
     if dst.exists() and not cfg.overwrite:
         raise FileExistsError(
             f"Output directory already exists: {dst} (pass --overwrite to replace)"
