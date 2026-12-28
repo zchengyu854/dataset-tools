@@ -1,4 +1,4 @@
-"""Self-contained interactive HTML report renderer with embedded stereo QA images."""
+"""Self-contained interactive HTML report renderer with lightweight JPEG-encoded inline images."""
 
 from __future__ import annotations
 
@@ -6,18 +6,37 @@ import base64
 import html
 from pathlib import Path
 
+import cv2
+
 from dataset_tools.models import AuditReport, Severity
 from dataset_tools.reporting.terminal import format_bytes
 
 
-def _b64_image(path_str: str | None) -> str | None:
+def encode_image_data_uri(
+    path_str: str | None,
+    max_width: int = 2048,
+    jpeg_quality: int = 90,
+) -> str | None:
+    """Encode an image on disk as a compact JPEG data URI for fast browser rendering."""
     if not path_str:
         return None
     p = Path(path_str)
     if not p.exists():
         return None
-    data = base64.b64encode(p.read_bytes()).decode("ascii")
-    return f"data:image/png;base64,{data}"
+    img = cv2.imread(str(p))
+    if img is None:
+        data = base64.b64encode(p.read_bytes()).decode("ascii")
+        return f"data:image/png;base64,{data}"
+    h, w = img.shape[:2]
+    if max_width > 0 and w > max_width:
+        scale = max_width / float(w)
+        img = cv2.resize(img, (max_width, max(1, round(h * scale))), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality])
+    if not ok:
+        data = base64.b64encode(p.read_bytes()).decode("ascii")
+        return f"data:image/png;base64,{data}"
+    data = base64.b64encode(buf.tobytes()).decode("ascii")
+    return f"data:image/jpeg;base64,{data}"
 
 
 def _esc(val: object) -> str:
@@ -192,11 +211,11 @@ def render_html_report(report: AuditReport, out_path: Path) -> Path:
         else '<div class="callout warn">无可用时间戳数据。</div>'
     )
 
-    # 5. Stereo QA Visual Section
-    raw_b64 = _b64_image(qa.raw_image_path) if qa else None
-    r0_b64 = _b64_image(qa.rect_alpha0_path) if qa else None
-    r1_b64 = _b64_image(qa.rect_alpha1_path) if qa else None
-    rm_b64 = _b64_image(qa.rect_matches_path) if qa else None
+    # 5. Stereo QA Visual Section (each image encoded ONCE as compact JPEG; lossless PNGs remain on disk)
+    raw_uri = encode_image_data_uri(qa.raw_image_path) if qa else None
+    r0_uri = encode_image_data_uri(qa.rect_alpha0_path) if qa else None
+    r1_uri = encode_image_data_uri(qa.rect_alpha1_path) if qa else None
+    rm_uri = encode_image_data_uri(qa.rect_matches_path) if qa else None
 
     qa_metrics_html = ""
     if qa and qa.metrics_alpha0:
@@ -214,36 +233,31 @@ def render_html_report(report: AuditReport, out_path: Path) -> Path:
           <div class="kv"><span>帧质量</span><strong>Laplacian {_esc(qa.blur_score)}</strong><small>平均亮度 {_esc(qa.mean_brightness)}</small></div>
         </div>"""
 
-    visual_blocks = []
-    if raw_b64:
-        visual_blocks.append(
-            f'<div class="vis-pane active" data-view="compare">'
-            f'<div class="vis-label">原图双目（带水平辅助线）</div>'
-            f'<img src="{raw_b64}" alt="Raw stereo pair" />'
-            + (
-                f'<div class="vis-label" style="margin-top:14px;">校正图双目 alpha=0（带水平辅助线 — 检查直线变直、左右同行、视差方向正）</div>'
-                f'<img src="{r0_b64}" alt="Rectified alpha=0" />'
-                if r0_b64
-                else ""
-            )
-            + "</div>"
+    # Build single-copy image cards toggled via CSS classes (compare shows raw + rect0 together)
+    visual_cards = []
+    if raw_uri:
+        visual_cards.append(
+            f'<div class="vis-card" data-modes="compare raw">'
+            f'<div class="vis-label">原图双目（带水平辅助线） · <a href="raw_pair.png" target="_blank">打开无损原图 PNG</a></div>'
+            f'<img src="{raw_uri}" alt="Raw stereo pair" /></div>'
         )
-        visual_blocks.append(
-            f'<div class="vis-pane" data-view="raw"><img src="{raw_b64}" alt="Raw stereo pair" /></div>'
+    if r0_uri:
+        visual_cards.append(
+            f'<div class="vis-card" data-modes="compare rect0">'
+            f'<div class="vis-label">校正图双目 alpha=0 裁黑边（检查直线变直、左右同行、视差方向正） · <a href="rect_alpha0.png" target="_blank">打开无损 PNG</a></div>'
+            f'<img src="{r0_uri}" alt="Rectified alpha=0" /></div>'
         )
-    if r0_b64:
-        visual_blocks.append(
-            f'<div class="vis-pane" data-view="rect0"><img src="{r0_b64}" alt="Rectified alpha=0" /></div>'
+    if r1_uri:
+        visual_cards.append(
+            f'<div class="vis-card hidden" data-modes="rect1">'
+            f'<div class="vis-label">校正图双目 alpha=1 全视野 · <a href="rect_alpha1.png" target="_blank">打开无损 PNG</a></div>'
+            f'<img src="{r1_uri}" alt="Rectified alpha=1" /></div>'
         )
-    if r1_b64:
-        visual_blocks.append(
-            f'<div class="vis-pane" data-view="rect1"><img src="{r1_b64}" alt="Rectified alpha=1" /></div>'
-        )
-    if rm_b64:
-        visual_blocks.append(
-            f'<div class="vis-pane" data-view="matches">'
-            f'<div class="vis-label">稀疏特征匹配叠加：绿=正视差且 |Δy|≤2px，橙=正视差但 |Δy|&gt;2px，红=负视差</div>'
-            f'<img src="{rm_b64}" alt="Rectified matches" /></div>'
+    if rm_uri:
+        visual_cards.append(
+            f'<div class="vis-card hidden" data-modes="matches">'
+            f'<div class="vis-label">稀疏特征匹配叠加（绿=正视差且 |Δy|≤2px，橙=正视差但 |Δy|&gt;2px，红=负视差） · <a href="rect_matches.png" target="_blank">打开无损 PNG</a></div>'
+            f'<img src="{rm_uri}" alt="Rectified matches" /></div>'
         )
 
     qa_notes_html = (
@@ -253,14 +267,14 @@ def render_html_report(report: AuditReport, out_path: Path) -> Path:
     )
 
     tabs = []
-    if raw_b64:
+    if raw_uri:
         tabs.append('<button class="tab active" onclick="showView(\'compare\', this)">上下对照（原图 vs 校正图）</button>')
-        tabs.append('<button class="tab" onclick="showView(\'raw\', this)">原图 Raw</button>')
-    if r0_b64:
-        tabs.append('<button class="tab" onclick="showView(\'rect0\', this)">校正图 alpha=0（裁黑边）</button>')
-    if r1_b64:
+        tabs.append('<button class="tab" onclick="showView(\'raw\', this)">仅看原图 Raw</button>')
+    if r0_uri:
+        tabs.append('<button class="tab" onclick="showView(\'rect0\', this)">仅看校正图 alpha=0（裁黑边）</button>')
+    if r1_uri:
         tabs.append('<button class="tab" onclick="showView(\'rect1\', this)">校正图 alpha=1（全视野）</button>')
-    if rm_b64:
+    if rm_uri:
         tabs.append('<button class="tab" onclick="showView(\'matches\', this)">特征匹配叠加（|Δy| &amp; 正视差）</button>')
 
     visual_section = (
@@ -269,9 +283,9 @@ def render_html_report(report: AuditReport, out_path: Path) -> Path:
         {diag_html}
         {qa_notes_html}
         <div class="tabs">{''.join(tabs)}</div>
-        <div class="vis-container">{''.join(visual_blocks)}</div>
+        <div class="vis-container">{''.join(visual_cards)}</div>
         """
-        if visual_blocks
+        if visual_cards
         else f"{qa_notes_html}<div class='callout warn'>未生成可视化样本图。</div>"
     )
 
@@ -295,6 +309,8 @@ def render_html_report(report: AuditReport, out_path: Path) -> Path:
   main {{ max-width: 1360px; margin: 0 auto; padding: 24px; display: grid; gap: 20px; }}
   section {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 20px; }}
   section h2 {{ margin: 0 0 14px 0; font-size: 17px; color: var(--accent); border-bottom: 1px solid var(--border); padding-bottom: 8px; }}
+  a {{ color: #7dd3fc; text-decoration: none; }}
+  a:hover {{ text-decoration: underline; }}
   .pill {{ display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; letter-spacing: 0.4px; }}
   .pill.pass {{ background: rgba(34,197,94,0.18); color: #4ade80; border: 1px solid rgba(34,197,94,0.4); }}
   .pill.warn {{ background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.4); }}
@@ -319,9 +335,9 @@ def render_html_report(report: AuditReport, out_path: Path) -> Path:
   .tab {{ background: #0f172a; color: var(--text); border: 1px solid var(--border); padding: 7px 14px; border-radius: 6px; cursor: pointer; font-size: 13px; }}
   .tab:hover {{ border-color: var(--accent); }}
   .tab.active {{ background: rgba(56,189,248,0.18); border-color: var(--accent); color: #7dd3fc; font-weight: 600; }}
-  .vis-pane {{ display: none; }}
-  .vis-pane.active {{ display: block; }}
-  .vis-pane img {{ width: 100%; height: auto; border-radius: 6px; border: 1px solid var(--border); display: block; }}
+  .vis-container {{ display: grid; gap: 16px; }}
+  .vis-card.hidden {{ display: none; }}
+  .vis-card img {{ width: 100%; height: auto; border-radius: 6px; border: 1px solid var(--border); display: block; }}
   .vis-label {{ font-size: 13px; color: var(--muted); margin-bottom: 6px; }}
 </style>
 </head>
@@ -369,8 +385,9 @@ def render_html_report(report: AuditReport, out_path: Path) -> Path:
 </main>
 <script>
 function showView(viewName, btn) {{
-  document.querySelectorAll('.vis-pane').forEach(el => {{
-    el.classList.toggle('active', el.getAttribute('data-view') === viewName);
+  document.querySelectorAll('.vis-card').forEach(el => {{
+    const modes = (el.getAttribute('data-modes') || '').split(' ');
+    el.classList.toggle('hidden', !modes.includes(viewName));
   }});
   document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
   if (btn) btn.classList.add('active');

@@ -153,6 +153,10 @@ def _to_batch_row(report: AuditReport, batch_out_dir: Path) -> BatchSummaryRow:
         except ValueError:
             rel_html = str(Path(report.output_dir) / "report.html")
 
+    preview_path = None
+    if qa:
+        preview_path = qa.rect_matches_path or qa.rect_alpha0_path or qa.raw_image_path
+
     warn_fail = [f.code for f in report.findings if f.severity != Severity.PASS]
     return BatchSummaryRow(
         dataset_name=report.dataset_name,
@@ -174,6 +178,7 @@ def _to_batch_row(report: AuditReport, batch_out_dir: Path) -> BatchSummaryRow:
         epipolar_median_px=epi_med,
         positive_disparity_ratio=pos_disp,
         report_html_rel=rel_html,
+        preview_image_path=preview_path,
         findings_summary=", ".join(warn_fail[:4]) if warn_fail else "OK",
     )
 

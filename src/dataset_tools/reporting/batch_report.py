@@ -1,4 +1,4 @@
-"""Batch audit summary renderers: summary.json, summary.csv, and filterable index.html."""
+"""Batch audit summary renderers: summary.json, summary.csv, and filterable index.html with thumbnails."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import html
 from pathlib import Path
 
 from dataset_tools.models import BatchAuditReport, Severity
+from dataset_tools.reporting.html_report import encode_image_data_uri
 
 
 def _esc(val: object) -> str:
@@ -14,7 +15,7 @@ def _esc(val: object) -> str:
 
 
 def render_batch_reports(batch: BatchAuditReport, out_dir: Path) -> None:
-    """Write summary.json, summary.csv, and interactive index.html into out_dir."""
+    """Write summary.json, summary.csv, and interactive index.html with inline preview thumbnails."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. summary.json
@@ -51,7 +52,7 @@ def render_batch_reports(batch: BatchAuditReport, out_dir: Path) -> None:
             d["status"] = row.status.value
             writer.writerow({k: d.get(k) for k in fieldnames})
 
-    # 3. index.html
+    # 3. index.html with inline preview thumbnails
     rows_html = []
     for r in batch.rows:
         sev_cls = {Severity.PASS: "pass", Severity.WARN: "warn", Severity.FAIL: "fail"}[r.status]
@@ -63,14 +64,25 @@ def render_batch_reports(batch: BatchAuditReport, out_dir: Path) -> None:
             if r.positive_disparity_ratio is not None
             else "-"
         )
-        link = (
-            f'<a href="{_esc(r.report_html_rel)}">{_esc(r.dataset_name)}</a>'
+        href = _esc(r.report_html_rel)
+        thumb_uri = encode_image_data_uri(r.preview_image_path, max_width=420, jpeg_quality=82)
+        if thumb_uri and r.report_html_rel:
+            thumb_cell = f'<a href="{href}" title="点击查看原图/校正图完整报告"><img class="thumb" src="{thumb_uri}" alt="{_esc(r.dataset_name)}" /></a>'
+        elif thumb_uri:
+            thumb_cell = f'<img class="thumb" src="{thumb_uri}" alt="{_esc(r.dataset_name)}" />'
+        else:
+            thumb_cell = '<span style="color:#64748b;">无样本图</span>'
+
+        name_cell = (
+            f'<a href="{href}">{_esc(r.dataset_name)}</a><br/>'
+            f'<a class="detail-btn" href="{href}">查看图文详情 →</a>'
             if r.report_html_rel
             else _esc(r.dataset_name)
         )
         rows_html.append(
             f'<tr data-status="{r.status.value}">'
-            f"<td>{link}</td>"
+            f"<td>{name_cell}</td>"
+            f"<td>{thumb_cell}</td>"
             f'<td><span class="pill {sev_cls}">{r.status.value}</span></td>'
             f"<td class='num'>{r.total_size_mb:.2f} MB</td>"
             f"<td>{_esc(r.calib_model)}</td>"
@@ -98,17 +110,20 @@ def render_batch_reports(batch: BatchAuditReport, out_dir: Path) -> None:
   header {{ padding:24px 32px; border-bottom:1px solid var(--border); background:#111827; }}
   header h1 {{ margin:0; font-size:22px; }}
   .stats {{ margin-top:8px; color:var(--muted); font-size:14px; display:flex; gap:16px; flex-wrap:wrap; }}
-  main {{ padding:24px 32px; }}
+  main {{ padding:24px 32px; overflow-x:auto; }}
   .controls {{ display:flex; gap:8px; margin-bottom:16px; flex-wrap:wrap; }}
   button {{ background:#1e293b; color:var(--text); border:1px solid var(--border); padding:6px 12px; border-radius:6px; cursor:pointer; }}
   button.active {{ border-color:var(--accent); color:#7dd3fc; }}
   input {{ background:#1e293b; color:var(--text); border:1px solid var(--border); padding:6px 12px; border-radius:6px; min-width:220px; }}
   table {{ width:100%; border-collapse:collapse; font-size:13px; background:var(--card); border-radius:8px; overflow:hidden; }}
-  th, td {{ padding:9px 10px; border-bottom:1px solid var(--border); text-align:left; }}
+  th, td {{ padding:9px 10px; border-bottom:1px solid var(--border); text-align:left; vertical-align:middle; }}
   th {{ color:var(--muted); background:rgba(15,23,42,0.6); }}
   td.num {{ text-align:right; font-variant-numeric:tabular-nums; }}
   a {{ color:#7dd3fc; text-decoration:none; font-weight:600; }}
   a:hover {{ text-decoration:underline; }}
+  .detail-btn {{ display:inline-block; margin-top:4px; font-size:11px; color:#93c5fd; border:1px solid rgba(56,189,248,0.4); padding:2px 6px; border-radius:4px; }}
+  .thumb {{ width:220px; height:auto; border-radius:4px; border:1px solid var(--border); display:block; transition:transform 0.15s ease; }}
+  .thumb:hover {{ transform:scale(1.04); border-color:var(--accent); }}
   .pill {{ padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; }}
   .pill.pass {{ background:rgba(34,197,94,0.18); color:#4ade80; }}
   .pill.warn {{ background:rgba(245,158,11,0.18); color:#fbbf24; }}
@@ -137,7 +152,7 @@ def render_batch_reports(batch: BatchAuditReport, out_dir: Path) -> None:
   <table>
     <thead>
       <tr>
-        <th>序列（点击看详情）</th><th>状态</th><th class="num">大小</th><th>标定模型</th>
+        <th>序列</th><th>校正 / 匹配预览（点击放大）</th><th>状态</th><th class="num">大小</th><th>标定模型</th>
         <th class="num">基线(m)</th><th>分辨率</th><th class="num">帧数(L/R)</th><th>编码/像素</th>
         <th>黑边</th><th>时间戳(倒退/跳帧)</th><th class="num">同步p95(ms)</th>
         <th class="num">|Δy|中位</th><th class="num">正视差</th><th>主要告警</th>

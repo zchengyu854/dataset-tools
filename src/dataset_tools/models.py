@@ -289,6 +289,7 @@ class BatchSummaryRow(BaseModel):
     epipolar_median_px: float | None = None
     positive_disparity_ratio: float | None = None
     report_html_rel: str
+    preview_image_path: str | None = None
     findings_summary: str
 
 
