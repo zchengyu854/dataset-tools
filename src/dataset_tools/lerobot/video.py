@@ -1,0 +1,611 @@
+"""PyAV-based video probing, lossless packet remuxing, and frame-accurate episode splitting."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+import av
+
+from dataset_tools.lerobot.schema import VideoSplitMode
+
+_ENCODER_TO_CODEC_NAME = {
+    "libx264": "h264",
+    "libopenh264": "h264",
+    "h264": "h264",
+    "libx265": "hevc",
+    "hevc": "hevc",
+    "libsvtav1": "av1",
+    "libaom-av1": "av1",
+    "libdav1d": "av1",
+    "dav1d": "av1",
+    "av1": "av1",
+    "libvpx-vp9": "vp9",
+    "vp9": "vp9",
+    "libvpx": "vp8",
+    "vp8": "vp8",
+    "mpeg4": "mpeg4",
+}
+
+
+@dataclass(frozen=True)
+class VideoProbeInfo:
+    path: str
+    frame_count: int
+    codec: str
+    pix_fmt: str
+    width: int
+    height: int
+    avg_fps: float | None
+    duration_s: float | None
+    keyframe_count: int
+
+
+@dataclass(frozen=True)
+class PacketMeta:
+    index: int
+    pts: int
+    dts: int
+    pts_s: float
+    duration: int | None
+    is_keyframe: bool
+
+
+@dataclass(frozen=True)
+class EpisodeVideoSpec:
+    episode_index: int
+    dest_path: Path
+    from_timestamp: float
+    to_timestamp: float
+    expected_length: int | None = None
+
+
+@dataclass(frozen=True)
+class SegmentSplitResult:
+    episode_index: int
+    dest_path: Path
+    method: str  # "copy" | "reencode"
+    output_codec: str
+    output_pix_fmt: str
+    frame_count: int
+    warning: str | None = None
+
+
+def canonical_codec_name(encoder_or_codec: str) -> str:
+    return _ENCODER_TO_CODEC_NAME.get(encoder_or_codec.lower(), encoder_or_codec.lower())
+
+
+def probe_video(path: Path) -> VideoProbeInfo:
+    """Inspect a video file using PyAV packet demuxing (fast, exact frame count)."""
+    with av.open(str(path), mode="r") as container:
+        if not container.streams.video:
+            raise ValueError(f"No video stream found in {path}")
+        stream = container.streams.video[0]
+        codec = stream.codec_context.name or "unknown"
+        pix_fmt = stream.codec_context.pix_fmt or "unknown"
+        width = int(stream.codec_context.width or 0)
+        height = int(stream.codec_context.height or 0)
+        rate = stream.average_rate or stream.guessed_rate
+        avg_fps = float(rate) if rate else None
+        time_base = stream.time_base
+
+        frame_count = 0
+        keyframe_count = 0
+        min_pts: int | None = None
+        max_pts: int | None = None
+        last_dur: int = 0
+
+        for packet in container.demux(stream):
+            if packet.dts is None:
+                continue
+            frame_count += 1
+            if packet.is_keyframe:
+                keyframe_count += 1
+            pts = packet.pts if packet.pts is not None else packet.dts
+            if min_pts is None or pts < min_pts:
+                min_pts = pts
+            if max_pts is None or pts > max_pts:
+                max_pts = pts
+                last_dur = packet.duration or 0
+
+        duration_s: float | None = None
+        if min_pts is not None and max_pts is not None and time_base is not None:
+            span = (max_pts - min_pts) + last_dur
+            if span > 0:
+                duration_s = round(float(span * time_base), 6)
+        if duration_s is None and avg_fps and frame_count > 0:
+            duration_s = round(frame_count / avg_fps, 6)
+
+        return VideoProbeInfo(
+            path=str(path),
+            frame_count=frame_count,
+            codec=codec,
+            pix_fmt=pix_fmt,
+            width=width,
+            height=height,
+            avg_fps=round(avg_fps, 4) if avg_fps is not None else None,
+            duration_s=duration_s,
+            keyframe_count=keyframe_count,
+        )
+
+
+def _index_packets(src: Path) -> tuple[list[PacketMeta], float, Fraction, str, str, int, int]:
+    """Scan packet headers of a video file without decoding pixel data."""
+    with av.open(str(src), mode="r") as container:
+        if not container.streams.video:
+            raise ValueError(f"No video stream found in {src}")
+        stream = container.streams.video[0]
+        time_base = stream.time_base or Fraction(1, 30000)
+        rate = stream.average_rate or stream.guessed_rate
+        fps = float(rate) if rate else 30.0
+        codec = stream.codec_context.name or "unknown"
+        pix_fmt = stream.codec_context.pix_fmt or "yuv420p"
+        width = int(stream.codec_context.width or 0)
+        height = int(stream.codec_context.height or 0)
+
+        metas: list[PacketMeta] = []
+        idx = 0
+        for pkt in container.demux(stream):
+            if pkt.dts is None:
+                continue
+            pts = pkt.pts if pkt.pts is not None else pkt.dts
+            dts = pkt.dts
+            pts_s = float(pts * time_base)
+            metas.append(
+                PacketMeta(
+                    index=idx,
+                    pts=pts,
+                    dts=dts,
+                    pts_s=pts_s,
+                    duration=pkt.duration,
+                    is_keyframe=bool(pkt.is_keyframe),
+                )
+            )
+            idx += 1
+
+    return metas, fps, time_base, codec, pix_fmt, width, height
+
+
+def _find_packet_span(
+    packets: list[PacketMeta],
+    spec: EpisodeVideoSpec,
+    fps: float,
+) -> tuple[int, int]:
+    """Locate half-open packet index range [start_idx, end_idx) for an episode."""
+    if not packets:
+        raise ValueError(f"Video has 0 packets for episode {spec.episode_index}")
+
+    half_frame = 0.5 / max(fps, 1.0)
+    start_tol = spec.from_timestamp - half_frame
+    end_tol = spec.to_timestamp - 0.1 * (1.0 / max(fps, 1.0))
+
+    # Find first packet whose PTS >= from_timestamp - half_frame
+    # Note: in DTS order with B-frames, a keyframe starts a GOP whose min PTS matches from_timestamp.
+    # Scan PTS in order to find the earliest packet belonging to this episode.
+    start_idx: int | None = None
+    for p in packets:
+        if p.pts_s >= start_tol:
+            start_idx = p.index
+            break
+    if start_idx is None:
+        raise ValueError(
+            f"Episode {spec.episode_index} start timestamp {spec.from_timestamp:.6f}s "
+            f"exceeds video duration ({packets[-1].pts_s:.6f}s)"
+        )
+
+    if spec.expected_length is not None and spec.expected_length > 0:
+        end_idx = min(start_idx + spec.expected_length, len(packets))
+        # Also sanity check if end_idx matches to_timestamp closely; if packets has enough frames,
+        # expected_length is exact.
+        return start_idx, end_idx
+
+    end_idx = len(packets)
+    for p in packets[start_idx:]:
+        if p.pts_s >= end_tol and p.index > start_idx:
+            end_idx = p.index
+            break
+    return start_idx, max(end_idx, start_idx + 1)
+
+
+def _is_remux_safe(
+    packets: list[PacketMeta],
+    start_idx: int,
+    end_idx: int,
+    spec: EpisodeVideoSpec,
+    fps: float,
+) -> tuple[bool, str | None]:
+    """Check whether [start_idx, end_idx) can be losslessly remuxed with frame accuracy."""
+    if start_idx >= len(packets) or end_idx <= start_idx:
+        return False, "empty packet range"
+
+    seg = packets[start_idx:end_idx]
+    if not seg[0].is_keyframe:
+        return False, f"start packet #{start_idx} is not a keyframe"
+
+    # If the source has B-frames (PTS != DTS), require the next packet after the slice to also
+    # be a keyframe (or EOF) so no reference frame crosses the boundary.
+    has_reordering = any(p.pts != p.dts for p in seg)
+    if has_reordering and end_idx < len(packets) and not packets[end_idx].is_keyframe:
+        return False, f"B-frame GOP crosses end boundary at packet #{end_idx}"
+
+    # Verify timestamp accuracy of the starting packet
+    tol_s = 0.6 / max(fps, 1.0)
+    min_pts_s = min(p.pts_s for p in seg)
+    if abs(min_pts_s - spec.from_timestamp) > tol_s:
+        return (
+            False,
+            f"first packet PTS ({min_pts_s:.4f}s) deviates from from_timestamp ({spec.from_timestamp:.4f}s)",
+        )
+
+    if spec.expected_length is not None and len(seg) != spec.expected_length:
+        return False, f"packet count {len(seg)} != expected length {spec.expected_length}"
+
+    return True, None
+
+
+def _remux_segments_linear(
+    src: Path,
+    copy_plans: list[tuple[EpisodeVideoSpec, int, int, str | None]],
+    source_codec: str,
+    source_pix_fmt: str,
+) -> list[SegmentSplitResult]:
+    """Remux one or more episode packet ranges from `src` in a single linear demux pass."""
+    if not copy_plans:
+        return []
+
+    # Check if plans are non-overlapping and sorted by start_idx
+    plans_sorted = sorted(copy_plans, key=lambda x: x[1])
+    overlapping = any(
+        plans_sorted[i][2] > plans_sorted[i + 1][1] for i in range(len(plans_sorted) - 1)
+    )
+
+    if overlapping:
+        results: list[SegmentSplitResult] = []
+        for plan in plans_sorted:
+            results.extend(_remux_segments_linear(src, [plan], source_codec, source_pix_fmt))
+        return results
+
+    results = []
+    with av.open(str(src), mode="r") as in_container:
+        in_stream = in_container.streams.video[0]
+        in_tb = in_stream.time_base
+
+        plan_pos = 0
+        current_out: av.container.OutputContainer | None = None
+        current_stream: Any = None
+        pts_offset: int | None = None
+        dts_offset: int | None = None
+        written_frames = 0
+        last_dts = -1
+
+        def _close_current(spec: EpisodeVideoSpec, warn: str | None) -> None:
+            nonlocal current_out, current_stream, pts_offset, dts_offset, written_frames, last_dts
+            if current_out is not None:
+                cctx = getattr(current_stream, "codec_context", None) if current_stream is not None else None
+                out_codec = (getattr(cctx, "name", None) if cctx is not None else None) or source_codec
+                out_pix = (getattr(cctx, "pix_fmt", None) if cctx is not None else None) or source_pix_fmt
+                current_out.close()
+                results.append(
+                    SegmentSplitResult(
+                        episode_index=spec.episode_index,
+                        dest_path=spec.dest_path,
+                        method="copy",
+                        output_codec=canonical_codec_name(out_codec),
+                        output_pix_fmt=out_pix,
+                        frame_count=written_frames,
+                        warning=warn,
+                    )
+                )
+            current_out = None
+            current_stream = None
+            pts_offset = None
+            dts_offset = None
+            written_frames = 0
+            last_dts = -1
+
+        pkt_idx = 0
+        for pkt in in_container.demux(in_stream):
+            if pkt.dts is None:
+                continue
+
+            while plan_pos < len(plans_sorted) and pkt_idx >= plans_sorted[plan_pos][2]:
+                _close_current(plans_sorted[plan_pos][0], plans_sorted[plan_pos][3])
+                plan_pos += 1
+
+            if plan_pos >= len(plans_sorted):
+                break
+
+            spec, start_idx, end_idx, _warn = plans_sorted[plan_pos]
+            if start_idx <= pkt_idx < end_idx:
+                if current_out is None:
+                    spec.dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    current_out = av.open(str(spec.dest_path), mode="w")
+                    current_stream = current_out.add_stream_from_template(in_stream, opaque=True)
+                    dts_offset = pkt.dts
+                    pts_offset = pkt.pts if pkt.pts is not None else pkt.dts
+                    # Keep min(pts_offset, dts_offset) as common shift when B-frames exist
+                    # so pts >= dts is strictly preserved.
+                    common_offset = min(pts_offset, dts_offset)
+                    pts_offset = common_offset
+                    dts_offset = common_offset
+
+                # Rebase timestamps cleanly to start near 0
+                raw_dts = pkt.dts - (dts_offset or 0)
+                if raw_dts <= last_dts:
+                    raw_dts = last_dts + 1
+                raw_pts = (
+                    (pkt.pts - (pts_offset or 0))
+                    if pkt.pts is not None
+                    else raw_dts
+                )
+                raw_pts = max(raw_pts, raw_dts)
+
+                pkt.stream = current_stream
+                pkt.time_base = in_tb
+                pkt.dts = raw_dts
+                pkt.pts = raw_pts
+                last_dts = raw_dts
+                current_out.mux(pkt)
+                written_frames += 1
+
+            pkt_idx += 1
+
+        if current_out is not None and plan_pos < len(plans_sorted):
+            _close_current(plans_sorted[plan_pos][0], plans_sorted[plan_pos][3])
+
+    return results
+
+
+def _open_encoder(
+    dest_path: Path,
+    *,
+    width: int,
+    height: int,
+    fps: float,
+    vcodec: str,
+    pix_fmt: str,
+    crf: int,
+    preset: str,
+) -> tuple[av.container.OutputContainer, Any, Fraction]:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    fps_frac = Fraction(fps).limit_denominator(10000)
+    container = av.open(str(dest_path), mode="w")
+    stream = container.add_stream(vcodec, rate=fps_frac)
+    stream.codec_context.width = width
+    stream.codec_context.height = height
+    stream.codec_context.pix_fmt = pix_fmt
+    # Use clean millisecond-resolution time_base derived from fps_frac
+    time_base = Fraction(1, round(float(fps_frac) * 1000))
+    stream.time_base = time_base
+
+    options: dict[str, str] = {}
+    codec_lower = vcodec.lower()
+    if codec_lower in {"libx264", "libx265"}:
+        options["crf"] = str(crf)
+        options["preset"] = preset
+    elif codec_lower == "libsvtav1":
+        options["crf"] = str(crf)
+        options["preset"] = "8"
+    if options:
+        stream.codec_context.options = options
+
+    return container, stream, time_base
+
+
+def _reencode_segments_linear(
+    src: Path,
+    specs: list[EpisodeVideoSpec],
+    *,
+    fps: float,
+    vcodec: str,
+    pix_fmt: str,
+    crf: int,
+    preset: str,
+) -> list[SegmentSplitResult]:
+    """Decode `src` linearly once and write frame-accurate re-encoded per-episode videos."""
+    if not specs:
+        return []
+
+    specs_sorted = sorted(specs, key=lambda s: (s.from_timestamp, s.episode_index))
+    # Check for overlapping time intervals; if overlapping, decode individually
+    half_frame = 0.5 / max(fps, 1.0)
+    overlapping = any(
+        specs_sorted[i].to_timestamp - half_frame > specs_sorted[i + 1].from_timestamp
+        for i in range(len(specs_sorted) - 1)
+    )
+    if overlapping:
+        results: list[SegmentSplitResult] = []
+        for s in specs_sorted:
+            results.extend(
+                _reencode_segments_linear(
+                    src, [s], fps=fps, vcodec=vcodec, pix_fmt=pix_fmt, crf=crf, preset=preset
+                )
+            )
+        return results
+
+    results = []
+    frame_period = 1.0 / max(fps, 1.0)
+    ticks_per_frame = 1000  # matches time_base = 1 / (fps * 1000)
+
+    with av.open(str(src), mode="r") as in_container:
+        in_stream = in_container.streams.video[0]
+        in_tb = in_stream.time_base or Fraction(1, 30000)
+        width = int(in_stream.codec_context.width)
+        height = int(in_stream.codec_context.height)
+        out_codec_name = canonical_codec_name(vcodec)
+
+        spec_pos = 0
+        out_container: av.container.OutputContainer | None = None
+        out_stream: Any = None
+        out_tb: Fraction | None = None
+        written = 0
+
+        def _finish_episode(spec: EpisodeVideoSpec) -> None:
+            nonlocal out_container, out_stream, out_tb, written
+            if out_container is not None and out_stream is not None:
+                for pkt in out_stream.encode():
+                    out_container.mux(pkt)
+                out_container.close()
+                warn = None
+                if spec.expected_length is not None and written != spec.expected_length:
+                    warn = (
+                        f"Episode {spec.episode_index}: encoded {written} frames "
+                        f"but expected {spec.expected_length}"
+                    )
+                results.append(
+                    SegmentSplitResult(
+                        episode_index=spec.episode_index,
+                        dest_path=spec.dest_path,
+                        method="reencode",
+                        output_codec=out_codec_name,
+                        output_pix_fmt=pix_fmt,
+                        frame_count=written,
+                        warning=warn,
+                    )
+                )
+            out_container = None
+            out_stream = None
+            out_tb = None
+            written = 0
+
+        decoded_idx = 0
+        for frame in in_container.decode(in_stream):
+            if spec_pos >= len(specs_sorted):
+                break
+
+            pts_s = (
+                float(frame.pts * in_tb)
+                if frame.pts is not None
+                else decoded_idx * frame_period
+            )
+            decoded_idx += 1
+
+            # Advance if current frame already passed current episode
+            while spec_pos < len(specs_sorted):
+                cur = specs_sorted[spec_pos]
+                if cur.expected_length is not None and out_container is not None:
+                    if written >= cur.expected_length:
+                        _finish_episode(cur)
+                        spec_pos += 1
+                        continue
+                    break
+                if pts_s >= cur.to_timestamp - 0.1 * frame_period and out_container is not None:
+                    _finish_episode(cur)
+                    spec_pos += 1
+                    continue
+                if pts_s < cur.from_timestamp - half_frame:
+                    break
+                break
+
+            if spec_pos >= len(specs_sorted):
+                break
+
+            cur = specs_sorted[spec_pos]
+            if pts_s < cur.from_timestamp - half_frame:
+                continue
+
+            if out_container is None:
+                out_container, out_stream, out_tb = _open_encoder(
+                    cur.dest_path,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    vcodec=vcodec,
+                    pix_fmt=pix_fmt,
+                    crf=crf,
+                    preset=preset,
+                )
+
+            out_frame = frame.reformat(width=width, height=height, format=pix_fmt)
+            out_frame.pts = written * ticks_per_frame
+            out_frame.time_base = out_tb
+            for pkt in out_stream.encode(out_frame):
+                out_container.mux(pkt)
+            written += 1
+
+            if cur.expected_length is not None and written >= cur.expected_length:
+                _finish_episode(cur)
+                spec_pos += 1
+
+        if out_container is not None and spec_pos < len(specs_sorted):
+            _finish_episode(specs_sorted[spec_pos])
+
+    if len(results) != len(specs_sorted):
+        produced = {r.episode_index for r in results}
+        missing = [s.episode_index for s in specs_sorted if s.episode_index not in produced]
+        raise RuntimeError(
+            f"Failed to extract video frames for episode(s) {missing} from '{src}'"
+        )
+
+    return results
+
+
+def split_video_file(
+    src: Path,
+    specs: list[EpisodeVideoSpec],
+    *,
+    mode: VideoSplitMode = VideoSplitMode.AUTO,
+    vcodec: str = "libx264",
+    pix_fmt: str = "yuv420p",
+    crf: int = 23,
+    preset: str = "fast",
+    fps_override: float | None = None,
+) -> list[SegmentSplitResult]:
+    """Split a concatenated LeRobot v3.0 MP4 file into per-episode v2.1 MP4 files."""
+    if not specs:
+        return []
+
+    packets, probed_fps, _tb, src_codec, src_pix_fmt, _w, _h = _index_packets(src)
+    fps = float(fps_override) if fps_override and fps_override > 0 else probed_fps
+
+    copy_plans: list[tuple[EpisodeVideoSpec, int, int, str | None]] = []
+    reencode_specs: list[EpisodeVideoSpec] = []
+
+    for spec in sorted(specs, key=lambda s: (s.from_timestamp, s.episode_index)):
+        if mode == VideoSplitMode.REENCODE:
+            reencode_specs.append(spec)
+            continue
+
+        start_idx, end_idx = _find_packet_span(packets, spec, fps)
+        safe, reason = _is_remux_safe(packets, start_idx, end_idx, spec, fps)
+
+        if mode == VideoSplitMode.AUTO:
+            if safe:
+                copy_plans.append((spec, start_idx, end_idx, None))
+            else:
+                reencode_specs.append(spec)
+        else:
+            # Explicit COPY mode: mimic ffmpeg -ss ... -c copy by snapping back to preceding keyframe
+            kf_idx = start_idx
+            while kf_idx > 0 and not packets[kf_idx].is_keyframe:
+                kf_idx -= 1
+            warn = None
+            if kf_idx != start_idx:
+                warn = (
+                    f"Episode {spec.episode_index}: copy mode snapped back {start_idx - kf_idx} "
+                    f"frame(s) to keyframe #{kf_idx} ({reason})"
+                )
+            elif not safe and reason:
+                warn = f"Episode {spec.episode_index}: copy mode boundary warning ({reason})"
+            copy_plans.append((spec, kf_idx, end_idx, warn))
+
+    results: list[SegmentSplitResult] = []
+    if copy_plans:
+        results.extend(_remux_segments_linear(src, copy_plans, src_codec, src_pix_fmt))
+    if reencode_specs:
+        results.extend(
+            _reencode_segments_linear(
+                src,
+                reencode_specs,
+                fps=fps,
+                vcodec=vcodec,
+                pix_fmt=pix_fmt,
+                crf=crf,
+                preset=preset,
+            )
+        )
+
+    results.sort(key=lambda r: r.episode_index)
+    return results

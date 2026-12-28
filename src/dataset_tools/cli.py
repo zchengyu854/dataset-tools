@@ -9,6 +9,19 @@ import typer
 from rich.console import Console
 
 from dataset_tools.config import AuditConfig, DatasetProfile
+from dataset_tools.lerobot.inspect import inspect_lerobot_dataset
+from dataset_tools.lerobot.pipeline import (
+    convert_lerobot_batch,
+    convert_lerobot_dataset,
+    inspect_lerobot_batch,
+)
+from dataset_tools.lerobot.reporting import (
+    render_batch_convert_report,
+    render_batch_inspect_report,
+    render_convert_report,
+    render_inspect_report,
+)
+from dataset_tools.lerobot.schema import ConvertConfig, InspectConfig, VideoSplitMode
 from dataset_tools.models import Severity
 from dataset_tools.pipeline import audit_batch, audit_dataset
 from dataset_tools.reporting.terminal import render_batch_terminal, render_terminal_report
@@ -94,6 +107,156 @@ def audit_cmd(
 
     report = audit_dataset(path, config=cfg, write_reports=True)
     render_terminal_report(report, console=console)
+    if strict and report.overall_status == Severity.FAIL:
+        raise typer.Exit(code=1)
+
+
+lerobot_app = typer.Typer(
+    name="lerobot",
+    help="LeRobot 数据集格式转换（如 v3.0 -> v2.1）与体检校验工具。",
+    no_args_is_help=True,
+)
+app.add_typer(lerobot_app, name="lerobot")
+
+
+@lerobot_app.command("convert")
+def lerobot_convert_cmd(
+    path: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="LeRobot 数据集目录（或 --batch 时的父目录）"),
+    ],
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="输出目录（单数据集默认同级 <name>_v2.1；批量模式为输出根目录）"),
+    ] = None,
+    from_version: Annotated[
+        Literal["auto", "v3.0"],
+        typer.Option("--from-version", help="源数据集版本（默认自动识别）"),
+    ] = "auto",
+    to_version: Annotated[
+        Literal["v2.1"],
+        typer.Option("--to-version", help="目标数据集版本"),
+    ] = "v2.1",
+    video_mode: Annotated[
+        Literal["auto", "copy", "reencode"],
+        typer.Option(
+            "--video-mode",
+            help="视频切分模式：auto（关键帧对齐则无损拷贝，否则帧精确重编码）/ copy / reencode",
+        ),
+    ] = "auto",
+    vcodec: Annotated[
+        str,
+        typer.Option("--vcodec", help="触发重编码时的视频编码器（默认 libx264，可选如 libsvtav1）"),
+    ] = "libx264",
+    workers: Annotated[
+        int | None,
+        typer.Option("--workers", "-w", min=1, help="视频切分并行线程数（默认 min(4, CPU核数)）"),
+    ] = None,
+    overwrite: Annotated[
+        bool,
+        typer.Option("--overwrite", help="若目标输出目录已存在则覆盖替换"),
+    ] = False,
+    batch: Annotated[
+        bool,
+        typer.Option("--batch", "-b", help="批量扫描并转换父目录下的所有 LeRobot 数据集"),
+    ] = False,
+    strict: Annotated[
+        bool,
+        typer.Option("--strict", help="源数据缺失 stats/* 或校验出现 FAIL 时返回非零退出码 1"),
+    ] = False,
+    verify: Annotated[
+        bool,
+        typer.Option("--verify/--no-verify", help="转换完成后是否自动执行 v2.1 校验（默认开启）"),
+    ] = True,
+    sample_episodes: Annotated[
+        int,
+        typer.Option("--sample-episodes", min=1, help="转换后校验默认抽检的 episode 条数（默认 3）"),
+    ] = 3,
+    check_all: Annotated[
+        bool,
+        typer.Option("--all", help="转换后校验检查全部 episode（覆盖 --sample-episodes）"),
+    ] = False,
+) -> None:
+    """将 LeRobot 数据集转换为目标版本（支持 v3.0 -> v2.1）。"""
+    cfg = ConvertConfig(
+        from_version=from_version,
+        to_version=to_version,
+        video_mode=VideoSplitMode(video_mode),
+        vcodec=vcodec,
+        workers=workers,
+        overwrite=overwrite,
+        strict=strict,
+        verify=verify,
+        verify_sample_episodes=sample_episodes,
+        verify_all=check_all,
+    )
+
+    if batch:
+        batch_report = convert_lerobot_batch(path, output_root=output, config=cfg)
+        render_batch_convert_report(batch_report, console=console)
+        if batch_report.fail_count > 0:
+            raise typer.Exit(code=1)
+        return
+
+    try:
+        report = convert_lerobot_dataset(path, output_dir=output, config=cfg)
+    except Exception as exc:
+        console.print(f"[bold red]转换失败:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    render_convert_report(report, console=console)
+    if strict and report.overall_status == Severity.FAIL:
+        raise typer.Exit(code=1)
+
+
+@lerobot_app.command("inspect")
+def lerobot_inspect_cmd(
+    path: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, help="LeRobot 数据集目录（或 --batch 时的父目录）"),
+    ],
+    batch: Annotated[
+        bool,
+        typer.Option("--batch", "-b", help="批量扫描并检查父目录下的 LeRobot 数据集"),
+    ] = False,
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="可选：导出结构化 JSON 报告的路径"),
+    ] = None,
+    sample_episodes: Annotated[
+        int,
+        typer.Option("--sample-episodes", min=1, help="单个数据集深度校验抽检的 episode 条数（默认 3）"),
+    ] = 3,
+    sample_datasets: Annotated[
+        int,
+        typer.Option("--sample-datasets", min=1, help="批量模式下默认抽检的数据集数量（默认 3）"),
+    ] = 3,
+    check_all: Annotated[
+        bool,
+        typer.Option("--all", help="执行全量检查（检查全部 episode；批量模式下同时检查全部数据集）"),
+    ] = False,
+    strict: Annotated[
+        bool,
+        typer.Option("--strict", help="若出现 FAIL 则返回非零退出码 1"),
+    ] = False,
+) -> None:
+    """体检校验 LeRobot v2.1 / v3.0 数据集（默认抽检 3 条，传 --all 全量检查）。"""
+    cfg = InspectConfig(
+        sample_episodes=sample_episodes,
+        check_all_episodes=check_all,
+        sample_datasets=sample_datasets,
+        check_all_datasets=check_all,
+    )
+
+    if batch:
+        batch_report = inspect_lerobot_batch(path, config=cfg, output_json=output)
+        render_batch_inspect_report(batch_report, console=console)
+        if strict and batch_report.fail_count > 0:
+            raise typer.Exit(code=1)
+        return
+
+    report = inspect_lerobot_dataset(path, config=cfg, output_json=output)
+    render_inspect_report(report, console=console)
     if strict and report.overall_status == Severity.FAIL:
         raise typer.Exit(code=1)
 
