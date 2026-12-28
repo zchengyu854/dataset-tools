@@ -333,13 +333,17 @@ def _parse_generic_mapping(
     t: list[float] | None = None
     conv = config.effective_extrinsics_convention()
     ext = data.get("extrinsics") if isinstance(data.get("extrinsics"), dict) else data
-    if "T_rl" in ext or "T_cn_cnm1" in ext:
-        T = np.asarray(ext.get("T_rl", ext.get("T_cn_cnm1")), dtype=float).reshape(4, 4)
+    t_rl_keys = ("T_rl", "T_cn_cnm1", "T_right_from_left", "T_right_left", "T_r_l", "T_cam1_cam0", "T_1_0")
+    t_lr_keys = ("T_lr", "T_left_from_right", "T_left_right", "T_l_r", "T_cam0_cam1", "T_0_1")
+    t_rl_val = _get_first(ext, list(t_rl_keys))
+    t_lr_val = _get_first(ext, list(t_lr_keys))
+    if t_rl_val is not None:
+        T = np.asarray(t_rl_val, dtype=float).reshape(4, 4)
         R, t = T[:3, :3].tolist(), T[:3, 3].tolist()
         if conv == "auto":
             conv = "T_rl"
-    elif "T_lr" in ext:
-        T = np.asarray(ext["T_lr"], dtype=float).reshape(4, 4)
+    elif t_lr_val is not None:
+        T = np.asarray(t_lr_val, dtype=float).reshape(4, 4)
         R, t = T[:3, :3].tolist(), T[:3, 3].tolist()
         if conv == "auto":
             conv = "T_lr"
@@ -357,6 +361,19 @@ def _parse_generic_mapping(
         if conv == "auto":
             conv = "T_lr" if ("R_lr" in ext or "t_lr" in ext) else "T_rl"
 
+    # Fallback: rectified calibration declaring scalar baseline_m without explicit matrix
+    if (R is None or t is None) and ("baseline_m" in data or "baseline" in data):
+        b_val = float(data.get("baseline_m", data.get("baseline")))
+        R = R or np.eye(3).tolist()
+        t = t or [-abs(b_val), 0.0, 0.0]
+        if conv == "auto":
+            conv = "T_rl"
+
+    # If file explicitly indicates null distortion / pre-rectified with empty D, label distortion_model="none"
+    if (data.get("rectified") is True or ("distortion" in data and data.get("distortion") is None)) and not left.D and not right.D:
+        left.distortion_model = "none"
+        right.distortion_model = "none"
+
     notes: list[str] = []
     baseline_m = None
     raw_norm = None
@@ -372,6 +389,7 @@ def _parse_generic_mapping(
     rectifiable, backend = _rectify_capability(left.camera_model, left.distortion_model)
     if R is None or t is None:
         rectifiable = False
+        backend = None
         notes.append("Missing stereo extrinsics (R, t); cannot perform stereo rectification.")
     elif not rectifiable:
         notes.append(
@@ -571,6 +589,17 @@ def _parse_kitti_txt(path: Path, config: AuditConfig) -> CalibrationReport:
     )
 
 
+def _find_kalibr_container(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Locate a Kalibr cam0/cam1 mapping either at top level or nested under common wrapper keys."""
+    if "cam0" in data and "cam1" in data and isinstance(data["cam1"], dict) and "T_cn_cnm1" in data["cam1"]:
+        return data
+    for key in ("cameras", "camera_imu", "stereo", "calibration"):
+        sub = data.get(key)
+        if isinstance(sub, dict) and "cam0" in sub and "cam1" in sub and isinstance(sub["cam1"], dict) and "T_cn_cnm1" in sub["cam1"]:
+            return sub
+    return None
+
+
 def inspect_calibration(
     calib_path: Path | None, config: AuditConfig
 ) -> tuple[CalibrationReport | None, list[Finding]]:
@@ -594,16 +623,21 @@ def inspect_calibration(
             report = _parse_opencv_filestorage(calib_path, config)
         elif ext == ".json":
             data = json.loads(calib_path.read_text(encoding="utf-8"))
-            if "cam0" in data and "cam1" in data and "T_cn_cnm1" in data["cam1"]:
-                report = _parse_kalibr_camchain(data, config)
+            if not isinstance(data, dict):
+                raise ValueError("JSON calibration root must be an object.")
+            kalibr_sub = _find_kalibr_container(data)
+            if kalibr_sub is not None:
+                report = _parse_kalibr_camchain(kalibr_sub, config)
+                report.format_detected = "kalibr_json"
             else:
                 report = _parse_generic_mapping(data, "json", config)
         elif ext in {".yaml", ".yml"}:
             data = yaml.safe_load(calib_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("YAML calibration root must be a mapping.")
-            if "cam0" in data and "cam1" in data and "T_cn_cnm1" in data["cam1"]:
-                report = _parse_kalibr_camchain(data, config)
+            kalibr_sub = _find_kalibr_container(data)
+            if kalibr_sub is not None:
+                report = _parse_kalibr_camchain(kalibr_sub, config)
             else:
                 report = _parse_generic_mapping(data, "yaml", config)
         elif ext == ".txt":
@@ -646,16 +680,26 @@ def inspect_calibration(
         )
 
     if not report.rectifiable:
-        findings.append(
-            Finding(
-                code="CALIB_MODEL_NOT_OPENCV_RECTIFIABLE",
-                severity=Severity.WARN,
-                category="calibration",
-                message=(
-                    f"标定模型 {report.camera_model}/{report.distortion_model} 已解析参数，"
-                    "但暂不支持直接调用 OpenCV stereoRectify（可通过 register_rectifier 注册插件）。"
-                ),
+        if report.R is None or report.t is None:
+            findings.append(
+                Finding(
+                    code="CALIB_MISSING_EXTRINSICS",
+                    severity=Severity.WARN,
+                    category="calibration",
+                    message="标定文件缺少左右目外参（R/t 或 4x4 变换矩阵），无法执行双目校正。",
+                )
             )
-        )
+        else:
+            findings.append(
+                Finding(
+                    code="CALIB_MODEL_NOT_OPENCV_RECTIFIABLE",
+                    severity=Severity.WARN,
+                    category="calibration",
+                    message=(
+                        f"标定模型 {report.camera_model}/{report.distortion_model} 已解析参数，"
+                        "但暂不支持直接调用 OpenCV stereoRectify（可通过 register_rectifier 注册插件）。"
+                    ),
+                )
+            )
 
     return report, findings

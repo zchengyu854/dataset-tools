@@ -139,6 +139,16 @@ def _pick_calibration(root: Path, files: list[Path], exclude: set[Path]) -> Path
     return scored[0][2]
 
 
+def _csv_header_has_time(path: Path) -> bool:
+    if path.suffix.lower() not in {".csv", ".tsv"}:
+        return False
+    try:
+        first_line = path.read_text(encoding="utf-8", errors="ignore").splitlines()[0].lower()
+    except (OSError, IndexError):
+        return False
+    return any(tok in first_line for tok in ("time_s", "timestamp", "time_ns", "time_ms", "time_us", "pts"))
+
+
 def _pick_timestamps(
     root: Path, files: list[Path], exclude: set[Path]
 ) -> tuple[Path | None, Path | None, Path | None]:
@@ -150,12 +160,14 @@ def _pick_timestamps(
         if ext not in TIMESTAMP_EXTENSIONS:
             continue
         rel = p.relative_to(root).as_posix().lower()
-        if any(tok in rel for tok in ("calib", "camchain", "readme", "profile", "report")):
+        if any(tok in rel for tok in ("calib", "camchain", "readme", "profile", "report", "imu", "label")):
             continue
         ts_score = 0
         for kw, weight in _TS_KEYWORDS:
             if kw in rel:
                 ts_score = max(ts_score, weight)
+        if ts_score == 0 and _csv_header_has_time(p):
+            ts_score = 6
         if ts_score == 0:
             continue
         l_score = _match_eye_score(rel, _LEFT_PATTERNS)

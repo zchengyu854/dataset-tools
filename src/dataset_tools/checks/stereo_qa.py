@@ -212,7 +212,7 @@ def _draw_epipolar_panel(
 ) -> np.ndarray:
     """Create side-by-side stereo visualization with horizontal guide lines & optional match overlay."""
     h, w = left_bgr.shape[:2]
-    header_h = 36
+    header_h = 54
     canvas = np.zeros((h + header_h, w * 2, 3), dtype=np.uint8)
     canvas[:header_h, :] = (24, 28, 36)
     canvas[header_h:, :w] = left_bgr
@@ -220,6 +220,7 @@ def _draw_epipolar_panel(
 
     # Vertical center divider between left and right images
     cv2.line(canvas, (w, header_h), (w, header_h + h), (220, 220, 220), 2)
+    cv2.line(canvas, (0, 30), (w * 2 - 1, 30), (50, 58, 72), 1)
 
     # Horizontal epipolar guide lines
     colors = [(255, 220, 0), (0, 230, 255)]  # BGR: cyan-blue and yellow
@@ -262,13 +263,14 @@ def _draw_epipolar_panel(
                 cv2.circle(canvas, p1, 3, col, -1, cv2.LINE_AA)
                 cv2.circle(canvas, p2, 3, col, -1, cv2.LINE_AA)
 
-    # Header text
+    # Two-row header text: Row 1 = title, Row 2 = LEFT / RIGHT markers
+    font_scale = 0.52 if w * 2 >= 900 else 0.42
     cv2.putText(
         canvas,
         title,
-        (12, 24),
+        (12, 21),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.58,
+        font_scale,
         (240, 244, 248),
         1,
         cv2.LINE_AA,
@@ -276,9 +278,9 @@ def _draw_epipolar_panel(
     cv2.putText(
         canvas,
         "LEFT",
-        (w - 58, 24),
+        (12, 47),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.52,
+        0.48,
         (130, 220, 255),
         1,
         cv2.LINE_AA,
@@ -286,9 +288,9 @@ def _draw_epipolar_panel(
     cv2.putText(
         canvas,
         "RIGHT",
-        (w + 12, 24),
+        (w + 12, 47),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.52,
+        0.48,
         (130, 255, 180),
         1,
         cv2.LINE_AA,

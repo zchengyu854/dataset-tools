@@ -376,3 +376,60 @@ def test_batch_mode_and_cli_and_profile(tmp_path: Path) -> None:
         ["audit", str(batch_root / "run_1"), "-o", str(tmp_path / "cli_out_fail"), "--strict"],
     )
     assert res_fail.exit_code == 1
+
+
+def test_real_world_nested_kalibr_json_and_frames_csv(tmp_path: Path) -> None:
+    l_img, r_img = _make_textured_stereo_pair(disparity_px=16, seed=55)
+
+    # Pattern A: Nested Kalibr JSON under "cameras" (like yeegooai/ego_data)
+    ds_a = tmp_path / "seq_nested_kalibr"
+    ds_a.mkdir()
+    _write_mp4(ds_a / "video_000.mp4", [np.hstack([l_img, r_img])] * 6, fps=30)
+    (ds_a / "device_kalibr_calibration.json").write_text(
+        json.dumps({"schema_version": "v1", "cameras": _kalibr_radtan_yaml(baseline_m=0.06)}),
+        encoding="utf-8",
+    )
+    rep_a = audit_dataset(ds_a, config=AuditConfig(output_dir=tmp_path / "out_a"))
+    assert rep_a.overall_status == Severity.PASS
+    assert rep_a.calibration is not None
+    assert rep_a.calibration.format_detected == "kalibr_json"
+    assert abs((rep_a.calibration.baseline_m or 0.0) - 0.06) < 1e-6
+
+    # Pattern B: T_right_from_left + null distortion + frames.csv (like ropedia-ai/EHLE)
+    ds_b = tmp_path / "seq_ehle_like"
+    ds_b.mkdir()
+    _write_mp4(ds_b / "left.mp4", [l_img] * 6, fps=20)
+    _write_mp4(ds_b / "right.mp4", [r_img] * 6, fps=20)
+    (ds_b / "calib.json").write_text(
+        json.dumps(
+            {
+                "image_size": [320, 240],
+                "rectified": True,
+                "camera_model": "pinhole",
+                "distortion": None,
+                "left": {"fx": 260.0, "fy": 260.0, "cx": 160.0, "cy": 120.0},
+                "right": {"fx": 260.0, "fy": 260.0, "cx": 160.0, "cy": 120.0},
+                "baseline_m": 0.146,
+                "T_right_from_left": [
+                    [1, 0, 0, -0.146],
+                    [0, 1, 0, 0],
+                    [0, 0, 1, 0],
+                    [0, 0, 0, 1],
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ds_b / "frames.csv").write_text(
+        "frame,time_s\n0,0.00\n1,0.04\n2,0.08\n3,0.16\n4,0.20\n5,0.24\n",
+        encoding="utf-8",
+    )
+    rep_b = audit_dataset(ds_b, config=AuditConfig(output_dir=tmp_path / "out_b"))
+    assert rep_b.calibration is not None
+    assert rep_b.calibration.distortion_model == "none"
+    assert abs((rep_b.calibration.baseline_m or 0.0) - 0.146) < 1e-6
+    assert rep_b.timestamps is not None and rep_b.timestamps.left is not None
+    assert rep_b.timestamps.left.source == "external_file"
+    assert rep_b.timestamps.left.unit == "s"
+    assert rep_b.timestamps.left.jump_count == 1
+
