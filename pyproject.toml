@@ -1,0 +1,42 @@
+[project]
+name = "dataset-tools"
+version = "0.1.0"
+description = "Toolkit for cleaning tabular, text/JSONL, and image/multimodal datasets."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    # Tabular & structured data
+    "duckdb",
+    "numpy",
+    "openpyxl",
+    "pandas",
+    "polars",
+    "pyarrow",
+    # Text / JSONL / LLM datasets
+    "datasets",
+    "ftfy",
+    "jsonlines",
+    "orjson",
+    "rapidfuzz",
+    # Image / multimodal data
+    "imagehash",
+    "opencv-python-headless",
+    "pillow",
+    # CLI & general utilities
+    "rich",
+    "tqdm",
+    "typer",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
