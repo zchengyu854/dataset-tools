@@ -1,0 +1,378 @@
+"""End-to-end tests for stereo dataset auditing using synthetic textured stereo videos."""
+
+from __future__ import annotations
+
+import json
+from fractions import Fraction
+from pathlib import Path
+
+import av
+import cv2
+import numpy as np
+import yaml
+from typer.testing import CliRunner
+
+from dataset_tools.cli import app
+from dataset_tools.config import AuditConfig, DatasetProfile
+from dataset_tools.models import Severity
+from dataset_tools.pipeline import audit_batch, audit_dataset
+
+
+def _make_textured_stereo_pair(
+    width: int = 320,
+    height: int = 240,
+    disparity_px: int = 16,
+    distort_k1: float = 0.0,
+    black_top: int = 0,
+    black_bottom: int = 0,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Generate a richly textured synthetic stereo pair with exact horizontal positive disparity."""
+    rng = np.random.default_rng(seed)
+    # Build a wider base canvas so right eye shifts cleanly by disparity_px (x_R = x_L - d)
+    canvas = np.full((height, width + abs(disparity_px) + 40, 3), 120, dtype=np.uint8)
+
+    # Rich geometric shapes + checker texture for strong ORB/SIFT matching & straight lines
+    for y in range(20, height - 20, 32):
+        cv2.line(canvas, (10, y), (canvas.shape[1] - 10, y), (40, 200, 240), 2)
+    for x in range(20, canvas.shape[1] - 20, 32):
+        cv2.line(canvas, (x, 10), (x, height - 10), (220, 140, 40), 2)
+
+    for _ in range(90):
+        cx = int(rng.integers(25, canvas.shape[1] - 25))
+        cy = int(rng.integers(25, height - 25))
+        r = int(rng.integers(5, 16))
+        col = tuple(int(c) for c in rng.integers(30, 250, size=3))
+        if rng.random() > 0.5:
+            cv2.circle(canvas, (cx, cy), r, col, -1)
+            cv2.circle(canvas, (cx, cy), r, (20, 20, 20), 1)
+        else:
+            cv2.rectangle(canvas, (cx - r, cy - r), (cx + r, cy + r), col, -1)
+            cv2.rectangle(canvas, (cx - r, cy - r), (cx + r, cy + r), (245, 245, 245), 1)
+
+    # For positive disparity (x_L > x_R): feature at x_canvas appears at x_L = x_canvas - offset_L,
+    # x_R = x_canvas - offset_R => x_L - x_R = offset_R - offset_L = disparity_px.
+    offset_l = 10
+    offset_r = 10 + disparity_px
+    left = canvas[:, offset_l : offset_l + width].copy()
+    right = canvas[:, offset_r : offset_r + width].copy()
+
+    if abs(distort_k1) > 1e-6:
+        # Apply radial distortion cleanly by remapping inverse
+        K = np.array([[260.0, 0.0, width / 2.0], [0.0, 260.0, height / 2.0], [0.0, 0.0, 1.0]])
+        D = np.array([distort_k1, 0.0, 0.0, 0.0, 0.0])
+        map1, map2 = cv2.initUndistortRectifyMap(K, -D, np.eye(3), K, (width, height), cv2.CV_32FC1)
+        left = cv2.remap(left, map1, map2, cv2.INTER_LINEAR)
+        right = cv2.remap(right, map1, map2, cv2.INTER_LINEAR)
+
+    if black_top > 0:
+        left[:black_top, :] = 0
+        right[:black_top, :] = 0
+    if black_bottom > 0:
+        left[-black_bottom:, :] = 0
+        right[-black_bottom:, :] = 0
+
+    return left, right
+
+
+def _write_mp4(path: Path, frames_bgr: list[np.ndarray], fps: int = 30) -> None:
+    h, w = frames_bgr[0].shape[:2]
+    with av.open(str(path), mode="w") as container:
+        stream = container.add_stream("mpeg4", rate=fps)
+        stream.codec_context.width = w
+        stream.codec_context.height = h
+        stream.codec_context.pix_fmt = "yuv420p"
+        stream.time_base = Fraction(1, fps * 1000)
+        for idx, bgr in enumerate(frames_bgr):
+            frame = av.VideoFrame.from_ndarray(bgr, format="bgr24")
+            frame.pts = idx * 1000
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+
+
+def _kalibr_radtan_yaml(
+    width: int = 320,
+    height: int = 240,
+    baseline_m: float = 0.12,
+    invert_t: bool = False,
+    k1: float = 0.0,
+) -> dict:
+    # Standard T_rl has tx = -baseline_m; inverted T_lr has tx = +baseline_m
+    tx = baseline_m if invert_t else -baseline_m
+    return {
+        "cam0": {
+            "camera_model": "pinhole",
+            "distortion_model": "radtan",
+            "intrinsics": [260.0, 260.0, width / 2.0, height / 2.0],
+            "distortion_coeffs": [k1, 0.0, 0.0, 0.0],
+            "resolution": [width, height],
+        },
+        "cam1": {
+            "camera_model": "pinhole",
+            "distortion_model": "radtan",
+            "intrinsics": [260.0, 260.0, width / 2.0, height / 2.0],
+            "distortion_coeffs": [k1, 0.0, 0.0, 0.0],
+            "resolution": [width, height],
+            "T_cn_cnm1": [
+                [1.0, 0.0, 0.0, tx],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        },
+    }
+
+
+def test_clean_separate_pinhole_dataset_passes(tmp_path: Path) -> None:
+    ds = tmp_path / "seq_clean"
+    ds.mkdir()
+
+    l_img, r_img = _make_textured_stereo_pair(disparity_px=16, seed=7)
+    _write_mp4(ds / "cam0_left.mp4", [l_img] * 12, fps=30)
+    _write_mp4(ds / "cam1_right.mp4", [r_img] * 12, fps=30)
+
+    (ds / "camchain.yaml").write_text(
+        yaml.safe_dump(_kalibr_radtan_yaml(baseline_m=0.12)), encoding="utf-8"
+    )
+
+    # Synchronized nanosecond timestamps (30 fps = 33.333 ms)
+    base_ns = 1_700_000_000_000_000_000
+    step_ns = 33_333_333
+    (ds / "timestamps_left.csv").write_text(
+        "timestamp_ns\n" + "\n".join(str(base_ns + i * step_ns) for i in range(12)),
+        encoding="utf-8",
+    )
+    (ds / "timestamps_right.csv").write_text(
+        "timestamp_ns\n" + "\n".join(str(base_ns + i * step_ns + 500_000) for i in range(12)),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "out_clean"
+    report = audit_dataset(ds, config=AuditConfig(output_dir=out_dir))
+
+    assert report.overall_status == Severity.PASS
+    assert report.calibration is not None
+    assert report.calibration.camera_model == "pinhole"
+    assert report.calibration.distortion_model == "radtan"
+    assert report.calibration.left is not None and report.calibration.left.total_param_count == 8
+    assert abs((report.calibration.baseline_m or 0.0) - 0.12) < 1e-6
+
+    assert report.video is not None and report.video.left is not None and report.video.right is not None
+    assert report.video.left.frame_count == 12
+    assert report.video.right.frame_count == 12
+    assert report.video.left.pixel_format == "yuv420p"
+    assert not report.video.left.black_borders.has_black_border
+
+    assert report.timestamps is not None and report.timestamps.left is not None
+    assert report.timestamps.left.unit == "ns"
+    assert report.timestamps.left.regression_count == 0
+    assert report.timestamps.left.jump_count == 0
+    assert report.timestamps.sync is not None
+    assert report.timestamps.sync.median_offset_ms < 1.0
+
+    assert report.stereo_qa is not None and report.stereo_qa.rectified
+    m0 = report.stereo_qa.metrics_alpha0
+    assert m0 is not None
+    assert m0.epipolar_err_median_px is not None and m0.epipolar_err_median_px < 1.0
+    assert m0.positive_disparity_ratio is not None and m0.positive_disparity_ratio > 0.95
+
+    assert (out_dir / "report.html").exists()
+    assert (out_dir / "report.json").exists()
+    assert (out_dir / "raw_pair.png").exists()
+    assert (out_dir / "rect_alpha0.png").exists()
+    assert (out_dir / "rect_alpha1.png").exists()
+    assert (out_dir / "rect_matches.png").exists()
+
+
+def test_sbs_black_borders_timestamp_anomalies_and_inverted_extrinsics_diag(tmp_path: Path) -> None:
+    ds = tmp_path / "seq_buggy"
+    ds.mkdir()
+
+    # SBS video with 16px top/bottom black borders and real positive disparity
+    l_img, r_img = _make_textured_stereo_pair(
+        disparity_px=18, black_top=16, black_bottom=14, seed=11
+    )
+    sbs_frame = np.hstack([l_img, r_img])
+    _write_mp4(ds / "stereo_sbs.mp4", [sbs_frame] * 10, fps=30)
+
+    # Deliberately invert extrinsics (T_lr stored inside T_cn_cnm1) to verify diagnostic hint!
+    (ds / "calib_camchain.yaml").write_text(
+        yaml.safe_dump(_kalibr_radtan_yaml(baseline_m=0.15, invert_t=True)),
+        encoding="utf-8",
+    )
+
+    # Shared timestamps in ms with 1 regression (frame 4 -> 5) and 1 jump (frame 6 -> 7)
+    ts_ms = [0, 33, 66, 99, 132, 120, 165, 290, 323, 356]
+    (ds / "timestamps.txt").write_text("\n".join(str(x) for x in ts_ms), encoding="utf-8")
+
+    out_dir = tmp_path / "out_buggy"
+    report = audit_dataset(ds, config=AuditConfig(output_dir=out_dir))
+
+    assert report.overall_status == Severity.FAIL
+    assert report.video is not None and report.video.layout == "sbs"
+    assert report.video.left is not None
+    assert report.video.left.eye_width == 320 and report.video.left.eye_height == 240
+    assert report.video.left.black_borders.has_black_border
+    assert report.video.left.black_borders.top_px >= 14
+    assert report.video.left.black_borders.bottom_px >= 12
+
+    assert report.timestamps is not None and report.timestamps.left is not None
+    assert report.timestamps.left.unit == "ms"
+    assert report.timestamps.left.regression_count == 1
+    assert report.timestamps.left.jump_count >= 1
+
+    # Primary QA detects inverted P2[0,3] baseline sign AND background diagnostic identifies invert_extrinsics
+    assert report.stereo_qa is not None
+    assert report.stereo_qa.metrics_alpha0 is not None
+    assert report.stereo_qa.metrics_alpha0.rectified_baseline_sign_ok is False
+    assert any(f.code == "STEREO_EXTRINSICS_SIGN_INVERTED" for f in report.findings)
+    hyps = {h.hypothesis for h in report.stereo_qa.diagnostic_hints}
+    assert "invert_extrinsics" in hyps
+
+
+def test_swapped_left_right_videos_triggers_negative_disparity_and_diag(tmp_path: Path) -> None:
+    ds = tmp_path / "seq_swapped"
+    ds.mkdir()
+    l_img, r_img = _make_textured_stereo_pair(disparity_px=18, seed=19)
+    # Deliberately save right image as left.mp4 and left image as right.mp4
+    _write_mp4(ds / "left.mp4", [r_img] * 6, fps=30)
+    _write_mp4(ds / "right.mp4", [l_img] * 6, fps=30)
+    (ds / "camchain.yaml").write_text(
+        yaml.safe_dump(_kalibr_radtan_yaml(baseline_m=0.12, invert_t=False)),
+        encoding="utf-8",
+    )
+
+    rep = audit_dataset(ds, config=AuditConfig(output_dir=tmp_path / "out_swapped"))
+    assert rep.overall_status == Severity.FAIL
+    assert rep.stereo_qa is not None and rep.stereo_qa.metrics_alpha0 is not None
+    assert rep.stereo_qa.metrics_alpha0.positive_disparity_ratio is not None
+    assert rep.stereo_qa.metrics_alpha0.positive_disparity_ratio < 0.2
+    assert any(f.code == "STEREO_DISPARITY_DIRECTION_INVALID" for f in rep.findings)
+    assert any(h.hypothesis == "swap_left_right" for h in rep.stereo_qa.diagnostic_hints)
+
+
+def test_fisheye_and_double_sphere_and_kitti_and_inventory_aggregation(tmp_path: Path) -> None:
+    # 1. Fisheye (equidistant 4 params) + OpenCV FileStorage XML + large directory aggregation
+    ds_fish = tmp_path / "seq_fisheye"
+    ds_fish.mkdir()
+    l_img, r_img = _make_textured_stereo_pair(disparity_px=14, seed=21)
+    _write_mp4(ds_fish / "left.mp4", [l_img] * 6, fps=20)
+    _write_mp4(ds_fish / "right.mp4", [r_img] * 6, fps=20)
+
+    # Create 65 dummy PNG files in a subfolder to trigger inventory aggregation (> 50)
+    frames_dir = ds_fish / "extra_frames"
+    frames_dir.mkdir()
+    for i in range(65):
+        (frames_dir / f"img_{i:04d}.png").write_bytes(b"\x89PNG" + b"0" * (20 + i))
+
+    calib_json = {
+        "camera_model": "fisheye",
+        "distortion_model": "equidistant",
+        "resolution": [320, 240],
+        "left": {"K": [[260, 0, 160], [0, 260, 120], [0, 0, 1]], "D": [0.0, 0.0, 0.0, 0.0]},
+        "right": {"K": [[260, 0, 160], [0, 260, 120], [0, 0, 1]], "D": [0.0, 0.0, 0.0, 0.0]},
+        "R": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+        "t": [-120.0, 0.0, 0.0],  # mm -> auto-inferred as 0.12 m
+    }
+    (ds_fish / "stereo_calib.json").write_text(json.dumps(calib_json), encoding="utf-8")
+
+    rep_fish = audit_dataset(ds_fish, config=AuditConfig(output_dir=tmp_path / "out_fish"))
+    assert rep_fish.calibration is not None
+    assert rep_fish.calibration.camera_model == "fisheye"
+    assert rep_fish.calibration.rectify_backend == "opencv_fisheye"
+    assert rep_fish.calibration.translation_unit_assumed == "mm"
+    assert abs((rep_fish.calibration.baseline_m or 0.0) - 0.12) < 1e-6
+    assert rep_fish.stereo_qa is not None and rep_fish.stereo_qa.rectified
+    # Verify container PTS fallback was used since no external timestamp file exists
+    assert rep_fish.timestamps is not None and rep_fish.timestamps.left is not None
+    assert rep_fish.timestamps.left.source == "video_pts"
+    assert rep_fish.timestamps.left.unit == "s"
+    # Verify large folder was aggregated
+    agg_dirs = [d for d in rep_fish.inventory.directories if d.relative_path == "extra_frames"]
+    assert len(agg_dirs) == 1 and agg_dirs[0].aggregated and agg_dirs[0].file_count == 65
+
+    # 2. Kalibr Double Sphere extended model -> parsed cleanly, warns non-OpenCV rectifiable
+    ds_ds = tmp_path / "seq_ds"
+    ds_ds.mkdir()
+    _write_mp4(ds_ds / "cam0.mp4", [l_img] * 4, fps=20)
+    _write_mp4(ds_ds / "cam1.mp4", [r_img] * 4, fps=20)
+    ds_calib = {
+        "cam0": {
+            "camera_model": "ds",
+            "distortion_model": "none",
+            "intrinsics": [-0.18, 0.59, 260.0, 260.0, 160.0, 120.0],
+            "distortion_coeffs": [],
+            "resolution": [320, 240],
+        },
+        "cam1": {
+            "camera_model": "ds",
+            "distortion_model": "none",
+            "intrinsics": [-0.18, 0.59, 260.0, 260.0, 160.0, 120.0],
+            "distortion_coeffs": [],
+            "resolution": [320, 240],
+            "T_cn_cnm1": [
+                [1.0, 0.0, 0.0, -0.10],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        },
+    }
+    (ds_ds / "camchain.yaml").write_text(yaml.safe_dump(ds_calib), encoding="utf-8")
+    rep_ds = audit_dataset(ds_ds, config=AuditConfig(output_dir=tmp_path / "out_ds"))
+    assert rep_ds.calibration is not None
+    assert rep_ds.calibration.camera_model == "double_sphere"
+    assert rep_ds.calibration.left is not None and rep_ds.calibration.left.intrinsics_param_count == 6
+    assert not rep_ds.calibration.rectifiable
+    assert any(f.code == "CALIB_MODEL_NOT_OPENCV_RECTIFIABLE" for f in rep_ds.findings)
+    assert rep_ds.stereo_qa is not None and rep_ds.stereo_qa.raw_image_path is not None
+
+
+def test_batch_mode_and_cli_and_profile(tmp_path: Path) -> None:
+    batch_root = tmp_path / "datasets_root"
+    batch_root.mkdir()
+    l_img, r_img = _make_textured_stereo_pair(disparity_px=16, seed=31)
+
+    for idx, inv in enumerate((False, True)):
+        seq = batch_root / f"run_{idx}"
+        seq.mkdir()
+        _write_mp4(seq / "left.mp4", [l_img] * 6, fps=30)
+        _write_mp4(seq / "right.mp4", [r_img] * 6, fps=30)
+        (seq / "camchain.yaml").write_text(
+            yaml.safe_dump(_kalibr_radtan_yaml(baseline_m=0.11, invert_t=inv)),
+            encoding="utf-8",
+        )
+
+    prof_path = tmp_path / "my_profile.yaml"
+    prof_path.write_text(
+        yaml.safe_dump({"name": "test_rig", "left_video": "left.mp4", "right_video": "right.mp4"}),
+        encoding="utf-8",
+    )
+    prof = DatasetProfile.from_file(prof_path)
+    assert prof.name == "test_rig"
+
+    out_batch = tmp_path / "batch_reports"
+    batch_rep = audit_batch(batch_root, config=AuditConfig(profile=prof, output_dir=out_batch))
+    assert batch_rep.total_sequences == 2
+    assert batch_rep.pass_count == 1
+    assert batch_rep.fail_count == 1
+    assert (out_batch / "index.html").exists()
+    assert (out_batch / "summary.csv").exists()
+    assert (out_batch / "summary.json").exists()
+
+    # Verify CLI invocation via Typer CliRunner
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        ["audit", str(batch_root / "run_0"), "-o", str(tmp_path / "cli_out"), "--strict"],
+    )
+    assert res.exit_code == 0, res.output
+    assert (tmp_path / "cli_out" / "report.html").exists()
+
+    res_fail = runner.invoke(
+        app,
+        ["audit", str(batch_root / "run_1"), "-o", str(tmp_path / "cli_out_fail"), "--strict"],
+    )
+    assert res_fail.exit_code == 1

@@ -1,10 +1,17 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
 [project]
 name = "dataset-tools"
 version = "0.1.0"
-description = "Toolkit for cleaning tabular, text/JSONL, and image/multimodal datasets."
+description = "Toolkit for auditing and cleaning stereo video, tabular, text/JSONL, and multimodal datasets."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    # Video / stereo media & config
+    "av",
+    "pyyaml",
     # Tabular & structured data
     "duckdb",
     "numpy",
@@ -23,10 +30,14 @@ dependencies = [
     "opencv-python-headless",
     "pillow",
     # CLI & general utilities
+    "pydantic>=2.0",
     "rich",
     "tqdm",
     "typer",
 ]
+
+[project.scripts]
+dtools = "dataset_tools.cli:app"
 
 [dependency-groups]
 dev = [
@@ -34,9 +45,12 @@ dev = [
     "ruff",
 ]
 
-[tool.uv]
-package = false
+[tool.hatch.build.targets.wheel]
+packages = ["src/dataset_tools"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
