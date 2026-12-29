@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import typer
+import yaml
 from rich.console import Console
 
 from dataset_tools.analysis.lerobot.inspect import inspect_lerobot_dataset
@@ -22,7 +23,12 @@ from dataset_tools.convert.lerobot.pipeline import (
     convert_lerobot_batch,
     convert_lerobot_dataset,
 )
-from dataset_tools.convert.lerobot.schema import ConvertConfig, InspectConfig, VideoSplitMode
+from dataset_tools.convert.lerobot.schema import (
+    ConvertConfig,
+    InspectConfig,
+    InspectProfile,
+    VideoSplitMode,
+)
 from dataset_tools.report.lerobot import (
     render_batch_convert_report,
     render_batch_inspect_report,
@@ -288,13 +294,30 @@ def lerobot_inspect_cmd(
         bool,
         typer.Option("--strict", help="若出现 FAIL 则返回非零退出码 1"),
     ] = False,
+    decode: Annotated[
+        bool,
+        typer.Option("--decode", help="抽样解码视频/图片，检查黑屏、冻帧、模糊与相机一致性"),
+    ] = False,
+    profile: Annotated[
+        Path | None,
+        typer.Option(
+            "--profile", "-p", exists=True, dir_okay=False,
+            help="可选的 YAML/JSON 检查配置（limits、gripper_dims、tracking_pairs）",
+        ),
+    ] = None,
 ) -> None:
     """体检校验 LeRobot v2.1 / v3.0 数据集（默认抽检 3 条，传 --all 全量检查）。"""
+    try:
+        checks = InspectProfile.from_file(profile) if profile else InspectProfile()
+    except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
+        raise typer.BadParameter(str(exc), param_hint="--profile") from exc
     cfg = InspectConfig(
         sample_episodes=sample_episodes,
         check_all_episodes=check_all,
         sample_datasets=sample_datasets,
         check_all_datasets=check_all,
+        decode_media=decode,
+        profile=checks,
     )
 
     if batch:

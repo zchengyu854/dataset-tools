@@ -84,7 +84,9 @@ def canonical_codec_name(encoder_or_codec: str) -> str:
     return _ENCODER_TO_CODEC_NAME.get(encoder_or_codec.lower(), encoder_or_codec.lower())
 
 
-def probe_video(path: Path, *, collect_timestamps: bool = False) -> VideoProbeInfo:
+def probe_video(
+    path: Path, *, collect_timestamps: bool = False, decode_missing_pts: bool = True
+) -> VideoProbeInfo:
     """Inspect a video file using PyAV packet demuxing (fast, exact frame count)."""
     with av.open(str(path), mode="r") as container:
         if not container.streams.video:
@@ -161,6 +163,8 @@ def probe_video(path: Path, *, collect_timestamps: bool = False) -> VideoProbeIn
     if not collect_timestamps:
         return probe
     if missing_pts or probe.time_base is None:
+        if not decode_missing_pts:
+            return probe
         return replace(probe, display_timestamps=decode_display_timestamps(path))
     time_base = probe.time_base
     display = tuple(float(pts * time_base) for pts in sorted(packet_pts))

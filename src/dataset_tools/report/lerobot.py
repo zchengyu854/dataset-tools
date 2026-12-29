@@ -6,7 +6,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from dataset_tools.common.findings import Severity
+from dataset_tools.common.findings import Finding, Severity
 from dataset_tools.convert.lerobot.schema import (
     BatchConvertReport,
     BatchLeRobotInspectReport,
@@ -21,6 +21,38 @@ def _badge(sev: Severity) -> str:
     if sev == Severity.WARN:
         return "[bold yellow]WARN[/bold yellow]"
     return "[bold red]FAIL[/bold red]"
+
+
+_RECURRING = {
+    "FEATURE_DEAD_CHANNEL", "ACTION_FROZEN", "ACTION_IDLE", "ACTION_SATURATED", "ACTION_SPIKE",
+    "SIGNAL_GLITCH", "SIGNAL_CLIPPED", "EPISODE_LOW_MOTION", "FEATURE_OUT_OF_RANGE",
+    "FEATURE_DISCONTINUITY", "GRIPPER_CHATTER", "TRACKING_STALL",
+    "VIDEO_BLACK", "VIDEO_FROZEN", "VIDEO_BLUR", "VIDEO_DECODE_ERROR", "VIDEO_TIMING_MISMATCH",
+}
+
+
+def _display_findings(findings: list[Finding], inspected: int) -> list[tuple[Finding, str]]:
+    """Collapse recurring per-episode warnings for display only."""
+    groups: dict[tuple, list[Finding]] = {}
+    keys: list[tuple | None] = []
+    for f in findings:
+        d = f.detail
+        key = None
+        if (
+            inspected >= 8 and f.severity == Severity.WARN and "episode_index" in d
+            and f.code.removeprefix("VERIFY_") in _RECURRING
+        ):
+            key = (f.code, d.get("feature"), d.get("kind"), d.get("camera"))
+            groups.setdefault(key, []).append(f)
+        keys.append(key)
+    counts = {k: len({m.detail["episode_index"] for m in ms}) for k, ms in groups.items()}
+    rows: list[tuple[Finding, str]] = []
+    for f, key in zip(findings, keys, strict=True):
+        if key is None or counts[key] < max(8, inspected / 4):
+            rows.append((f, f.message))
+        elif f is groups[key][0]:
+            rows.append((f, f"{counts[key]}/{inspected} 条 episode 出现同类问题，示例 {f.message}"))
+    return rows
 
 
 def render_inspect_report(report: LeRobotInspectReport, console: Console | None = None) -> None:
@@ -90,11 +122,19 @@ def render_inspect_report(report: LeRobotInspectReport, console: Console | None 
         t_f.add_column("级别")
         t_f.add_column("类别")
         t_f.add_column("说明")
-        for f in report.findings:
-            t_f.add_row(_badge(f.severity), f.category, f.message)
+        for f, message in _display_findings(report.findings, len(report.sampled_episode_indices)):
+            t_f.add_row(_badge(f.severity), f.category, message)
         con.print(t_f)
     else:
         con.print("[bold green]所有检查项均通过，未发现异常。[/bold green]")
+
+    if report.not_checked:
+        t_n = Table(title="4. 未执行的检查", show_header=True, header_style="bold")
+        t_n.add_column("检查项")
+        t_n.add_column("原因")
+        for name, reason in report.not_checked.items():
+            t_n.add_row(name, reason)
+        con.print(t_n)
 
 
 def render_batch_inspect_report(
@@ -192,8 +232,9 @@ def render_convert_report(report: ConvertReport, console: Console | None = None)
         t_f.add_column("级别")
         t_f.add_column("类别")
         t_f.add_column("说明")
-        for f in report.findings:
-            t_f.add_row(_badge(f.severity), f.category, f.message)
+        inspected = len(report.verification.sampled_episode_indices) if report.verification else 0
+        for f, message in _display_findings(report.findings, inspected):
+            t_f.add_row(_badge(f.severity), f.category, message)
         con.print(t_f)
     else:
         con.print("[bold green]转换及校验全部通过。[/bold green]")

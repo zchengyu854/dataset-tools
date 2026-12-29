@@ -194,7 +194,8 @@ print(report.overall_status, report.calibration.baseline_m)
      - 任务索引、空任务文本（`EMPTY_TASK_TEXT`）、非法任务类型（`TASK_FIELD_INVALID`）和 episode 引用的未知任务。
      - episode 连续性、`length > 0`、短于 1 秒的 episode、v3.0 `dataset_from_index`/`dataset_to_index` 与 length 对齐、`total_frames` 对齐。
      - stats 覆盖率、动作/观测 `std == 0`，以及 stats `count` 的合法性和与帧数的一致性。
-     - 所有数据/视频文件是否存在。
+     - 所有数据/视频文件是否存在，以及未被引用的多余文件（`UNREFERENCED_FILES`）和 v3.0 分片行数与 episode 区间是否一致（`DATA_SHARD_ROWS_MISMATCH`）。无法读取的 v3.0 分片报 `DATA_SHARD_UNREADABLE`（`FAIL`）。
+     - 占位任务文本（`PLACEHOLDER_TASK_TEXT`）、`splits`（`SPLITS_INVALID`）、v2.1 `total_videos`（`TOTAL_VIDEOS_MISMATCH`）、特征 `names` 数量（`FEATURE_NAMES_MISMATCH`）和 stats 分位数的顺序与范围（`STATS_QUANTILE_INVALID`）。
    - **深度内容抽检**：默认**抽检首/中/尾 3 条 episode**（批量模式默认抽检 **3 个数据集**），可传 `--sample-episodes N` / `--sample-datasets N` 自定义数量，或传 `--all` 执行全量检查：
      - parquet 行数、已声明特征列，以及上述五个必需列是否存在（缺失报 `REQUIRED_FIELD_MISSING`）。
      - 四个索引列的 null、整数类型与连续性（`INDEX_INVALID`），规则与转换前强制检查一致。
@@ -202,9 +203,17 @@ print(report.overall_status, report.calibration.baseline_m)
      - 时间戳单调性及与 `frame_index/fps` 对齐（含丢帧与间隔漂移）。
      - 动作整段恒定/中段冻结/起止空闲、死通道、饱和与尖峰，以及 episode stats 与实值差异。
      - 视频可解码性/分辨率/编码/fps/精确帧数；视频声明同时读取特征里的 `info` 与官方 `video_info`。
+     - 视频帧数、首尾帧时间与 episode 区间的对齐、丢帧和重复时间戳（`VIDEO_TIMING_MISMATCH`），以及 `image` 特征列是否存在（`IMAGE_COLUMN_MISSING`）。
+     - `action` 与 `observation.state` 的时间错位（`ACTION_STATE_LAG`，维度不同时按通道名配对）和 episode 分位数与实值差异（`STATS_QUANTILE_MISMATCH`）。
+     - 检查的 episode 不少于 8 条时，按数据集自身分布检查瞬时跳变（`SIGNAL_GLITCH`）、极值停留（`SIGNAL_CLIPPED`）和同任务内的低运动量（`EPISODE_LOW_MOTION`）。同类告警在大量 episode 中重复出现时，终端摘要合并显示，报告和 JSON 仍保留每条 episode 的原始告警。
    - **`--all` 额外检查**：
      - 数值轨迹重复的 episode：`DUPLICATE_EPISODE` 仅比较 action/observation 数值，不解码比较视频，并在 detail 中标出任务是否不同。
      - `meta/stats.json`：v3.0 缺失时 `WARN`，v2.1 视为可选；文件损坏或字段非法时 `FAIL`；字段缺失时 `WARN`；全局 count 与各 episode 统计核对。某特征存在无法统计的 episode 时报告覆盖率并跳过全局比较。
+     - 近似重复的数值轨迹（`NEAR_DUPLICATE_EPISODE`）。
+   - **可选检查**：
+     - `--decode`：每条 episode、每路视频或图片特征抽样解码 6 帧，检查解码失败（`VIDEO_DECODE_ERROR`）、黑屏（`VIDEO_BLACK`）、机器人运动时的冻帧（`VIDEO_FROZEN`）、模糊（`VIDEO_BLUR`）、图片分辨率（`IMAGE_RESOLUTION_MISMATCH`），以及相机接反（`CAMERA_SWAPPED`）和视角持续变化（`CAMERA_VIEW_CHANGED`）。
+     - `--profile`：通过 YAML/JSON 配置物理范围与跳变上限（`FEATURE_OUT_OF_RANGE`、`FEATURE_DISCONTINUITY`）、夹爪抖动（`GRIPPER_CHATTER`）和跟踪停滞（`TRACKING_STALL`）。
+   - 除 `DATA_SHARD_UNREADABLE` 外，上述新增检查均为 `WARN`。未执行的检查及原因记录在报告的 `not_checked` 中。
 
 ### 常用命令
 
@@ -224,10 +233,23 @@ dtools lerobot convert /path/to/datasets_parent --batch -o /path/to/output_root
 # 体检 v2.1 / v3.0 数据集（默认抽检 3 条；加 --all 全量校验；支持导出 JSON 报告）
 dtools lerobot inspect /path/to/dataset
 dtools lerobot inspect /path/to/dataset --all -o inspect_report.json --strict
+dtools lerobot inspect /path/to/dataset --all --decode --profile checks.yaml
 
 # 批量体检（默认抽检 3 个数据集，传 --all 检查全部数据集与全部 episode）
 dtools lerobot inspect /path/to/datasets_parent --batch
 dtools lerobot inspect /path/to/datasets_parent --batch --all -o batch_inspect.json --strict
+```
+
+`checks.yaml` 示例（范围可写单个数值或逐通道列表）：
+
+```yaml
+limits:
+  action:
+    min: [-3.14, -3.14, 0.0]
+    max: [3.14, 3.14, 1.0]
+    max_delta: 0.5
+gripper_dims: [2]          # action 中的夹爪通道
+tracking_pairs: [[0, 0]]   # [action 通道, observation.state 通道]，要求两者单位一致
 ```
 
 ### 关键参数速查
@@ -240,6 +262,7 @@ dtools lerobot inspect /path/to/datasets_parent --batch --all -o batch_inspect.j
 | `lerobot convert` | `--overwrite` / `--strict` | 允许覆盖已存在输出目录 / stats 缺失、count 或统计值非法、无法聚合、`meta/stats.json` 损坏，以及 episode `tasks` 类型非法时中止转换；校验 `FAIL` 默认返回退出码 1 |
 | `lerobot convert` | `--verify` / `--no-verify` / `--sample-episodes` / `--all` | 控制转换后自动校验（默认抽检 3 条，`--all` 全量校验） |
 | `lerobot inspect` | `--sample-episodes` / `--sample-datasets` / `--all` | 深度校验抽检条数（默认均 3 条）或开启全量校验 |
+| `lerobot inspect` | `--decode` / `-p, --profile` | 抽样解码画面内容 / 加载机器人相关检查配置 |
 | `lerobot inspect` | `-b, --batch` / `-o, --output` / `--strict` | 批量扫描 / 导出结构化 JSON 报告 / `FAIL` 时返回退出码 1 |
 
 ### Python API（LeRobot）

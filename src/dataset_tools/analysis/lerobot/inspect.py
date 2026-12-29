@@ -8,7 +8,7 @@ import math
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +18,27 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+from PIL import Image
 
+from dataset_tools.analysis.lerobot.quality import (
+    MIN_GROUP,
+    SignalAudit,
+    check_info_consistency,
+    check_placeholder_tasks,
+    check_quantiles,
+    check_shard_rows,
+    check_unreferenced_files,
+    episode_quantile_mismatch,
+)
+from dataset_tools.analysis.lerobot.visual import (
+    ImageColumns,
+    VisualAudit,
+    check_video_timing,
+    decode_image_samples,
+    decode_shard_samples,
+    decode_video_samples,
+    sample_indices,
+)
 from dataset_tools.common.findings import Findings, Severity
 from dataset_tools.common.sampling import select_sample_indices
 from dataset_tools.convert.lerobot.convert_v3_to_v2 import (
@@ -406,6 +426,7 @@ def _check_task_table(findings: Findings, tasks_map: dict[int, Any]) -> None:
             f"任务文本必须是字符串（task_index 如 {invalid[:5]}）",
             detail={"task_indices": invalid[:20]},
         )
+    check_placeholder_tasks(findings, tasks_map)
 
 
 def _check_episode_tasks(
@@ -524,6 +545,12 @@ def _check_episode_stats_metadata(
             f"动作/观测统计量 std 为 0（如 {flagged[:5]}）",
         )
     report_count_problems(findings, episode_count_problems(stats_by_ep, lengths, features))
+    check_quantiles(
+        findings,
+        [(f"episode {ep}:{feat}", st) for ep, stats in stats_by_ep.items()
+         for feat, st in (stats or {}).items()],
+        "episode stats",
+    )
 
 
 def _check_shape(
@@ -637,6 +664,8 @@ class _EpisodeFeatures:
     digest: Any = None
     stats: dict[str, dict[str, Any]] = field(default_factory=dict)
     skipped: dict[str, str] = field(default_factory=dict)
+    mats: dict[str, np.ndarray] = field(default_factory=dict)
+    raw_stats: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def fingerprint(self) -> str | None:
         if self.digest is None or not self.stats:
@@ -725,6 +754,8 @@ def _check_train_feature(
         return
 
     stats = _matrix_stats(mat)
+    out.mats[feat_name] = mat
+    out.raw_stats[feat_name] = stats
     num_rows = len(mat)
     if num_rows > 1:
         dead = np.flatnonzero(stats["max"] - stats["min"] <= 1e-8).tolist()
@@ -741,6 +772,12 @@ def _check_train_feature(
     ep_view = _stats_view(mat, col.shape, feat_stats)
     ep_stats = stats if ep_view is mat else _matrix_stats(ep_view)
     _compare_episode_stats(findings, ep_idx, feat_name, ep_stats, feat_stats)
+    if bad_q := episode_quantile_mismatch(ep_view, feat_stats):
+        findings.warn(
+            "stats", "STATS_QUANTILE_MISMATCH",
+            f"Episode {ep_idx}: {feat_name} 分位数与实际数据不一致 ({', '.join(bad_q)})",
+            detail={**where, "fields": bad_q},
+        )
 
     if out.digest is None:
         return
@@ -890,6 +927,7 @@ def _inspect_v21(
     info: dict[str, Any],
     cfg: InspectConfig,
     findings: Findings,
+    not_checked: dict[str, str],
 ) -> tuple[int, int, int, int, list[int], list[EpisodeCheckDetail]]:
     features = info.get("features", {}) or {}
     video_keys = [k for k, ft in features.items() if ft.get("dtype") == "video"]
@@ -1016,6 +1054,7 @@ def _inspect_v21(
     # 4. Fast file existence scan across ALL episodes
     missing_data_files: list[str] = []
     missing_video_files: list[str] = []
+    referenced: set[str] = set()
     for vk in video_keys:
         validate_video_key(vk)
 
@@ -1023,12 +1062,14 @@ def _inspect_v21(
         ep_idx = int(ep["episode_index"])
         ep_chunk = ep_idx // chunks_size
         rel_data = str(data_tpl).format(episode_chunk=ep_chunk, episode_index=ep_idx)
+        referenced.add(rel_data)
         if not (root / rel_data).is_file():
             missing_data_files.append(rel_data)
         for vk in video_keys:
             rel_vid = str(video_tpl).format(
                 episode_chunk=ep_chunk, video_key=vk, episode_index=ep_idx
             )
+            referenced.add(rel_vid)
             if not (root / rel_vid).is_file():
                 missing_video_files.append(rel_vid)
 
@@ -1043,10 +1084,23 @@ def _inspect_v21(
             f"缺失 {len(missing_video_files)} 个 episode 视频文件（如 {missing_video_files[:3]}）",
         )
 
+    check_info_consistency(
+        findings, info, features, total_episodes, video_count=total_episodes * len(video_keys)
+    )
+    bad_tpl = {f.code for f in findings} & {
+        "V21_INVALID_DATA_PATH_TEMPLATE", "V21_INVALID_VIDEO_PATH_TEMPLATE"
+    }
+    if bad_tpl:
+        not_checked["unreferenced_files"] = "路径模板不符合规范"
+    else:
+        check_unreferenced_files(
+            findings, root, str(data_tpl), str(video_tpl) if video_keys else None, referenced
+        )
+
     sampled, details = _check_samples(
         root, cfg, findings, features, episodes, lengths, set(tasks_map),
         data_tpl, video_tpl, chunks_size=chunks_size, global_fps=global_fps,
-        stats_by_ep=stats_by_ep,
+        stats_by_ep=stats_by_ep, not_checked=not_checked,
     )
     return total_episodes, total_frames, len(tasks_map), stats_coverage, sampled, details
 
@@ -1056,6 +1110,7 @@ def _inspect_v30(
     info: dict[str, Any],
     cfg: InspectConfig,
     findings: Findings,
+    not_checked: dict[str, str],
 ) -> tuple[int, int, int, int, list[int], list[EpisodeCheckDetail]]:
     features = info.get("features", {}) or {}
     video_keys = [k for k, ft in features.items() if ft.get("dtype") == "video"]
@@ -1175,10 +1230,22 @@ def _inspect_v30(
             f"缺失 {len(missing_videos)} 个 v3.0 视频文件（如 {missing_videos[:3]}）",
         )
 
+    check_info_consistency(findings, info, features, total_episodes)
+    referenced = {
+        data_tpl.format(chunk_index=c, file_index=f) for c, f in file_min_offset
+    } | {
+        video_tpl.format(video_key=vk, chunk_index=c, file_index=f)
+        for vk, c, f in referenced_videos
+    }
+    check_unreferenced_files(
+        findings, root, str(data_tpl), str(video_tpl) if video_keys else None, referenced
+    )
+    check_shard_rows(findings, root, data_tpl, episodes, file_min_offset)
+
     sampled, details = _check_samples(
         root, cfg, findings, features, episodes, lengths, set(tasks_map),
         data_tpl, video_tpl, offsets=file_min_offset, global_fps=global_fps,
-        stats_by_ep=stats_by_ep,
+        stats_by_ep=stats_by_ep, not_checked=not_checked,
     )
     return total_episodes, total_frames, len(tasks_map), stats_coverage, sampled, details
 
@@ -1198,6 +1265,7 @@ def _check_samples(
     offsets: dict[tuple[int, int], int] | None = None,
     global_fps: float | None = None,
     stats_by_ep: dict[int, dict[str, Any]] | None = None,
+    not_checked: dict[str, str] | None = None,
 ) -> tuple[list[int], list[EpisodeCheckDetail]]:
     """v2.1 stores individual episodes, v3.0 stores slices of shared files."""
     video_keys = [k for k, ft in features.items() if ft.get("dtype") == "video"]
@@ -1230,22 +1298,92 @@ def _check_samples(
         except ValueError as exc:
             stats_error = str(exc)
 
-    has_images = any((ft or {}).get("dtype") == "image" for ft in features.values())
+    not_checked = {} if not_checked is None else not_checked
+    signals = SignalAudit(
+        cfg, features, global_fps, not_checked, summarize=len(sample_positions) >= MIN_GROUP
+    )
+    visual = VisualAudit(not_checked)
+    image_keys = [k for k, ft in features.items() if (ft or {}).get("dtype") == "image"]
+    image_columns: dict[Path, set[str]] = {}
+    images = ImageColumns()
     wanted = set(non_video_features) | set(REQUIRED_FIELDS)
     index_starts = np.cumsum([0, *lengths]).tolist()
 
     def read_data(path: Path) -> pa.Table:
-        if not has_images:
+        if not image_keys:
             return pq.read_table(path)
-        # Image blobs are never inspected, so leave them on disk.
+        # Image blobs are decoded separately and only on request.
         with pq.ParquetFile(path) as handle:
-            return handle.read(columns=[n for n in handle.schema_arrow.names if n in wanted])
+            names = handle.schema_arrow.names
+            image_columns[path] = {k for k in image_keys if k in names}
+            return handle.read(columns=[n for n in names if n in wanted])
 
     read_shard = lru_cache(maxsize=1)(read_data)
     resolve_data = lru_cache(maxsize=1)(
         lambda rel: validate_path_within_root(root / rel, root, "Data parquet")
     )
-    read_video = lru_cache(maxsize=128)(probe_video)
+    read_video = lru_cache(maxsize=128)(
+        partial(probe_video, collect_timestamps=True, decode_missing_pts=False)
+    )
+
+    @lru_cache(maxsize=128)
+    def video_times(path: Path) -> np.ndarray | None:
+        stamps = read_video(path).display_timestamps
+        return None if stamps is None else np.asarray(stamps, dtype=np.float64)
+
+    shard_samples: dict[tuple[str, Path], Any] = {}
+    shard_users: dict[tuple[str, Path], list[int]] = {}
+    shard_last: dict[int, list[tuple[str, Path]]] = {}
+
+    def video_rel(vk: str, rec: dict[str, Any]) -> str | None:
+        if offsets is None:
+            ep = int(rec["episode_index"])
+            return video_tpl.format(video_key=vk, episode_chunk=ep // chunks_size, episode_index=ep)
+        vc, vf = rec.get(f"videos/{vk}/chunk_index"), rec.get(f"videos/{vk}/file_index")
+        if vc is None or vf is None:
+            return None
+        return video_tpl.format(video_key=vk, chunk_index=int(vc), file_index=int(vf))
+
+    def samples_without_pts(vk: str, path: Path, pos: int, fps: float, frames_total: int) -> Any:
+        if (vk, path) in shard_samples:
+            return shard_samples[vk, path]
+        if not shard_users:
+            resolved: dict[str, Path] = {}
+            for p in sample_positions:
+                for key in video_keys:
+                    try:
+                        rel = video_rel(key, episodes[p])
+                        if rel is not None and rel not in resolved:
+                            resolved[rel] = validate_path_within_root(root / rel, root, "Video file")
+                    except (TypeError, ValueError, KeyError, OSError):
+                        continue
+                    if rel is not None:
+                        shard_users.setdefault((key, resolved[rel]), []).append(p)
+        users = shard_users[vk, path]
+        spans: dict[int, tuple[float, float] | None] = {}
+        expected: dict[int, int] = {}
+        for p in users:
+            other = episodes[p]
+            ep = int(other["episode_index"])
+            if offsets is None:
+                spans[ep], expected[ep] = None, frames_total
+            else:
+                try:
+                    span = (
+                        float(other[f"videos/{vk}/from_timestamp"]),
+                        float(other[f"videos/{vk}/to_timestamp"]),
+                    )
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if math.isfinite(span[0]) and math.isfinite(span[1]):
+                    spans[ep], expected[ep] = span, lengths[p]
+        try:
+            result: Any = decode_shard_samples(path, spans, fps, expected)
+        except (OSError, ValueError, IndexError, av.error.FFmpegError) as exc:
+            result = exc
+        shard_samples[vk, path] = result
+        shard_last.setdefault(users[-1], []).append((vk, path))
+        return result
 
     for pos in sample_positions:
         rec = episodes[pos]
@@ -1265,6 +1403,7 @@ def _check_samples(
         parquet_rows: int | None = None
         ts_monotonic: bool | None = None
         ep_table = None
+        start, length = 0, expected_len
         if data_path.is_file():
             try:
                 if offsets is None:
@@ -1322,6 +1461,41 @@ def _check_samples(
                 global_acc[name] = _merge_global_stats(acc, part)
                 cov["episodes"] += 1
                 cov["frames"] += frames
+        signals.observe(findings, ep_idx, repr(rec.get("tasks")), feats.mats, feats.raw_stats)
+        motion = feats.mats.get("action", feats.mats.get("observation.state"))
+        if image_keys and cfg.decode_media and (ep_table is None or not ep_table.num_rows):
+            not_checked["media_decode"] = "部分图片数据不可用，画面检查未执行"
+        if image_keys and ep_table is not None:
+            present = image_columns.get(data_path, set())
+            absent = [k for k in image_keys if k not in present]
+            if absent:
+                findings.warn(
+                    "data", "IMAGE_COLUMN_MISSING",
+                    f"Episode {ep_idx}: parquet 缺少图片特征列 {absent[:5]}",
+                    detail={"episode_index": ep_idx, "features": absent},
+                )
+            if cfg.decode_media and ep_table.num_rows:
+                idx = sample_indices(ep_table.num_rows)
+                for key in image_keys:
+                    if key not in present:
+                        continue
+                    try:
+                        column = images.read(data_path, key, start, ep_table.num_rows)
+                        frames, sizes = decode_image_samples(root, column, idx)
+                    except (OSError, ValueError, TypeError, SyntaxError, pa.ArrowException,
+                            Image.DecompressionBombError) as exc:
+                        visual.error(findings, ep_idx, key, exc)
+                        continue
+                    exp_hw = _expected_hw_from_feature(features.get(key) or {})
+                    bad = next((s for s in sizes if s != exp_hw), None)
+                    if exp_hw is not None and bad is not None:
+                        findings.warn(
+                            "data", "IMAGE_RESOLUTION_MISMATCH",
+                            f"Episode {ep_idx} [{key}]: 图片分辨率与 info.json 声明不一致",
+                            detail={"episode_index": ep_idx, "camera": key,
+                                    "expected": list(exp_hw), "actual": list(bad)},
+                        )
+                    visual.observe(findings, ep_idx, key, idx, frames, motion)
         del feats, ep_table
 
         video_frames: dict[str, int] = {}
@@ -1329,15 +1503,10 @@ def _check_samples(
         video_resolutions: dict[str, str] = {}
 
         for vk in video_keys:
-            if offsets is None:
-                rel_vid = video_tpl.format(video_key=vk, **location)
-            else:
-                vc = rec.get(f"videos/{vk}/chunk_index")
-                vf = rec.get(f"videos/{vk}/file_index")
-                if vc is None or vf is None:
-                    issues.append(f"[{vk}] 缺少视频分片元数据")
-                    continue
-                rel_vid = video_tpl.format(video_key=vk, chunk_index=int(vc), file_index=int(vf))
+            rel_vid = video_rel(vk, rec)
+            if rel_vid is None:
+                issues.append(f"[{vk}] 缺少视频分片元数据")
+                continue
             vid_path = validate_path_within_root(root / rel_vid, root, "Video file")
             if not vid_path.is_file():
                 issues.append(f"[{vk}] 缺失视频: {rel_vid}")
@@ -1395,6 +1564,50 @@ def _check_samples(
                         issues.append(
                             f"[{vk}] 时间区间估算帧数 ({est_frames}) 与 episode length ({expected_len}) 偏差过大"
                         )
+                times = video_times(vid_path)
+                if times is None:
+                    not_checked["video_timing"] = "部分视频缺少帧时间戳"
+                else:
+                    timing_fps = declared_fps or vp.avg_fps or global_fps
+                    if timing_fps and (offsets is None or start_s < end_s):
+                        check_video_timing(
+                            findings, ep_idx, vk, times, timing_fps, expected_len,
+                            None if offsets is None else (start_s, end_s), video_frames[vk],
+                        )
+                if cfg.decode_media:
+                    idx, frames, error = [], [], None
+                    if times is None:
+                        found = samples_without_pts(
+                            vk, vid_path, pos, vp.avg_fps or global_fps or 30.0, vp.frame_count
+                        )
+                        if isinstance(found, Exception):
+                            error = found
+                        elif found is None:
+                            not_checked["media_decode"] = "部分视频缺少帧时间戳，无法定位画面"
+                        else:
+                            idx, frames = found.get(ep_idx, ([], []))
+                    else:
+                        base, count = 0, times.size
+                        if offsets is not None:
+                            half = 0.5 / max(fps_use, 1.0)
+                            base = int(np.searchsorted(times, start_s - half))
+                            count = int(np.searchsorted(times, end_s - half)) - base
+                        idx = sample_indices(count)
+                        if idx:
+                            try:
+                                frames = decode_video_samples(
+                                    vid_path, times, [base + i for i in idx]
+                                )
+                            except (OSError, ValueError, IndexError, av.error.FFmpegError) as exc:
+                                error = exc
+                    if error is not None:
+                        visual.error(findings, ep_idx, vk, error)
+                    elif idx:
+                        visual.observe(findings, ep_idx, vk, idx, frames, motion)
+                    else:
+                        not_checked.setdefault(
+                            "media_decode", "部分视频没有可抽样的帧，画面检查未执行"
+                        )
                 exp_hw = _expected_hw_from_feature(features.get(vk, {}))
                 if exp_hw is not None and (vp.height, vp.width) != exp_hw:
                     issues.append(
@@ -1402,6 +1615,9 @@ def _check_samples(
                     )
             except (OSError, ValueError, av.error.FFmpegError) as exc:
                 issues.append(f"[{vk}] 视频探测失败: {exc}")
+
+        for done in shard_last.pop(pos, ()):
+            shard_samples.pop(done, None)
 
         if issues:
             findings.fail(
@@ -1424,11 +1640,23 @@ def _check_samples(
             )
         )
 
+    images.close()
+    shard_samples.clear()
     read_shard.cache_clear()
+    video_times.cache_clear()
+    read_video.cache_clear()
+    dup_groups = [eps for eps in fingerprints.values() if len(eps) > 1]
+    signals.finish(findings, dup_groups)
+    if video_keys or image_keys:
+        if cfg.decode_media:
+            visual.finish(findings)
+        else:
+            not_checked["media_decode"] = "未开启 --decode，未检查画面内容"
     if not cfg.check_all_episodes:
+        not_checked["duplicate_episode"] = "仅在 --all 全量检查时执行"
+        not_checked["global_stats"] = "仅在 --all 全量检查时执行"
         return sampled_ep_indices, details
 
-    dup_groups = [eps for eps in fingerprints.values() if len(eps) > 1]
     if dup_groups:
         tasks_of = {int(rec["episode_index"]): repr(rec.get("tasks")) for rec in episodes}
         tasks_differ = [
@@ -1540,12 +1768,17 @@ def _check_global_stats(
                 f"meta/stats.json 缺少特征 {feat}",
                 detail={"feature": feat, "fields": list(STAT_KEYS)},
             )
+    valid_stats: list[tuple[str, Any]] = []
     for feat, stored in global_stats.items():
         count = _validate_global_feature_stats(findings, feat, stored, features.get(feat))
+        if count is not None:
+            valid_stats.append((feat, stored))
         if count is not None:
             problem = global_count_problem(feat, count, stats_by_ep, lengths, features)
             if problem is not None:
                 report_count_problems(findings, [problem])
+
+    check_quantiles(findings, valid_stats, V30_STATS_PATH)
 
     total_episodes = len(all_lengths)
     for feat in train_names:
@@ -1598,6 +1831,7 @@ def inspect_lerobot_dataset(
         raise FileNotFoundError(f"Dataset directory does not exist: {root}")
 
     findings = Findings()
+    not_checked: dict[str, str] = {}
     info_path = root / V21_INFO_PATH
     if not info_path.is_file():
         findings.fail("meta", "INFO_JSON_MISSING", f"未找到 LeRobot 元数据文件: {V21_INFO_PATH}")
@@ -1639,11 +1873,11 @@ def inspect_lerobot_dataset(
         )
     if version == LEROBOT_V21:
         tot_ep, tot_fr, tot_tasks, stats_cov, sampled_eps, details = _inspect_v21(
-            root, info, cfg, findings
+            root, info, cfg, findings, not_checked
         )
     elif version == LEROBOT_V30:
         tot_ep, tot_fr, tot_tasks, stats_cov, sampled_eps, details = _inspect_v30(
-            root, info, cfg, findings
+            root, info, cfg, findings, not_checked
         )
     else:
         findings.fail(
@@ -1677,6 +1911,7 @@ def inspect_lerobot_dataset(
         checked_all_episodes=(len(sampled_eps) == tot_ep),
         episode_details=details,
         findings=findings,
+        not_checked=not_checked,
     )
     _maybe_write_json(report, output_json)
     return report

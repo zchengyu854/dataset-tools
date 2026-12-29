@@ -10,7 +10,8 @@ from typing import Any, Literal
 
 import numpy as np
 import pyarrow as pa
-from pydantic import BaseModel, Field
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
 
 from dataset_tools.common.findings import Finding, Findings, Severity
 
@@ -73,6 +74,39 @@ class ConvertConfig(BaseModel):
     verify_all: bool = False
 
 
+Bound = float | list[float]
+
+
+class FeatureLimit(BaseModel):
+    """User-supplied physical bounds for one numeric feature."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    min: Bound | None = None
+    max: Bound | None = None
+    max_delta: Bound | None = None
+
+
+class InspectProfile(BaseModel):
+    """Robot-specific checks that cannot be inferred from the data alone."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    limits: dict[str, FeatureLimit] = Field(default_factory=dict)
+    gripper_dims: list[int] = Field(default_factory=list)
+    tracking_pairs: list[tuple[int, int]] = Field(default_factory=list)
+
+    @classmethod
+    def from_file(cls, path: Path) -> InspectProfile:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw) if path.suffix.lower() == ".json" else yaml.safe_load(raw)
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            raise TypeError(f"Profile file must contain a mapping: {path}")
+        return cls.model_validate(data)
+
+
 class InspectConfig(BaseModel):
     """Runtime configuration for LeRobot dataset inspection."""
 
@@ -80,6 +114,8 @@ class InspectConfig(BaseModel):
     check_all_episodes: bool = False
     sample_datasets: int = 3
     check_all_datasets: bool = False
+    decode_media: bool = False
+    profile: InspectProfile = Field(default_factory=InspectProfile)
 
 
 # ---------------------------------------------------------------------------
@@ -120,6 +156,7 @@ class LeRobotInspectReport(BaseModel):
     checked_all_episodes: bool = False
     episode_details: list[EpisodeCheckDetail] = Field(default_factory=list)
     findings: list[Finding] = Field(default_factory=list)
+    not_checked: dict[str, str] = Field(default_factory=dict)
 
 
 class BatchInspectRow(BaseModel):
