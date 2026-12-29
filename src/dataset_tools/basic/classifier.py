@@ -58,6 +58,14 @@ def _safe_opt_float(val: Any) -> float | None:
     return None
 
 
+def _feature_video_info(fspec: dict[str, Any]) -> dict[str, Any]:
+    info = fspec.get("info")
+    if isinstance(info, dict) and info:
+        return info
+    video_info = fspec.get("video_info")
+    return video_info if isinstance(video_info, dict) else {}
+
+
 def _normalize_feature_names(raw_names: Any) -> list[str]:
     if isinstance(raw_names, list):
         return [str(x) for x in raw_names]
@@ -98,7 +106,7 @@ def _parse_lerobot_feature(
         dtype=raw_dtype if isinstance(raw_dtype, str) else "unknown",
         shape=shape,
         names=_normalize_feature_names(fspec.get("names")),
-        video_info=fspec.get("info") if isinstance(fspec.get("info"), dict) else {},
+        video_info=_feature_video_info(fspec),
     )
 
 

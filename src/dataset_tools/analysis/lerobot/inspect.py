@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -36,8 +37,57 @@ from dataset_tools.convert.lerobot.schema import (
     compute_overall_status,
     validate_path_within_root,
     validate_video_key,
+    video_feature_meta,
 )
 from dataset_tools.convert.lerobot.video import canonical_codec_name, probe_video
+
+
+def _parse_positive_fps(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return value
+
+
+def _fps_close(actual: float, declared: float) -> bool:
+    return abs(actual - declared) <= max(0.05, 0.02 * max(actual, declared))
+
+
+def _declared_shape(feature: dict[str, Any]) -> list[int] | None:
+    shape = feature.get("shape")
+    if not isinstance(shape, list) or not shape:
+        return None
+    dims: list[int] = []
+    for item in shape:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        if isinstance(item, float) and not item.is_integer():
+            return None
+        dims.append(int(item))
+    return dims
+
+
+def _parquet_column_shape(column: Any) -> list[int] | None:
+    typ = column.type
+    if pa.types.is_fixed_size_list(typ):
+        return [int(typ.list_size)]
+    if pa.types.is_list(typ) or pa.types.is_large_list(typ):
+        if len(column) == 0:
+            return None
+        lengths = pc.list_value_length(column)
+        min_len = pc.min(lengths).as_py()
+        max_len = pc.max(lengths).as_py()
+        if min_len is None or max_len is None:
+            return None
+        if int(min_len) != int(max_len):
+            return [-1]
+        return [int(min_len)]
+    return [1]
 
 
 def _expected_hw_from_feature(ft: dict[str, Any]) -> tuple[int, int] | None:
@@ -53,8 +103,8 @@ def _expected_hw_from_feature(ft: dict[str, Any]) -> tuple[int, int] | None:
         if shape[0] in (1, 3, 4) and shape[2] not in (1, 3, 4):
             return int(shape[1]), int(shape[2])
         return int(shape[0]), int(shape[1])
-    ft_info = ft.get("info")
-    if isinstance(ft_info, dict) and ft_info.get("video.height") and ft_info.get("video.width"):
+    ft_info = video_feature_meta(ft)
+    if ft_info.get("video.height") and ft_info.get("video.width"):
         return int(ft_info["video.height"]), int(ft_info["video.width"])
     return None
 
@@ -66,6 +116,7 @@ def _check_parquet_episode_table(
     expected_length: int,
     valid_task_indices: set[int],
     non_video_features: list[str],
+    features: dict[str, Any],
     issues: list[str],
 ) -> tuple[int, bool | None]:
     num_rows = int(table.num_rows)
@@ -76,6 +127,20 @@ def _check_parquet_episode_table(
     missing_cols = [f for f in non_video_features if f not in cols]
     if missing_cols:
         issues.append(f"parquet 缺失特征列: {', '.join(missing_cols[:5])}")
+
+    for feat_name in non_video_features:
+        if feat_name not in cols or num_rows <= 0:
+            continue
+        declared = _declared_shape(features.get(feat_name) or {})
+        if declared is None or len(declared) != 1:
+            continue
+        actual = _parquet_column_shape(table.column(feat_name))
+        if actual is None:
+            continue
+        if actual == [-1]:
+            issues.append(f"{feat_name} 列向量长度不一致")
+        elif actual != declared:
+            issues.append(f"{feat_name} 实际 shape {actual} != info.json {declared}")
 
     if "episode_index" in cols and num_rows > 0:
         bad_ep = pc.any(pc.not_equal(table.column("episode_index"), ep_idx)).as_py()
@@ -120,6 +185,7 @@ def _inspect_v21(
     chunks_size = int(info.get("chunks_size") or DEFAULT_CHUNK_SIZE)
     data_tpl = info.get("data_path") or V21_DATA_PATH_TEMPLATE
     video_tpl = info.get("video_path") or V21_VIDEO_PATH_TEMPLATE
+    global_fps = _parse_positive_fps(info.get("fps"))
 
     # Check v2.1 info.json schema conventions & safe template formatting
     if "data_files_size_in_mb" in info or "video_files_size_in_mb" in info:
@@ -197,7 +263,15 @@ def _inspect_v21(
         )
 
     total_episodes = len(episodes)
-    lengths = [int(r.get("length", 0)) for r in episodes]
+    lengths = [int(r.get("length", 0) or 0) for r in episodes]
+    invalid_lengths = [
+        int(ep["episode_index"]) for ep, length in zip(episodes, lengths, strict=True) if length <= 0
+    ]
+    if invalid_lengths:
+        findings.fail(
+            "meta", "EPISODE_LENGTH_INVALID",
+            f"存在 length <= 0 的 episode（如 {invalid_lengths[:5]}）",
+        )
     total_frames = sum(lengths)
 
     if info.get("total_episodes") is not None and total_episodes != int(info["total_episodes"]):
@@ -290,7 +364,7 @@ def _inspect_v21(
 
     sampled, details = _check_samples(
         root, cfg, findings, features, episodes, lengths, set(tasks_map),
-        data_tpl, video_tpl, chunks_size=chunks_size,
+        data_tpl, video_tpl, chunks_size=chunks_size, global_fps=global_fps,
     )
     return total_episodes, total_frames, len(tasks_map), stats_coverage, sampled, details
 
@@ -305,7 +379,7 @@ def _inspect_v30(
     video_keys = [k for k, ft in features.items() if ft.get("dtype") == "video"]
     data_tpl = info.get("data_path") or V30_DATA_PATH_TEMPLATE
     video_tpl = info.get("video_path") or V30_VIDEO_PATH_TEMPLATE
-    global_fps = float(info["fps"]) if info.get("fps") else 30.0
+    global_fps = _parse_positive_fps(info.get("fps"))
 
     # 1. Tasks
     tasks_map: dict[int, str] = {}
@@ -336,12 +410,49 @@ def _inspect_v30(
         )
 
     total_episodes = len(episodes)
-    lengths = [
-        int(r["length"])
-        if r.get("length") is not None
-        else (int(r["dataset_to_index"]) - int(r["dataset_from_index"]))
-        for r in episodes
+    lengths: list[int] = []
+    for rec in episodes:
+        try:
+            if rec.get("length") is not None:
+                lengths.append(int(rec["length"]))
+            else:
+                lengths.append(int(rec["dataset_to_index"]) - int(rec["dataset_from_index"]))
+        except (KeyError, TypeError, ValueError):
+            lengths.append(0)
+    invalid_lengths = [
+        int(ep["episode_index"]) for ep, length in zip(episodes, lengths, strict=True) if length <= 0
     ]
+    if invalid_lengths:
+        findings.fail(
+            "meta", "EPISODE_LENGTH_INVALID",
+            f"存在 length <= 0 的 episode（如 {invalid_lengths[:5]}）",
+        )
+    range_mismatches: list[int] = []
+    discontinuous: list[int] = []
+    prev_to = 0
+    for rec, length in zip(episodes, lengths, strict=True):
+        ep_idx = int(rec["episode_index"])
+        try:
+            from_idx = int(rec["dataset_from_index"])
+            to_idx = int(rec["dataset_to_index"])
+        except (KeyError, TypeError, ValueError):
+            range_mismatches.append(ep_idx)
+            continue
+        if to_idx - from_idx != length:
+            range_mismatches.append(ep_idx)
+        if from_idx != prev_to:
+            discontinuous.append(ep_idx)
+        prev_to = to_idx
+    if range_mismatches:
+        findings.fail(
+            "meta", "EPISODE_LENGTH_INDEX_MISMATCH",
+            f"episode length 与 dataset_from_index/dataset_to_index 不一致（如 {range_mismatches[:5]}）",
+        )
+    if discontinuous:
+        findings.fail(
+            "meta", "DATASET_INDEX_DISCONTINUOUS",
+            f"dataset_from_index/dataset_to_index 不连续或存在重叠/空洞（如 episode {discontinuous[:5]}）",
+        )
     total_frames = sum(lengths)
 
     if info.get("total_episodes") is not None and total_episodes != int(info["total_episodes"]):
@@ -374,8 +485,11 @@ def _inspect_v30(
     file_min_offset: dict[tuple[int, int], int] = {}
     referenced_videos: set[tuple[str, int, int]] = set()
     for r in episodes:
-        key = int(r["data/chunk_index"]), int(r["data/file_index"])
-        start = int(r["dataset_from_index"])
+        try:
+            key = int(r["data/chunk_index"]), int(r["data/file_index"])
+            start = int(r["dataset_from_index"])
+        except (KeyError, TypeError, ValueError):
+            continue
         file_min_offset[key] = min(start, file_min_offset.get(key, start))
         for vk in video_keys:
             c_col = f"videos/{vk}/chunk_index"
@@ -424,7 +538,7 @@ def _check_samples(
     *,
     chunks_size: int = DEFAULT_CHUNK_SIZE,
     offsets: dict[tuple[int, int], int] | None = None,
-    global_fps: float = 30.0,
+    global_fps: float | None = None,
 ) -> tuple[list[int], list[EpisodeCheckDetail]]:
     """v2.1 stores individual episodes, v3.0 stores slices of shared files."""
     video_keys = [k for k, ft in features.items() if ft.get("dtype") == "video"]
@@ -471,6 +585,7 @@ def _check_samples(
                     expected_length=expected_len,
                     valid_task_indices=valid_task_indices,
                     non_video_features=non_video_features,
+                    features=features,
                     issues=issues,
                 )
             except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
@@ -500,24 +615,42 @@ def _check_samples(
                 vp = read_video(vid_path)
                 video_codecs[vk] = vp.codec
                 video_resolutions[vk] = f"{vp.width}x{vp.height}"
+                ft_info = video_feature_meta(features.get(vk, {}) or {})
+                raw_video_fps = ft_info.get("video.fps")
+                declared_fps = _parse_positive_fps(raw_video_fps)
+                if raw_video_fps is not None and declared_fps is None:
+                    issues.append(f"[{vk}] video.fps 非法: {raw_video_fps!r}")
+                elif declared_fps is None:
+                    declared_fps = global_fps
+                if (
+                    declared_fps is not None
+                    and vp.avg_fps is not None
+                    and not _fps_close(float(vp.avg_fps), declared_fps)
+                ):
+                    findings.fail(
+                        "video", "VIDEO_FPS_MISMATCH",
+                        f"Episode {ep_idx} [{vk}]: 视频 fps ({vp.avg_fps}) 与声明 fps ({declared_fps}) 不一致",
+                    )
+                    issues.append(
+                        f"[{vk}] 视频 fps ({vp.avg_fps}) != 声明 fps ({declared_fps})"
+                    )
+                exp_codec = ft_info.get("video.codec")
+                if exp_codec and canonical_codec_name(vp.codec) != canonical_codec_name(str(exp_codec)):
+                    findings.warn(
+                        "video", "VIDEO_CODEC_MISMATCH",
+                        f"Episode {ep_idx} [{vk}]: 实际编码 '{vp.codec}' 与 "
+                        f"info.json 声明 '{exp_codec}' 不一致",
+                    )
                 if offsets is None:
                     video_frames[vk] = vp.frame_count
                     if vp.frame_count != expected_len:
                         issues.append(
                             f"[{vk}] 视频帧数 ({vp.frame_count}) != episode length ({expected_len})"
                         )
-                    ft_info = (features.get(vk, {}).get("info") or {})
-                    exp_codec = ft_info.get("video.codec")
-                    if exp_codec and canonical_codec_name(vp.codec) != canonical_codec_name(str(exp_codec)):
-                        findings.warn(
-                            "video", "VIDEO_CODEC_MISMATCH",
-                            f"Episode {ep_idx} [{vk}]: 实际编码 '{vp.codec}' 与 "
-                            f"info.json 声明 '{exp_codec}' 不一致",
-                        )
                 else:
                     start_s = float(rec[f"videos/{vk}/from_timestamp"])
                     end_s = float(rec[f"videos/{vk}/to_timestamp"])
-                    fps_use = vp.avg_fps or global_fps
+                    fps_use = vp.avg_fps or global_fps or 30.0
                     est_frames = round((end_s - start_s) * fps_use)
                     video_frames[vk] = est_frames
 
@@ -599,7 +732,11 @@ def inspect_lerobot_dataset(
     features = info.get("features", {}) or {}
     video_keys = [k for k, ft in features.items() if ft.get("dtype") == "video"]
     feature_keys = list(features.keys())
-    fps = float(info["fps"]) if info.get("fps") is not None else None
+    fps = _parse_positive_fps(info.get("fps"))
+    if info.get("fps") is None:
+        findings.fail("meta", "FPS_MISSING", "meta/info.json 缺失 fps")
+    elif fps is None:
+        findings.fail("meta", "FPS_INVALID", f"meta/info.json fps 非法: {info.get('fps')!r}")
     robot_type = str(info["robot_type"]) if info.get("robot_type") is not None else None
     chunks_size = int(info.get("chunks_size") or DEFAULT_CHUNK_SIZE)
     total_chunks = int(info["total_chunks"]) if info.get("total_chunks") is not None else None

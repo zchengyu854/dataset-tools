@@ -204,6 +204,17 @@ class BatchConvertReport(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def video_feature_meta(feature: dict[str, Any] | None) -> dict[str, Any]:
+    """Return LeRobot video metadata from either `info` or official `video_info`."""
+    if not isinstance(feature, dict):
+        return {}
+    info = feature.get("info")
+    if isinstance(info, dict) and info:
+        return info
+    video_info = feature.get("video_info")
+    return video_info if isinstance(video_info, dict) else {}
+
+
 def validate_video_key(video_key: str) -> None:
     """Validate that a LeRobot video feature key is safe as a single path segment."""
     if (

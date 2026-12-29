@@ -929,11 +929,19 @@ def check_tabular_group_consistency(sampled: list[TabularFileInfo]) -> list[str]
     return [f"列数不一致: {col_counts}"] if len(col_counts) > 1 else ["列名或列类型 Schema 不一致"]
 
 
+def _structured_series_stem(relative_path: str) -> str:
+    stem = Path(relative_path).stem
+    stripped = stem.rstrip("0123456789_-")
+    return stripped or "<numeric>"
+
+
 def check_structured_group_consistency(sampled: list[StructuredFileInfo]) -> list[str]:
     if len(sampled) < 2:
         return []
     issues = [m for m in (_diff_attr(sampled, lambda s: s.root_type, "根结构类型"),) if m]
-    if len({tuple(sorted(s.top_keys)) for s in sampled if s.top_keys}) > 1:
+    # info.json and stats.json share a directory but are different documents.
+    stems = {_structured_series_stem(item.relative_path) for item in sampled}
+    if len(stems) == 1 and len({tuple(sorted(s.top_keys)) for s in sampled if s.top_keys}) > 1:
         issues.append("顶层键集合不一致")
     return issues
 

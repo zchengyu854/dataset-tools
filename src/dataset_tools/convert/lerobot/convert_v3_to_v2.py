@@ -52,6 +52,7 @@ from dataset_tools.convert.lerobot.schema import (
     unflatten_dict,
     validate_path_within_root,
     validate_video_key,
+    video_feature_meta,
 )
 from dataset_tools.convert.lerobot.video import (
     EpisodeVideoSpec,
@@ -364,7 +365,7 @@ def _convert_videos(
             )
             continue
 
-        ft_info = info.get("features", {}).get(vk, {}).get("info", {}) or {}
+        ft_info = video_feature_meta(info.get("features", {}).get(vk, {}) or {})
         key_fps = float(ft_info["video.fps"]) if ft_info.get("video.fps") else global_fps
 
         for (chunk_idx, file_idx), records in sorted(grouped.items()):
@@ -574,7 +575,10 @@ def _build_v21_info(
             ft.pop("fps", None)
         elif key in codec_updates:
             new_codec, new_pix_fmt = codec_updates[key]
-            ft_info = ft.setdefault("info", {})
+            meta_key = "info" if isinstance(ft.get("info"), dict) else (
+                "video_info" if isinstance(ft.get("video_info"), dict) else "info"
+            )
+            ft_info = ft.setdefault(meta_key, {})
             if isinstance(ft_info, dict):
                 ft_info["video.codec"] = new_codec
                 ft_info["video.pix_fmt"] = new_pix_fmt

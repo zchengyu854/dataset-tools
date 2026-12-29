@@ -53,6 +53,7 @@ from dataset_tools.convert.lerobot.schema import (
     to_serializable,
     validate_path_within_root,
     validate_video_key,
+    video_feature_meta,
 )
 from dataset_tools.convert.lerobot.video import (
     ConcatVideoResult,
@@ -84,14 +85,6 @@ def _advance_shard(chunk_index: int, file_index: int, chunks_size: int) -> tuple
     if file_index >= chunks_size:
         return chunk_index + 1, 0
     return chunk_index, file_index
-
-
-def _video_feature_meta(feature: dict[str, Any]) -> dict[str, Any]:
-    info = feature.get("info")
-    if isinstance(info, dict) and info:
-        return info
-    video_info = feature.get("video_info")
-    return video_info if isinstance(video_info, dict) else {}
 
 
 def load_v21_tasks(root: Path) -> list[tuple[int, str]]:
@@ -797,7 +790,7 @@ def _convert_videos(
     for vk in video_keys:
         validate_video_key(vk)
         shards = _plan_video_shards(root, episodes, vk, chunks_size, video_template, size_limit_mb)
-        ft_info = _video_feature_meta(info.get("features", {}).get(vk, {}) or {})
+        ft_info = video_feature_meta(info.get("features", {}).get(vk, {}) or {})
         declared_by_key[vk] = ft_info
         key_fps = float(ft_info["video.fps"]) if ft_info.get("video.fps") else global_fps
         for shard in shards:

@@ -1052,3 +1052,122 @@ def test_empty_v30_episodes_and_tasks_are_rejected(tmp_path: Path) -> None:
     assert list(tmp_path.glob(".empty_v30_tasks_out_*")) == []
 
 
+def _finding_codes(report) -> set[str]:
+    return {finding.code for finding in report.findings}
+
+
+def test_inspect_full_scan_catches_unsampled_length_errors(tmp_path: Path) -> None:
+    src_v3 = _create_synthetic_v30_dataset(
+        tmp_path / "len_v3", episode_lengths=[5, 5, 5, 5, 5], video_keys=[]
+    )
+    dst_v21 = tmp_path / "len_v21"
+    convert_lerobot_dataset(src_v3, dst_v21, ConvertConfig(verify=False))
+
+    episodes_path = dst_v21 / "meta" / "episodes.jsonl"
+    with jsonlines.open(episodes_path) as reader:
+        episodes = list(reader)
+    episodes[1]["length"] = 0
+    with jsonlines.open(episodes_path, mode="w") as writer:
+        writer.write_all(episodes)
+
+    v21_report = inspect_lerobot_dataset(dst_v21)
+    assert v21_report.sampled_episode_indices == [0, 2, 4]
+    assert v21_report.overall_status == Severity.FAIL
+    assert "EPISODE_LENGTH_INVALID" in _finding_codes(v21_report)
+
+    ep_path = next((src_v3 / "meta" / "episodes").glob("chunk-*/file-*.parquet"))
+    table = pq.read_table(ep_path)
+    lengths = table.column("length").to_pylist()
+    lengths[1] = 4
+    table = table.set_column(
+        table.schema.get_field_index("length"), "length", pa.array(lengths, type=pa.int64())
+    )
+    pq.write_table(table, ep_path)
+
+    v30_report = inspect_lerobot_dataset(src_v3)
+    assert v30_report.sampled_episode_indices == [0, 2, 4]
+    assert v30_report.overall_status == Severity.FAIL
+    assert "EPISODE_LENGTH_INDEX_MISMATCH" in _finding_codes(v30_report)
+
+    missing_cols = tmp_path / "missing_cols_v3"
+    _create_synthetic_v30_dataset(missing_cols, episode_lengths=[5, 5], video_keys=[])
+    ep_path = next((missing_cols / "meta" / "episodes").glob("chunk-*/file-*.parquet"))
+    table = pq.read_table(ep_path).drop(["length", "dataset_from_index", "dataset_to_index"])
+    pq.write_table(table, ep_path)
+    missing_report = inspect_lerobot_dataset(missing_cols)
+    assert missing_report.overall_status == Severity.FAIL
+    assert "EPISODE_LENGTH_INDEX_MISMATCH" in _finding_codes(missing_report)
+
+
+def test_inspect_fps_shape_and_video_info_checks(tmp_path: Path) -> None:
+    src = _create_synthetic_v30_dataset(
+        tmp_path / "meta_v3",
+        episode_lengths=[5, 5, 5, 5, 5],
+        video_keys=["observation.images.top"],
+    )
+    info_path = src / "meta" / "info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+
+    bad_fps = json.loads(json.dumps(info))
+    bad_fps["fps"] = "not_a_number"
+    info_path.write_text(json.dumps(bad_fps), encoding="utf-8")
+    fps_report = inspect_lerobot_dataset(src)
+    assert fps_report.overall_status == Severity.FAIL
+    assert "FPS_INVALID" in _finding_codes(fps_report)
+
+    missing_fps = json.loads(json.dumps(info))
+    missing_fps.pop("fps")
+    missing_fps["features"]["observation.images.top"]["info"].pop("video.fps")
+    info_path.write_text(json.dumps(missing_fps), encoding="utf-8")
+    missing_report = inspect_lerobot_dataset(src)
+    assert missing_report.overall_status == Severity.FAIL
+    assert "FPS_MISSING" in _finding_codes(missing_report)
+    assert "VIDEO_FPS_MISMATCH" not in _finding_codes(missing_report)
+
+    bad_video_fps_value = json.loads(json.dumps(info))
+    bad_video_fps_value["features"]["observation.images.top"]["info"]["video.fps"] = "abc"
+    info_path.write_text(json.dumps(bad_video_fps_value), encoding="utf-8")
+    bad_video_fps_report = inspect_lerobot_dataset(src)
+    assert bad_video_fps_report.overall_status == Severity.FAIL
+    assert any(
+        "video.fps 非法" in issue
+        for detail in bad_video_fps_report.episode_details
+        for issue in detail.issues
+    )
+
+    bad_shape = json.loads(json.dumps(info))
+    bad_shape["features"]["action"]["shape"] = [3]
+    info_path.write_text(json.dumps(bad_shape), encoding="utf-8")
+    shape_report = inspect_lerobot_dataset(src)
+    assert shape_report.overall_status == Severity.FAIL
+    assert "EPISODE_CHECK_FAILED" in _finding_codes(shape_report)
+    assert any("shape" in issue for detail in shape_report.episode_details for issue in detail.issues)
+
+    bad_video_fps = json.loads(json.dumps(info))
+    feature = bad_video_fps["features"]["observation.images.top"]
+    feature["video_info"] = feature.pop("info")
+    feature["video_info"]["video.fps"] = 30.0
+    info_path.write_text(json.dumps(bad_video_fps), encoding="utf-8")
+    video_fps_report = inspect_lerobot_dataset(src)
+    assert video_fps_report.overall_status == Severity.FAIL
+    assert "VIDEO_FPS_MISMATCH" in _finding_codes(video_fps_report)
+
+    official_meta = json.loads(json.dumps(info))
+    feature = official_meta["features"]["observation.images.top"]
+    feature["video_info"] = feature.pop("info")
+    feature["video_info"].pop("video.fps")
+    info_path.write_text(json.dumps(official_meta), encoding="utf-8")
+    ok_report = inspect_lerobot_dataset(src)
+    assert ok_report.overall_status == Severity.PASS
+
+    dst = tmp_path / "meta_v21"
+    convert_lerobot_dataset(
+        src, dst, ConvertConfig(video_mode=VideoSplitMode.REENCODE, verify=False)
+    )
+    dst_info = json.loads((dst / "meta" / "info.json").read_text(encoding="utf-8"))
+    dst_feature = dst_info["features"]["observation.images.top"]
+    assert "video_info" in dst_feature
+    assert dst_feature["video_info"]["video.codec"] == "h264"
+    assert inspect_lerobot_dataset(dst).overall_status == Severity.PASS
+
+

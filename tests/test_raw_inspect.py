@@ -264,6 +264,59 @@ def test_dataset_shape_classification_lerobot_and_stereo(tmp_path: Path):
     assert all(ch.truncated_children >= 1 for ch in rep_parent.directory_tree.children)
 
 
+def test_lerobot_summary_reads_official_video_info(tmp_path: Path):
+    lr_dir = tmp_path / "lerobot_video_info"
+    (lr_dir / "meta").mkdir(parents=True)
+    info = {
+        "codebase_version": "v3.0",
+        "fps": 10,
+        "features": {
+            "observation.image": {
+                "dtype": "video",
+                "shape": [96, 96, 3],
+                "names": ["height", "width", "channel"],
+                "video_info": {"video.codec": "av1", "video.fps": 10.0, "video.pix_fmt": "yuv420p"},
+            }
+        },
+    }
+    (lr_dir / "meta" / "info.json").write_text(json.dumps(info), encoding="utf-8")
+    report = inspect_raw_dataset(lr_dir)
+    assert report.dataset_shape.lerobot_summary is not None
+    feature = report.dataset_shape.lerobot_summary.features[0]
+    assert feature.video_info["video.codec"] == "av1"
+    assert feature.video_info["video.fps"] == 10.0
+
+
+def test_structured_group_compares_series_files_only(tmp_path: Path):
+    mixed = tmp_path / "mixed_meta"
+    (mixed / "meta").mkdir(parents=True)
+    (mixed / "meta" / "info.json").write_text(json.dumps({"codebase_version": "v3.0", "fps": 10}), encoding="utf-8")
+    (mixed / "meta" / "stats.json").write_text(json.dumps({"action": {"mean": [0.0]}}), encoding="utf-8")
+    mixed_report = inspect_raw_dataset(mixed)
+    assert not any(
+        a.code == "GROUP_INCONSISTENT" and "顶层键集合不一致" in a.message for a in mixed_report.anomalies
+    )
+
+    series = tmp_path / "camera_series"
+    series.mkdir()
+    (series / "cam0.json").write_text(json.dumps({"fx": 1.0, "fy": 1.0}), encoding="utf-8")
+    (series / "cam1.json").write_text(json.dumps({"fx": 1.0, "cx": 0.5}), encoding="utf-8")
+    series_report = inspect_raw_dataset(series)
+    assert any(
+        a.code == "GROUP_INCONSISTENT" and "顶层键集合不一致" in a.message for a in series_report.anomalies
+    )
+
+    numeric = tmp_path / "numeric_series"
+    numeric.mkdir()
+    (numeric / "0001.json").write_text(json.dumps({"fx": 1.0, "fy": 1.0}), encoding="utf-8")
+    (numeric / "0002.json").write_text(json.dumps({"fx": 1.0, "cx": 0.5}), encoding="utf-8")
+    numeric_report = inspect_raw_dataset(numeric)
+    assert any(
+        a.code == "GROUP_INCONSISTENT" and "顶层键集合不一致" in a.message
+        for a in numeric_report.anomalies
+    )
+
+
 def test_corrupt_files_and_group_inconsistencies(tmp_path: Path):
     ds = tmp_path / "broken_and_mixed"
     (ds / "imgs").mkdir(parents=True)

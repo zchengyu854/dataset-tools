@@ -45,7 +45,7 @@
 | **视频** | `.mp4 .mkv .avi .mov .webm .m4v .ts` | 容器/分辨率/编码/像素格式/FPS/帧数（头或估算）/时长/码率/音轨/一致性 | 容器格式、色域/色彩范围、各流明细 |
 | **图像 / 深度图** | `.png .jpg .jpeg .bmp .webp .tif .tiff .pgm .ppm .gif` | 格式/尺寸/色彩模式/通道/位深、16-bit 或浮点深度图值域与非零比例、一致性 | EXIF/PNG info 键、抽样文件逐条参数 |
 | **表格 / 列式** | `.parquet .pq .csv .tsv .xlsx .xlsm` | 行数（大 CSV 估算标注）/列数/压缩/Sheet 数/列 Schema 摘要/一致性 | 完整 `(列名, 类型)` 清单、Parquet 元数据键、Sheet 表头、前 3 行样本 |
-| **结构化配置/数据** | `.json .jsonl .ndjson .yaml .yml .xml` | 根类型/条目数/顶层键或 XML 子标签统计/一致性；LeRobot `meta/info.json` 完整列出全部 `features`（`dtype`/`shape`/`names`） | 嵌套键路径与值类型（最多 4 层）、XML 根属性、前 2 条样本预览 |
+| **结构化配置/数据** | `.json .jsonl .ndjson .yaml .yml .xml` | 根类型/条目数/顶层键或 XML 子标签统计/一致性（同系列文件才比较顶层键，例如 `cam0.json`/`cam1.json`）；LeRobot `meta/info.json` 完整列出全部 `features`（`dtype`/`shape`/`names`，视频元数据同时读取 `info` 与官方 `video_info`） | 嵌套键路径与值类型（最多 4 层）、XML 根属性、前 2 条样本预览 |
 | **NumPy 数组** | `.npy .npz` | 纯头信息列出全部数组名、`shape`、`dtype`、一致性 | 小数组（≤10MB）`min/max/mean/nan_count` 与 Fortran 序标记 |
 | **相机标定** | 命中标定规则的 `.yaml/.yml/.json/.xml/.txt` | 标定格式、相机/畸变模型、分辨率、参数个数、基线（米）、外参约定、OpenCV 可校正性 | 左右目 `fx/fy/cx/cy`、畸变向量 `D`、外参矩阵 `R` 与平移向量 `t` |
 | **时间戳** | 命中时间戳规则的 `.csv/.tsv/.txt/.json/.jsonl` | 流名称、条数（大文件明确显示“已抽样 N 条 \| 总量未知”）、推断单位与置信度、完整时长或样本跨度、等效帧率（抽样标注“约”） | 起止原始值（抽样标注 `sampled`）与表头字段 |
@@ -183,8 +183,8 @@ print(report.overall_status, report.calibration.baseline_m)
      - 根据 `episodes_stats.jsonl` 按 count 加权聚合生成 `meta/stats.json`，不直接复制可能过期的全局统计；并保留 `images/` 以及数据集根目录附属文件。
    - **转换后自动校验**：默认转换完成后自动调用 `inspect` 抽检 3 条（首/中/尾）验证结果，可传 `--all` 全量校验或 `--no-verify` 跳过。校验 `FAIL` 时不发布输出，报告标记未发布，CLI 默认返回退出码 1。
 2. **后续数据分析 · v2.1 / v3.0 统一校验**（`dtools lerobot inspect`）：
-   - **全量快检**：自动识别 `v2.1` / `v3.0`，全量校验 `meta/info.json`、任务索引、episode 连续性与 `total_frames` 对齐、stats 覆盖率以及所有数据/视频文件存在性。
-   - **深度内容抽检**：对 parquet 行数/必需列/时间戳单调性、视频可解码性/分辨率/编码/精确帧数，默认**抽检首/中/尾 3 条 episode**（批量模式默认抽检 **3 个数据集**），可传 `--sample-episodes N` / `--sample-datasets N` 自定义数量，或传 `--all` 执行全量检查。
+   - **全量快检**：自动识别 `v2.1` / `v3.0`，全量校验 `meta/info.json`（含合法 `fps`）、任务索引、episode 连续性、`length > 0`、v3.0 `dataset_from_index`/`dataset_to_index` 与 length 对齐、`total_frames` 对齐、stats 覆盖率以及所有数据/视频文件存在性。
+   - **深度内容抽检**：对 parquet 行数/必需列/一维特征 shape/时间戳单调性、视频可解码性/分辨率/编码/fps/精确帧数，默认**抽检首/中/尾 3 条 episode**（批量模式默认抽检 **3 个数据集**），可传 `--sample-episodes N` / `--sample-datasets N` 自定义数量，或传 `--all` 执行全量检查。视频声明同时读取特征里的 `info` 与官方 `video_info`。
 
 ### 常用命令
 
