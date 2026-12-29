@@ -67,6 +67,7 @@ def inspect_cmd(
         max_depth=depth,
         samples_per_group=samples,
         verbose=verbose,
+        collect_details=verbose,
         include_hidden=include_hidden,
     )
     report = inspect_raw_dataset(path, config=cfg)

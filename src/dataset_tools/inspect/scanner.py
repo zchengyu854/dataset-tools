@@ -1,4 +1,4 @@
-"""Single-pass os.scandir directory scanner with O(groups) memory footprint."""
+"""Single-pass streaming os.scandir scanner with deterministic sampling and bounded video summaries."""
 
 from __future__ import annotations
 
@@ -8,7 +8,16 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from dataset_tools.discovery import CALIB_EXTENSIONS, TIMESTAMP_EXTENSIONS, VIDEO_EXTENSIONS
+from dataset_tools.discovery import (
+    _LEFT_PATTERNS,
+    _RIGHT_PATTERNS,
+    _SBS_HINTS,
+    _TB_HINTS,
+    CALIB_EXTENSIONS,
+    TIMESTAMP_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    _match_eye_score,
+)
 from dataset_tools.inspect.models import (
     DirectoryNode,
     InspectAnomaly,
@@ -68,7 +77,7 @@ _TS_EXCLUDE = ("calib", "camchain", "readme", "profile", "report", "info")
 MAX_CALIB_CANDIDATES = 20
 MAX_TS_CANDIDATES = 20
 _MAX_OTHER_SAMPLE_PATHS = 15
-_MAX_VIDEO_NAMES_PER_DIR = 20
+_MAX_VIDEO_SAMPLE_NAMES = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +98,36 @@ class ScannedGroup:
     file_count: int
     total_bytes: int
     sampled: list[ScannedFile] = field(default_factory=list)
+    collapsed: bool = False
+
+
+@dataclass(slots=True)
+class VideoDirSummary:
+    """Order-independent incremental stereo hints for one directory (no video count cap)."""
+
+    video_count: int = 0
+    has_left: bool = False
+    has_right: bool = False
+    has_sbs: bool = False
+    has_tb: bool = False
+    sample_names: list[str] = field(default_factory=list)
+
+    def record(self, name: str) -> None:
+        self.video_count += 1
+        side = eye_side(name)
+        if side == "left":
+            self.has_left = True
+        elif side == "right":
+            self.has_right = True
+        if _SBS_HINTS.search(name):
+            self.has_sbs = True
+        if _TB_HINTS.search(name):
+            self.has_tb = True
+        _insert_bounded_smallest(self.sample_names, name, _MAX_VIDEO_SAMPLE_NAMES)
+
+    @property
+    def has_stereo_pair(self) -> bool:
+        return self.has_sbs or self.has_tb or (self.video_count >= 2 and self.has_left and self.has_right)
 
 
 @dataclass(slots=True)
@@ -106,14 +145,23 @@ class ScanResult:
     )
     calib_candidates: list[ScannedFile] = field(default_factory=list)
     ts_candidates: list[ScannedFile] = field(default_factory=list)
+    overflow_files: list[ScannedFile] = field(default_factory=list)
     lerobot_info_files: list[ScannedFile] = field(default_factory=list)
-    video_dirs: dict[str, list[str]] = field(default_factory=dict)
+    video_dirs: dict[str, VideoDirSummary] = field(default_factory=dict)
     ext_counts: Counter[str] = field(default_factory=Counter)
     ext_bytes: Counter[str] = field(default_factory=Counter)
     other_ext_counts: Counter[str] = field(default_factory=Counter)
     other_ext_bytes: Counter[str] = field(default_factory=Counter)
     other_ext_samples: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
     anomalies: list[InspectAnomaly] = field(default_factory=list)
+
+
+def eye_side(name: str) -> str | None:
+    """Return 'left', 'right', or None based on filename/dirname eye patterns."""
+    left_s, right_s = _match_eye_score(name, _LEFT_PATTERNS), _match_eye_score(name, _RIGHT_PATTERNS)
+    if left_s > right_s and left_s > 0:
+        return "left"
+    return "right" if (right_s > left_s and right_s > 0) else None
 
 
 def extension_label(name: str) -> str:
@@ -123,6 +171,15 @@ def extension_label(name: str) -> str:
 
 def extension_hint(ext: str) -> str | None:
     return OTHER_EXTENSION_HINTS.get(ext.lower())
+
+
+def _insert_bounded_smallest(items: list[str], value: str, limit: int) -> None:
+    if len(items) < limit:
+        items.append(value)
+        items.sort()
+    elif value < items[-1]:
+        items[-1] = value
+        items.sort()
 
 
 def _is_calib_candidate(rel_lower: str, ext: str, size_bytes: int) -> bool:
@@ -144,6 +201,36 @@ def _is_timestamp_name_candidate(rel_lower: str, ext: str, size_bytes: int) -> b
     )
 
 
+def _record_other(res: ScanResult, ext: str, size: int, rel_f: str) -> None:
+    res.other_ext_counts[ext] += 1
+    res.other_ext_bytes[ext] += size
+    _insert_bounded_smallest(res.other_ext_samples[ext], rel_f, _MAX_OTHER_SAMPLE_PATHS)
+
+
+def _try_insert_candidate(
+    pool: list[ScannedFile],
+    limit: int,
+    *,
+    full_path: str,
+    rel_f: str,
+    rel_dir: str,
+    ext: str,
+    size: int,
+    base_cat: ModalityCategory,
+) -> tuple[bool, ScannedFile | None]:
+    """Keep the lexicographically smallest `limit` candidates regardless of scandir order."""
+    if len(pool) < limit:
+        pool.append(ScannedFile(Path(full_path), rel_f, rel_dir, ext, size, base_cat))
+        pool.sort(key=lambda f: f.relative_path)
+        return True, None
+    if rel_f < pool[-1].relative_path:
+        evicted = pool.pop()
+        pool.append(ScannedFile(Path(full_path), rel_f, rel_dir, ext, size, base_cat))
+        pool.sort(key=lambda f: f.relative_path)
+        return True, evicted
+    return False, None
+
+
 def _route_special_or_other(
     res: ScanResult,
     *,
@@ -153,26 +240,57 @@ def _route_special_or_other(
     ext: str,
     size: int,
     base_cat: ModalityCategory,
+    local_buckets: dict[tuple[ModalityCategory, str], list[tuple[str, int]]] | None = None,
 ) -> bool:
-    """Route calib/ts candidates and OTHER files; return True if handled outside local buckets."""
+    """Route calib/ts candidates (deterministically smallest K) and OTHER files.
+
+    Evicted candidates from the current directory go straight into `local_buckets`
+    as lightweight `(name, size)` tuples; evicted candidates from earlier directories
+    go into `res.overflow_files` so zero files are lost or double-counted.
+    """
     rel_lower = rel_f.lower()
-    if len(res.calib_candidates) < MAX_CALIB_CANDIDATES and _is_calib_candidate(rel_lower, ext, size):
-        res.calib_candidates.append(ScannedFile(Path(full_path), rel_f, rel_dir, ext, size, base_cat))
-        return True
-    if len(res.ts_candidates) < MAX_TS_CANDIDATES and _is_timestamp_name_candidate(rel_lower, ext, size):
-        res.ts_candidates.append(ScannedFile(Path(full_path), rel_f, rel_dir, ext, size, base_cat))
+    evicted: ScannedFile | None = None
+    accepted = False
+
+    if _is_calib_candidate(rel_lower, ext, size):
+        accepted, evicted = _try_insert_candidate(
+            res.calib_candidates,
+            MAX_CALIB_CANDIDATES,
+            full_path=full_path, rel_f=rel_f, rel_dir=rel_dir, ext=ext, size=size, base_cat=base_cat,
+        )
+    elif _is_timestamp_name_candidate(rel_lower, ext, size):
+        accepted, evicted = _try_insert_candidate(
+            res.ts_candidates,
+            MAX_TS_CANDIDATES,
+            full_path=full_path, rel_f=rel_f, rel_dir=rel_dir, ext=ext, size=size, base_cat=base_cat,
+        )
+
+    if evicted is not None:
+        if evicted.base_category == ModalityCategory.OTHER:
+            _record_other(res, evicted.extension, evicted.size_bytes, evicted.relative_path)
+        elif local_buckets is not None and evicted.parent_rel == rel_dir:
+            ev_name = evicted.relative_path.rsplit("/", 1)[-1]
+            local_buckets[(evicted.base_category, evicted.extension)].append((ev_name, evicted.size_bytes))
+        else:
+            res.overflow_files.append(evicted)
+
+    if accepted:
         return True
     if base_cat == ModalityCategory.OTHER:
-        res.other_ext_counts[ext] += 1
-        res.other_ext_bytes[ext] += size
-        if len(res.other_ext_samples[ext]) < _MAX_OTHER_SAMPLE_PATHS:
-            res.other_ext_samples[ext].append(rel_f)
+        _record_other(res, ext, size, rel_f)
         return True
     return False
 
 
 def scan_target(target: Path, config: RawInspectConfig) -> ScanResult:
-    """Scan a single file or directory tree in one os.scandir pass with O(groups) memory."""
+    """Scan a single file or directory tree in one streaming os.scandir pass.
+
+    Memory complexity is O(max_dir_entries + total_dirs + total_groups): os.scandir
+    entries are streamed instead of buffered, video stereo hints are aggregated
+    incrementally per directory, and each directory retains only lightweight
+    `(name, size)` tuples for its own local buckets to guarantee deterministic
+    first/middle/last sampling.
+    """
     resolved = target.resolve()
     if not resolved.exists():
         raise FileNotFoundError(f"Path does not exist: {resolved}")
@@ -190,7 +308,7 @@ def scan_target(target: Path, config: RawInspectConfig) -> ScanResult:
             res, full_path=str(resolved), rel_f=name, rel_dir=".", ext=ext, size=size, base_cat=base_cat
         ):
             sf = ScannedFile(resolved, name, ".", ext, size, base_cat)
-            res.groups_by_cat[base_cat].append(ScannedGroup(".", ext, base_cat, 1, size, [sf]))
+            res.groups_by_cat[base_cat].append(ScannedGroup(".", ext, base_cat, 1, size, [sf], collapsed=False))
         return res
 
     res = ScanResult(root=resolved, input_kind="directory")
@@ -200,73 +318,78 @@ def scan_target(target: Path, config: RawInspectConfig) -> ScanResult:
         direct_files = subtree_files = subtree_bytes = truncated_children = 0
         ext_counter: Counter[str] = Counter()
         child_nodes: list[DirectoryNode] = []
+        sub_dirs: list[tuple[str, str]] = []
+        local_buckets: dict[tuple[ModalityCategory, str], list[tuple[str, int]]] = defaultdict(list)
+        vid_summary: VideoDirSummary | None = None
 
         try:
             with os.scandir(dir_path) as it:
-                raw_entries = list(it)
+                for entry in it:
+                    name = entry.name
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        is_file = False if is_dir else entry.is_file(follow_symlinks=False)
+                    except OSError:
+                        continue
+
+                    if name.startswith(".") and not config.include_hidden:
+                        res.skipped_hidden_dirs += int(is_dir)
+                        res.skipped_hidden_files += int(is_file)
+                        continue
+                    if is_dir:
+                        res.total_dirs += 1
+                        sub_dirs.append((name, entry.path))
+                        continue
+                    if not is_file:
+                        continue
+
+                    rel_f = name if rel_dir == "." else f"{rel_dir}/{name}"
+                    try:
+                        size = int(entry.stat(follow_symlinks=False).st_size)
+                    except OSError as exc:
+                        res.anomalies.append(
+                            InspectAnomaly(code="UNREADABLE_FILE", path=rel_f, message=f"无法获取文件元信息: {exc}")
+                        )
+                        continue
+
+                    ext = extension_label(name)
+                    base_cat = _EXT_TO_CATEGORY.get(ext, ModalityCategory.OTHER)
+                    direct_files += 1
+                    subtree_files += 1
+                    subtree_bytes += size
+                    res.total_files += 1
+                    res.total_bytes += size
+                    ext_counter[ext] += 1
+                    res.ext_counts[ext] += 1
+                    res.ext_bytes[ext] += size
+
+                    if size == 0:
+                        res.anomalies.append(
+                            InspectAnomaly(code="EMPTY_FILE", path=rel_f, message="文件大小为 0 字节（空文件）")
+                        )
+                    if base_cat == ModalityCategory.VIDEO:
+                        if vid_summary is None:
+                            vid_summary = VideoDirSummary()
+                        vid_summary.record(name)
+                    if rel_f == "meta/info.json" or rel_f.endswith("/meta/info.json"):
+                        res.lerobot_info_files.append(ScannedFile(Path(entry.path), rel_f, rel_dir, ext, size, base_cat))
+
+                    if not _route_special_or_other(
+                        res,
+                        full_path=entry.path,
+                        rel_f=rel_f,
+                        rel_dir=rel_dir,
+                        ext=ext,
+                        size=size,
+                        base_cat=base_cat,
+                        local_buckets=local_buckets,
+                    ):
+                        local_buckets[(base_cat, ext)].append((name, size))
         except OSError as exc:
             res.anomalies.append(InspectAnomaly(code="UNREADABLE_FILE", path=rel_dir, message=f"无法读取目录: {exc}"))
-            return DirectoryNode(
-                name=resolved.name if rel_dir == "." else dir_path.name,
-                relative_path=rel_dir, depth=depth, direct_file_count=0, total_file_count=0, total_bytes=0,
-            ), ext_counter
 
-        sub_dirs: list[tuple[str, str]] = []
-        local_buckets: dict[tuple[ModalityCategory, str], list[tuple[str, int]]] = defaultdict(list)
-        dir_video_names: list[str] = []
-
-        for entry in raw_entries:
-            name = entry.name
-            try:
-                is_dir = entry.is_dir(follow_symlinks=False)
-                is_file = False if is_dir else entry.is_file(follow_symlinks=False)
-            except OSError:
-                continue
-
-            if name.startswith(".") and not config.include_hidden:
-                res.skipped_hidden_dirs += int(is_dir)
-                res.skipped_hidden_files += int(is_file)
-                continue
-            if is_dir:
-                res.total_dirs += 1
-                sub_dirs.append((name, entry.path))
-                continue
-            if not is_file:
-                continue
-
-            rel_f = name if rel_dir == "." else f"{rel_dir}/{name}"
-            try:
-                size = int(entry.stat(follow_symlinks=False).st_size)
-            except OSError as exc:
-                res.anomalies.append(InspectAnomaly(code="UNREADABLE_FILE", path=rel_f, message=f"无法获取文件元信息: {exc}"))
-                continue
-
-            ext = extension_label(name)
-            base_cat = _EXT_TO_CATEGORY.get(ext, ModalityCategory.OTHER)
-            direct_files += 1
-            subtree_files += 1
-            subtree_bytes += size
-            res.total_files += 1
-            res.total_bytes += size
-            ext_counter[ext] += 1
-            res.ext_counts[ext] += 1
-            res.ext_bytes[ext] += size
-
-            if size == 0:
-                res.anomalies.append(InspectAnomaly(code="EMPTY_FILE", path=rel_f, message="文件大小为 0 字节（空文件）"))
-            if base_cat == ModalityCategory.VIDEO:
-                dir_video_names.append(name)
-            if rel_f == "meta/info.json" or rel_f.endswith("/meta/info.json"):
-                res.lerobot_info_files.append(ScannedFile(Path(entry.path), rel_f, rel_dir, ext, size, base_cat))
-
-            if not _route_special_or_other(
-                res, full_path=entry.path, rel_f=rel_f, rel_dir=rel_dir, ext=ext, size=size, base_cat=base_cat
-            ):
-                local_buckets[(base_cat, ext)].append((name, size))
-
-        if dir_video_names:
-            dir_video_names.sort()
-            res.video_dirs[rel_dir] = dir_video_names[:_MAX_VIDEO_NAMES_PER_DIR]
+        if vid_summary is not None:
+            res.video_dirs[rel_dir] = vid_summary
 
         for (cat, ext), items in sorted(local_buckets.items(), key=lambda kv: (kv[0][0].value, kv[0][1])):
             items.sort(key=lambda pair: pair[0])
@@ -279,7 +402,13 @@ def scan_target(target: Path, config: RawInspectConfig) -> ScanResult:
                 )
                 for i in select_sample_indices(count, samples_per_group, False)
             ]
-            res.groups_by_cat[cat].append(ScannedGroup(rel_dir, ext, cat, count, sum(s for _, s in items), sampled))
+            res.groups_by_cat[cat].append(
+                ScannedGroup(
+                    rel_dir, ext, cat, count, sum(s for _, s in items), sampled,
+                    collapsed=count > samples_per_group,
+                )
+            )
+        local_buckets.clear()
 
         sub_dirs.sort(key=lambda pair: pair[0])
         for sub_name, sub_full in sub_dirs:
@@ -306,11 +435,7 @@ def scan_target(target: Path, config: RawInspectConfig) -> ScanResult:
         ), ext_counter
 
     res.directory_tree, _ = _walk(resolved, ".", 0)
-    res.calib_candidates.sort(key=lambda f: f.relative_path)
-    res.ts_candidates.sort(key=lambda f: f.relative_path)
     res.lerobot_info_files.sort(key=lambda f: f.relative_path)
-    for samples in res.other_ext_samples.values():
-        samples.sort()
     for groups in res.groups_by_cat.values():
         groups.sort(key=lambda g: (g.directory, g.extension))
     return res

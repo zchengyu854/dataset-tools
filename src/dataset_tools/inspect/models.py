@@ -39,6 +39,7 @@ class RawInspectConfig(BaseModel):
     max_depth: int = Field(default=3, ge=1, le=10)
     samples_per_group: int = Field(default=3, ge=1, le=20)
     verbose: bool = False
+    collect_details: bool = True
     include_hidden: bool = False
 
 
@@ -231,6 +232,7 @@ class CalibrationSummaryInfo(BaseModel):
 class TimestampStreamBrief(BaseModel):
     label: str
     count: int
+    count_estimated: bool = False
     unit: str
     unit_confidence: str
     header: str | None = None
@@ -243,6 +245,7 @@ class TimestampStreamBrief(BaseModel):
 class TimestampSummaryInfo(BaseModel):
     relative_path: str
     size_bytes: int
+    truncated: bool = False
     streams: list[TimestampStreamBrief] = Field(default_factory=list)
 
 

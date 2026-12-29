@@ -287,7 +287,19 @@ def render_raw_inspect_report(
             first = g.sampled[0] if g.sampled else None
             lbl = _group_label(g.directory, g.extension, g.file_count, first.relative_path if first else None)
             if first is None:
-                t_tab.add_row(lbl, f"{g.file_count} / {format_bytes(g.total_bytes)}", "-", "-", "[red]读取失败[/red]")
+                prefix = "" if g.directory == "." else f"{g.directory}/"
+                has_err = any(
+                    a.code == "UNREADABLE_FILE"
+                    and a.path.endswith(g.extension)
+                    and (
+                        (a.path.startswith(prefix) and "/" not in a.path[len(prefix) :])
+                        if prefix
+                        else "/" not in a.path
+                    )
+                    for a in report.anomalies
+                )
+                status = "[red]读取失败[/red]" if has_err else "[dim]未抽样[/dim]"
+                t_tab.add_row(lbl, f"{g.file_count} / {format_bytes(g.total_bytes)}", "-", "-", status)
                 continue
             rc = (f"~{first.row_count}" if first.row_count_estimated else str(first.row_count)) if first.row_count is not None else "-"
             extra_fmt = f" ({first.compression})" if first.compression else (f" ({len(first.sheets)} sheets)" if first.sheets else "")
@@ -400,7 +412,7 @@ def render_raw_inspect_report(
                 t_ts.add_row(
                     escape(ts.relative_path),
                     escape(s.label),
-                    str(s.count),
+                    f"~{s.count}" if s.count_estimated else str(s.count),
                     escape(f"{s.unit} ({s.unit_confidence})"),
                     f"{f'{s.duration_s}s' if s.duration_s is not None else '-'} / {f'{s.effective_fps} fps' if s.effective_fps is not None else '-'}",
                 )

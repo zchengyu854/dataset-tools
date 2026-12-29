@@ -752,3 +752,486 @@ def test_single_pass_directory_scan_and_no_unnecessary_csv_opens(tmp_path: Path,
     # Only the 3 sampled CSV files should be opened (not all 50!)
     assert csv_opens <= 3
     assert report.total_files == 52
+
+
+# ---------------------------------------------------------------------------
+# Round 3 Regression Tests (TDD Red Phase against bea9382)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_timestamp_csv_counts_1_2_3_10_100(tmp_path: Path):
+    """Pure timestamp CSV classification must not depend on a <=2 file count cap."""
+    ts_csv = "timestamp_ms\n1000\n1033\n1066\n"
+    for n in (1, 2, 3, 10, 100):
+        d = tmp_path / f"ts_{n}"
+        d.mkdir()
+        for i in range(n):
+            (d / f"seq_{i:03d}.csv").write_text(ts_csv, encoding="utf-8")
+
+        report = inspect_raw_dataset(d, RawInspectConfig(samples_per_group=3))
+        assert report.total_files == n
+        assert sum(c.file_count for c in report.categories) == n
+        assert sum(c.total_bytes for c in report.categories) == report.total_bytes
+        if n <= 3:
+            assert len(report.timestamps) == n
+            assert report.tabular_groups == []
+        else:
+            # Only probed samples (3) are deterministically classified as timestamps;
+            # remaining unprobed files stay in tabular without fabricating classification.
+            assert len(report.timestamps) == 3
+            assert sum(g.file_count for g in report.tabular_groups) == n - 3
+
+
+def test_r3_timestamp_csv_formats_and_mixed_dir(tmp_path: Path):
+    d = tmp_path / "mixed_ts_csv"
+    d.mkdir()
+    cases = {
+        "a_ts.csv": "timestamp\n1.0\n2.0\n3.0\n",
+        "b_ms.csv": "timestamp_ms\n1000\n1033\n1066\n",
+        "c_ns.csv": "timestamp_ns\n1000000000\n1033333333\n",
+        "d_frame.csv": "frame,timestamp_ns\n0,1000000000\n1,2000000000\n",
+        "e_frame_id.csv": "frame_id,timestamp_ms\n0,1000\n1,1033\n",
+        "f_frame_index.csv": "frame_index,timestamp\n0,0.0\n1,0.033\n",
+        "g_lr.csv": "left_timestamp,right_timestamp\n1.0,1.001\n2.0,2.001\n",
+        "h_lr_ms.csv": "left_ts_ms,right_ts_ms\n1000,1001\n1033,1034\n",
+    }
+    for name, body in cases.items():
+        (d / name).write_text(body, encoding="utf-8")
+
+    # Individual single-file / small-dir check for each format (including non-timestamp filenames)
+    for name, body in cases.items():
+        sub = tmp_path / f"single_{name}"
+        sub.mkdir()
+        (sub / "data.csv").write_text(body, encoding="utf-8")
+        rep = inspect_raw_dataset(sub)
+        assert len(rep.timestamps) == 1, f"{name} ({body.splitlines()[0]}) was not classified as timestamps"
+        assert rep.tabular_groups == []
+
+    # Filename contains 'timestamp' but content is IMU/business data
+    mixed = tmp_path / "mixed_business"
+    mixed.mkdir()
+    (mixed / "timing.csv").write_text("frame,timestamp_ns\n0,1000000000\n1,2000000000\n", encoding="utf-8")
+    (mixed / "imu_timestamps.csv").write_text(
+        "timestamp,ax,ay,az\n1,0.1,0.2,0.3\n2,0.2,0.3,0.4\n", encoding="utf-8"
+    )
+    rep_m = inspect_raw_dataset(mixed)
+    assert {t.relative_path for t in rep_m.timestamps} == {"timing.csv"}
+    tab_paths = {t.relative_path for g in rep_m.tabular_groups for t in g.sampled}
+    assert tab_paths == {"imu_timestamps.csv"}
+    assert [c.name for c in rep_m.tabular_groups[0].sampled[0].columns] == ["timestamp", "ax", "ay", "az"]
+    assert sum(c.file_count for c in rep_m.categories) == 2
+    assert sum(c.total_bytes for c in rep_m.categories) == rep_m.total_bytes
+
+
+def test_r3_numpy_integrity_default_and_verbose(tmp_path: Path):
+    import zipfile
+
+    # 1. Valid NPY, truncated NPY (header intact, last 8 bytes removed), corrupt header NPY
+    d = tmp_path / "npy_checks"
+    d.mkdir()
+    ok = d / "ok.npy"
+    np.save(ok, np.arange(16, dtype=np.float32).reshape(4, 4))
+    (d / "truncated.npy").write_bytes(ok.read_bytes()[:-8])
+    (d / "bad_header.npy").write_bytes(b"\x93NUMPY\x01\x00\x05\x00not-a-dict")
+
+    # Empty array (0 elements) & 0-D scalar array & Fortran order & structured dtype
+    np.save(d / "empty.npy", np.empty((0, 3), dtype=np.float32))
+    np.save(d / "scalar.npy", np.array(3.14, dtype=np.float64))
+    np.save(d / "fortran.npy", np.asfortranarray(np.arange(6, dtype=np.int32).reshape(2, 3)))
+    struct_arr = np.array([(1, 2.5), (3, 4.5)], dtype=[("id", "i4"), ("val", "f4")])
+    np.save(d / "struct.npy", struct_arr)
+
+    # 2. Truncated member inside NPZ
+    npz_path = d / "bad_member.npz"
+    good_member = ok.read_bytes()
+    with zipfile.ZipFile(npz_path, "w") as zf:
+        zf.writestr("arr.npy", good_member[:-8])
+
+    # Run BOTH default (collect_details=False) and verbose (collect_details=True)
+    for cfg in (
+        RawInspectConfig(verbose=False, collect_details=False),
+        RawInspectConfig(verbose=True, collect_details=True),
+    ):
+        rep = inspect_raw_dataset(d, cfg)
+        unreadable = {a.path for a in rep.anomalies if a.code == "UNREADABLE_FILE"}
+        assert "truncated.npy" in unreadable
+        assert "bad_header.npy" in unreadable
+        assert "bad_member.npz" in unreadable
+        # Valid edge-case arrays must NOT be flagged
+        assert "ok.npy" not in unreadable
+        assert "empty.npy" not in unreadable
+        assert "scalar.npy" not in unreadable
+        assert "fortran.npy" not in unreadable
+        assert "struct.npy" not in unreadable
+
+
+def test_r3_numpy_object_dtype_never_unpickled(tmp_path: Path):
+    import io
+
+    p = tmp_path / "obj.npy"
+    buf = io.BytesIO()
+    np.save(buf, np.array([{"a": 1}], dtype=object), allow_pickle=True)
+    p.write_bytes(buf.getvalue())
+
+    rep = inspect_raw_dataset(p, RawInspectConfig(verbose=True, collect_details=True))
+    assert rep.numpy_groups[0].sampled[0].arrays[0].dtype == "object"
+    assert rep.numpy_groups[0].sampled[0].arrays[0].mean_val is None
+
+
+def test_r3_stereo_detection_beyond_20_videos(tmp_path: Path):
+    # Single dir with 25 ordinary videos + left.mp4 + right.mp4 (beyond index 20!)
+    d = tmp_path / "many_plus_stereo"
+    d.mkdir()
+    seed = d / "00.mp4"
+    _write_mp4(seed, [np.full((32, 48, 3), 100, dtype=np.uint8) for _ in range(3)])
+    raw = seed.read_bytes()
+    for i in range(1, 25):
+        (d / f"{i:02d}.mp4").write_bytes(raw)
+    (d / "left.mp4").write_bytes(raw)
+    (d / "right.mp4").write_bytes(raw)
+
+    rep = inspect_raw_dataset(d)
+    assert "双目" in rep.dataset_shape.dataset_type
+    assert any("dtools audit" in c for c in rep.dataset_shape.suggested_commands)
+
+    # 1000 ordinary videos + 1 stereo pair
+    d1k = tmp_path / "thousand_plus_stereo"
+    d1k.mkdir()
+    for i in range(1000):
+        (d1k / f"v_{i:04d}.mp4").write_bytes(raw)
+    (d1k / "z_left.mp4").write_bytes(raw)
+    (d1k / "z_right.mp4").write_bytes(raw)
+    rep1k = inspect_raw_dataset(d1k)
+    assert "双目" in rep1k.dataset_shape.dataset_type
+    assert rep1k.total_files == 1002
+
+    # Multi-sequence with many ordinary videos per sequence
+    multi = tmp_path / "multi_many_vids"
+    for seq in ("seq1", "seq2"):
+        sd = multi / seq
+        sd.mkdir(parents=True)
+        for i in range(30):
+            (sd / f"{i:02d}.mp4").write_bytes(raw)
+        (sd / "left.mp4").write_bytes(raw)
+        (sd / "right.mp4").write_bytes(raw)
+    rep_m = inspect_raw_dataset(multi)
+    assert "2 个序列" in rep_m.dataset_shape.dataset_type
+    assert any("--batch" in c for c in rep_m.dataset_shape.suggested_commands)
+
+    # Ordinary 30 videos with NO stereo tokens must NOT be misclassified
+    ord_dir = tmp_path / "ordinary_30"
+    ord_dir.mkdir()
+    for i in range(30):
+        (ord_dir / f"{i:02d}.mp4").write_bytes(raw)
+    rep_ord = inspect_raw_dataset(ord_dir)
+    assert rep_ord.dataset_shape.dataset_type == "视频数据集"
+    assert not any("dtools audit" in c for c in rep_ord.dataset_shape.suggested_commands)
+
+
+def test_r3_csv_preserves_valid_empty_field_records(tmp_path: Path):
+    p = tmp_path / "empty_fields.csv"
+    p.write_text("\ufeffid,value\r\n1,2\r\n,\r\n\r\n3,4\r\n", encoding="utf-8")
+    rep = inspect_raw_dataset(p)
+    info = rep.tabular_groups[0].sampled[0]
+    assert info.row_count == 3
+    assert info.row_count_estimated is False
+
+    p_tsv = tmp_path / "empty_fields.tsv"
+    p_tsv.write_text("a\tb\tc\n1\t2\t3\n\t\t\n4\t5\t6\n", encoding="utf-8")
+    rep_tsv = inspect_raw_dataset(p_tsv)
+    assert rep_tsv.tabular_groups[0].sampled[0].row_count == 3
+
+    p_quoted = tmp_path / "quoted_empty.csv"
+    p_quoted.write_text('a,b\n"",""\n"1","2"\n', encoding="utf-8")
+    rep_q = inspect_raw_dataset(p_quoted)
+    assert rep_q.tabular_groups[0].sampled[0].row_count == 2
+
+
+def test_r3_python_api_default_collects_details_and_cli_default_is_lightweight(tmp_path: Path):
+    d = tmp_path / "api_compat"
+    d.mkdir()
+    (d / "config.json").write_text(
+        json.dumps({"env": "sim", "camera": {"fps": 30}}), encoding="utf-8"
+    )
+    (d / "items.jsonl").write_text('{"k": 1, "v": "a"}\n{"k": 2, "v": "b"}\n', encoding="utf-8")
+    (d / "params.yaml").write_text("robot: arm\ndof: 6\n", encoding="utf-8")
+    np.save(d / "arr.npy", np.array([1.0, 2.0, 3.0], dtype=np.float32))
+    np.savez(d / "bundle.npz", q=np.array([2.0, 4.0], dtype=np.float32))
+    (d / "data.csv").write_text("a,b\n1,2\n3,4\n", encoding="utf-8")
+    pq.write_table(pa.table({"x": [1, 2], "y": ["a", "b"]}), d / "tbl.parquet")
+
+    # Default Python API MUST preserve full details (matching d7d6891 contract)
+    rep = inspect_raw_dataset(d)
+    by_fmt_str = {s.format: s for g in rep.structured_groups for s in g.sampled}
+    assert by_fmt_str["json"].schema_nodes
+    assert by_fmt_str["json"].sample_previews
+    assert by_fmt_str["jsonl"].schema_nodes
+    assert by_fmt_str["jsonl"].sample_previews
+    assert by_fmt_str["yaml"].schema_nodes
+    assert by_fmt_str["yaml"].sample_previews
+
+    by_fmt_np = {n.format: n for g in rep.numpy_groups for n in g.sampled}
+    assert by_fmt_np["npy"].arrays[0].mean_val == 2.0
+    assert by_fmt_np["npz"].arrays[0].mean_val == 3.0
+
+    by_fmt_tab = {t.format: t for g in rep.tabular_groups for t in g.sampled}
+    assert by_fmt_tab["csv"].sample_rows
+    assert by_fmt_tab["parquet"].sample_rows
+
+    # Explicit lightweight mode skips expensive details
+    rep_lite = inspect_raw_dataset(d, RawInspectConfig(collect_details=False))
+    by_fmt_str_lite = {s.format: s for g in rep_lite.structured_groups for s in g.sampled}
+    assert by_fmt_str_lite["json"].schema_nodes == []
+    by_fmt_np_lite = {n.format: n for g in rep_lite.numpy_groups for n in g.sampled}
+    assert by_fmt_np_lite["npy"].arrays[0].mean_val is None
+
+
+def test_r3_timestamp_files_respect_read_budget(tmp_path: Path, monkeypatch):
+    import builtins
+    import io
+
+    d = tmp_path / "ts_budget"
+    d.mkdir()
+    big = "x" * (2 * 1024 * 1024)
+    (d / "timestamps.jsonl").write_text('{"timestamp": 1.0, "blob": "' + big + '"}\n{"timestamp": 2.0}\n', encoding="utf-8")
+    (d / "timestamps.txt").write_text(("1000\n" * 500_000), encoding="utf-8")
+    (d / "timestamps.csv").write_text("timestamp_ms\n" + ("1000.0\n" * 300_000), encoding="utf-8")
+    (d / "timestamps.json").write_text('{"timestamps": [' + ",".join(str(i) for i in range(400_000)) + '], "unit": "ms"}', encoding="utf-8")
+
+    bytes_read_by_file: dict[str, int] = {}
+    orig_open = builtins.open
+    orig_io_open = io.open
+    orig_path_open = Path.open
+    orig_read_text = Path.read_text
+    orig_read_bytes = Path.read_bytes
+
+    def _add(name: str, data):
+        n = len(data.encode("utf-8", errors="ignore")) if isinstance(data, str) else len(data)
+        bytes_read_by_file[name] = bytes_read_by_file.get(name, 0) + n
+        return data
+
+    class Tracker:
+        def __init__(self, inner, name: str):
+            self._inner = inner
+            self._name = name
+
+        def read(self, *a, **kw):
+            return _add(self._name, self._inner.read(*a, **kw))
+
+        def readline(self, *a, **kw):
+            return _add(self._name, self._inner.readline(*a, **kw))
+
+        def readlines(self, *a, **kw):
+            res = self._inner.readlines(*a, **kw)
+            for ln in res:
+                _add(self._name, ln)
+            return res
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return _add(self._name, next(self._inner))
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *a):
+            return self._inner.__exit__(*a)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    tracked = {"timestamps.jsonl", "timestamps.txt", "timestamps.csv", "timestamps.json"}
+
+    def t_open(file, *a, **kw):
+        inner = orig_open(file, *a, **kw)
+        if isinstance(file, (str, Path)) and Path(file).name in tracked:
+            return Tracker(inner, Path(file).name)
+        return inner
+
+    def t_path_open(self, *a, **kw):
+        inner = orig_path_open(self, *a, **kw)
+        if self.name in tracked and not isinstance(inner, Tracker):
+            return Tracker(inner, self.name)
+        return inner
+
+    def t_read_text(self, *a, **kw):
+        s = orig_read_text(self, *a, **kw)
+        if self.name in tracked:
+            _add(self.name, s)
+        return s
+
+    def t_read_bytes(self):
+        b = orig_read_bytes(self)
+        if self.name in tracked:
+            _add(self.name, b)
+        return b
+
+    monkeypatch.setattr(builtins, "open", t_open)
+    monkeypatch.setattr(io, "open", t_open)
+    monkeypatch.setattr(Path, "open", t_path_open)
+    monkeypatch.setattr(Path, "read_text", t_read_text)
+    monkeypatch.setattr(Path, "read_bytes", t_read_bytes)
+
+    report = inspect_raw_dataset(d)
+    # Confirm instrumentation actually captured reads on every single tracked file
+    for fname in tracked:
+        assert bytes_read_by_file.get(fname, 0) > 0, f"no reads captured for {fname}"
+        assert bytes_read_by_file[fname] <= 512 * 1024 + 64, (
+            f"{fname} exceeded read budget: {bytes_read_by_file[fname]} bytes"
+        )
+    # Truncated valid files must NOT be reported as corrupt UNREADABLE_FILE
+    assert not any(a.code == "UNREADABLE_FILE" for a in report.anomalies)
+    # Any recognized large timestamp file must mark its count as estimated/truncated
+    for ts in report.timestamps:
+        for s in ts.streams:
+            assert s.count_estimated is True
+    assert sum(c.file_count for c in report.categories) == 4
+    assert sum(c.total_bytes for c in report.categories) == report.total_bytes
+    _ = orig_io_open
+
+
+def test_r3_npz_consistency_across_partial_overlapping_keys(tmp_path: Path):
+    d = tmp_path / "npz_partial"
+    d.mkdir()
+    np.savez(d / "a.npz", x=np.zeros((3,), dtype=np.float64))
+    np.savez(d / "b.npz", x=np.zeros((4,), dtype=np.int32))
+    np.savez(d / "c.npz", y=np.zeros((5,), dtype=np.float64))
+
+    rep = inspect_raw_dataset(d)
+    msgs = " | ".join(a.message for a in rep.anomalies if a.code == "GROUP_INCONSISTENT")
+    assert "键集合不一致" in msgs
+    assert "'x' shape" in msgs
+    assert "'x' dtype" in msgs
+
+
+def test_r3_deterministic_candidate_selection_and_conservation(tmp_path: Path):
+    d = tmp_path / "many_calib_ts"
+    d.mkdir()
+    for i in range(25):
+        (d / f"timestamps_{i:03d}.csv").write_text("timestamp_ms\n1000\n1033\n", encoding="utf-8")
+        (d / f"calib_{i:03d}.yaml").write_text("not_calib: true\n", encoding="utf-8")
+
+    rep = inspect_raw_dataset(d)
+    assert rep.total_files == 50
+    assert sum(c.file_count for c in rep.categories) == 50
+    assert sum(c.total_bytes for c in rep.categories) == rep.total_bytes
+    # Lexicographically smallest 20 timestamp files selected deterministically as ts_candidates
+    from dataset_tools.inspect.scanner import scan_target
+
+    scan = scan_target(d, RawInspectConfig())
+    assert [f.relative_path for f in scan.ts_candidates] == [f"timestamps_{i:03d}.csv" for i in range(20)]
+
+    # And the remaining 5 overflow CSVs sample first/mid/last (020, 022, 024), promoted to timestamps;
+    # the 2 unprobed files (021, 023) remain in tabular without fabricating classification.
+    ts_paths = [t.relative_path for t in rep.timestamps]
+    assert ts_paths == [f"timestamps_{i:03d}.csv" for i in range(20)] + [
+        "timestamps_020.csv",
+        "timestamps_022.csv",
+        "timestamps_024.csv",
+    ]
+    assert sum(g.file_count for g in rep.tabular_groups) == 2
+
+
+def test_r3_timestamp_fallback_cumulative_budget(tmp_path: Path, monkeypatch):
+    """When timestamp probe fails on a huge file, fallback probe must share the remaining byte budget."""
+    import builtins
+    import io
+
+    d = tmp_path / "ts_fallback_budget"
+    d.mkdir()
+    big_bad = '{"timestamp": "not-a-number", "pad": "' + ("a" * (2 * 1024 * 1024)) + '"}\n'
+    (d / "timestamps.jsonl").write_text(big_bad, encoding="utf-8")
+
+    read_bytes = 0
+    orig_open = builtins.open
+
+    class CounterReader:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def read(self, *a, **kw):
+            nonlocal read_bytes
+            data = self._inner.read(*a, **kw)
+            read_bytes += len(data) if isinstance(data, (bytes, bytearray)) else len(data.encode("utf-8"))
+            return data
+
+        def readline(self, *a, **kw):
+            nonlocal read_bytes
+            data = self._inner.readline(*a, **kw)
+            read_bytes += len(data) if isinstance(data, (bytes, bytearray)) else len(data.encode("utf-8"))
+            return data
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *a):
+            return self._inner.__exit__(*a)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def t_io_open(file, *a, **kw):
+        inner = orig_open(file, *a, **kw)
+        if isinstance(file, (str, Path)) and Path(file).name == "timestamps.jsonl":
+            return CounterReader(inner)
+        return inner
+
+    monkeypatch.setattr(io, "open", t_io_open)
+    rep = inspect_raw_dataset(d)
+    assert 0 < read_bytes <= 512 * 1024
+    assert sum(c.file_count for c in rep.categories) == 1
+    assert not any(a.code == "UNREADABLE_FILE" for a in rep.anomalies)
+
+
+def test_r3_oversized_jsonl_valid_timestamp_extracted_as_estimated(tmp_path: Path):
+    d = tmp_path / "ts_jsonl_big"
+    d.mkdir()
+    line1 = '{"timestamp": 1000.0, "payload": "' + ("x" * (200 * 1024)) + '"}\n'
+    line2 = '{"timestamp": 1033.0, "payload": "ok"}\n'
+    (d / "timestamps.jsonl").write_text(line1 + line2, encoding="utf-8")
+
+    rep = inspect_raw_dataset(d)
+    assert not any(a.code == "UNREADABLE_FILE" for a in rep.anomalies)
+    assert len(rep.timestamps) == 1
+    assert rep.timestamps[0].truncated is True
+    assert rep.timestamps[0].streams[0].count_estimated is True
+
+
+def test_r3_cli_default_is_lightweight_and_verbose_is_detailed(tmp_path: Path, monkeypatch):
+    from dataset_tools import cli as cli_mod
+
+    d = tmp_path / "cli_mode"
+    d.mkdir()
+    (d / "a.json").write_text('{"k": 1}', encoding="utf-8")
+    seen: list[bool] = []
+    orig_inspect = cli_mod.inspect_raw_dataset
+
+    def spy_inspect(path, config=None):
+        seen.append(bool(config.collect_details) if config else True)
+        return orig_inspect(path, config=config)
+
+    monkeypatch.setattr(cli_mod, "inspect_raw_dataset", spy_inspect)
+    runner = CliRunner()
+    assert runner.invoke(app, ["inspect", str(d)]).exit_code == 0
+    assert runner.invoke(app, ["inspect", str(d), "-v"]).exit_code == 0
+    assert seen == [False, True]
+
+
+def test_r3_merge_fallback_preserves_collapsed_middle_sample(tmp_path: Path):
+    from collections import Counter
+
+    from dataset_tools.inspect.pipeline import _merge_fallback_files
+    from dataset_tools.inspect.scanner import ScannedFile, ScannedGroup
+
+    def _sf(name: str) -> ScannedFile:
+        return ScannedFile(tmp_path / name, name, ".", ".yaml", 10, ModalityCategory.STRUCTURED)
+
+    grp = ScannedGroup(".", ".yaml", ModalityCategory.STRUCTURED, 100, 1000, [_sf("a000.yaml"), _sf("a050.yaml"), _sf("a099.yaml")], collapsed=True)
+    groups = {ModalityCategory.STRUCTURED: [grp]}
+    _merge_fallback_files(groups, [_sf("a010.yaml")], 3, Counter(), Counter(), {})
+    assert [f.relative_path for f in grp.sampled] == ["a000.yaml", "a050.yaml", "a099.yaml"]
+    assert grp.file_count == 101

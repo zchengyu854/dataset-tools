@@ -12,13 +12,6 @@ from typing import Any
 
 import orjson
 
-from dataset_tools.discovery import (
-    _LEFT_PATTERNS,
-    _RIGHT_PATTERNS,
-    _SBS_HINTS,
-    _TB_HINTS,
-    _match_eye_score,
-)
 from dataset_tools.inspect.models import (
     CATEGORY_LABELS,
     CalibrationSummaryInfo,
@@ -32,7 +25,7 @@ from dataset_tools.inspect.models import (
     VideoGroupReport,
 )
 from dataset_tools.inspect.probes import STRUCTURED_FULL_PARSE_MAX_BYTES
-from dataset_tools.inspect.scanner import ScannedFile, ScanResult
+from dataset_tools.inspect.scanner import ScannedFile, ScanResult, VideoDirSummary, eye_side
 
 _UNSET = object()
 _LEROBOT_HEAD_READ_BYTES = 64 * 1024
@@ -172,23 +165,10 @@ def _parse_lerobot_meta_summary(
     ), notes
 
 
-def _eye_side(name: str) -> str | None:
-    left_s, right_s = _match_eye_score(name, _LEFT_PATTERNS), _match_eye_score(name, _RIGHT_PATTERNS)
-    if left_s > right_s and left_s > 0:
-        return "left"
-    return "right" if (right_s > left_s and right_s > 0) else None
-
-
-def _names_have_stereo_pair(names: list[str]) -> bool:
-    if len(names) >= 2 and any(_eye_side(n) == "left" for n in names) and any(_eye_side(n) == "right" for n in names):
-        return True
-    return any(_SBS_HINTS.search(n) or _TB_HINTS.search(n) for n in names)
-
-
 def _analyze_video_hierarchy(
-    video_dirs: dict[str, list[str]], calibrations: list[CalibrationSummaryInfo]
+    video_dirs: dict[str, VideoDirSummary], calibrations: list[CalibrationSummaryInfo]
 ) -> tuple[bool, bool, list[str]]:
-    """Analyze scanned video directories in memory (zero disk I/O)."""
+    """Analyze scanned video directories in memory (zero disk I/O, no video count cap)."""
     if not video_dirs:
         return False, False, []
     calib_dirs = {("." if "/" not in c.relative_path else c.relative_path.rsplit("/", 1)[0]) for c in calibrations}
@@ -202,19 +182,20 @@ def _analyze_video_hierarchy(
     eye_pair_parents: set[str] = set()
     consumed_eye_children: set[str] = set()
     for parent, kids in children_by_parent.items():
-        sides = {_eye_side(k.rsplit("/", 1)[-1]) for k in kids}
+        sides = {eye_side(k.rsplit("/", 1)[-1]) for k in kids}
         if {"left", "right"} <= sides:
             eye_pair_parents.add(parent)
-            consumed_eye_children.update(k for k in kids if _eye_side(k.rsplit("/", 1)[-1]) is not None)
+            consumed_eye_children.update(k for k in kids if eye_side(k.rsplit("/", 1)[-1]) is not None)
 
     root_is_eye_pair = "." in eye_pair_parents
-    has_lr_root = root_is_eye_pair or _names_have_stereo_pair(video_dirs.get(".", []))
+    root_summary = video_dirs.get(".")
+    has_lr_root = root_is_eye_pair or (root_summary is not None and root_summary.has_stereo_pair)
     stereo_seq_dirs = sorted(p for p in eye_pair_parents if p != ".")
-    for vdir, vnames in sorted(video_dirs.items()):
+    for vdir, vsum in sorted(video_dirs.items()):
         if vdir == "." or vdir in consumed_eye_children or vdir in stereo_seq_dirs:
             continue
         has_local_calib = vdir in calib_dirs or any(cd.startswith(f"{vdir}/") for cd in calib_dirs)
-        if _names_have_stereo_pair(vnames) or has_local_calib:
+        if vsum.has_stereo_pair or has_local_calib:
             stereo_seq_dirs.append(vdir)
     return root_is_eye_pair, has_lr_root, sorted(set(stereo_seq_dirs))
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter
@@ -12,6 +13,7 @@ from typing import Any
 from dataset_tools.inspect.classifier import classify_dataset_shape
 from dataset_tools.inspect.models import (
     CATEGORY_LABELS,
+    BaseGroupReport,
     CalibrationSummaryInfo,
     CategorySummary,
     ExtensionStat,
@@ -23,6 +25,7 @@ from dataset_tools.inspect.models import (
     RawDatasetInspectReport,
     RawInspectConfig,
     StructuredGroupReport,
+    TabularFileInfo,
     TabularGroupReport,
     TextGroupReport,
     TimestampSummaryInfo,
@@ -30,6 +33,7 @@ from dataset_tools.inspect.models import (
 )
 from dataset_tools.inspect.probes import (
     IMAGE_PROBE_ERRORS,
+    MAX_FILE_PROBE_BYTES,
     NUMPY_PROBE_ERRORS,
     STRUCTURED_PROBE_ERRORS,
     TABULAR_PROBE_ERRORS,
@@ -46,12 +50,24 @@ from dataset_tools.inspect.probes import (
     probe_structured_fast,
     probe_tabular_fast,
     probe_text_fast,
-    probe_timestamp_fast,
+    probe_timestamp_bounded,
     probe_video_fast,
     tabular_is_pure_timestamps,
 )
 from dataset_tools.inspect.scanner import ScannedFile, ScannedGroup, extension_hint, scan_target
 from dataset_tools.lerobot.schema import select_sample_indices
+
+
+@dataclass(frozen=True, slots=True)
+class _ModalitySpec:
+    category: ModalityCategory
+    probe_fn: Callable[[Path, str, int], Any]
+    error_types: tuple[type[BaseException], ...]
+    error_prefix: str
+    group_cls: type[BaseGroupReport]
+    consistency_fn: Callable[[list[Any]], list[str]] | None = None
+    inconsistent_prefix: str = ""
+    defer_consistency: bool = False
 
 
 def _merge_fallback_files(
@@ -62,7 +78,12 @@ def _merge_fallback_files(
     other_bytes: Counter[str],
     other_samples: dict[str, list[str]],
 ) -> None:
-    """Merge rejected calibration/timestamp candidates back into their base modality groups."""
+    """Merge evicted or rejected candidates back into their base modality groups.
+
+    When merging into an already-collapsed group (`existing.collapsed == True`),
+    keep its interior middle sample(s) intact and only update the lexicographic
+    first/last endpoints so true middle-sampling semantics are preserved.
+    """
     if not fallback_files:
         return
     by_bucket: dict[tuple[ModalityCategory, str, str], list[ScannedFile]] = defaultdict(list)
@@ -70,8 +91,13 @@ def _merge_fallback_files(
         if sf.base_category == ModalityCategory.OTHER:
             other_counts[sf.extension] += 1
             other_bytes[sf.extension] += sf.size_bytes
-            if len(other_samples[sf.extension]) < 15:
-                other_samples[sf.extension].append(sf.relative_path)
+            samples = other_samples[sf.extension]
+            if len(samples) < 15:
+                samples.append(sf.relative_path)
+                samples.sort()
+            elif sf.relative_path < samples[-1]:
+                samples[-1] = sf.relative_path
+                samples.sort()
         else:
             by_bucket[(sf.base_category, sf.parent_rel, sf.extension)].append(sf)
 
@@ -84,21 +110,57 @@ def _merge_fallback_files(
         if existing is not None:
             existing.file_count += len(items)
             existing.total_bytes += sum(f.size_bytes for f in items)
-            merged = sorted(
-                {f.relative_path: f for f in [*existing.sampled, *items]}.values(),
-                key=lambda f: f.relative_path,
-            )
-            existing.sampled = [merged[i] for i in select_sample_indices(len(merged), samples_per_group, False)]
+            if not existing.collapsed:
+                merged = sorted(
+                    {f.relative_path: f for f in [*existing.sampled, *items]}.values(),
+                    key=lambda f: f.relative_path,
+                )
+                idxs = select_sample_indices(len(merged), samples_per_group, False)
+                existing.sampled = [merged[i] for i in idxs]
+                existing.collapsed = len(merged) > samples_per_group
+            elif existing.sampled:
+                first = items[0] if items[0].relative_path < existing.sampled[0].relative_path else existing.sampled[0]
+                last = items[-1] if items[-1].relative_path > existing.sampled[-1].relative_path else existing.sampled[-1]
+                if len(existing.sampled) == 1:
+                    existing.sampled = [first]
+                elif len(existing.sampled) == 2:
+                    existing.sampled = [first, last]
+                else:
+                    existing.sampled = [first, *existing.sampled[1:-1], last]
+            else:
+                idxs = select_sample_indices(len(items), samples_per_group, False)
+                existing.sampled = [items[i] for i in idxs]
+                existing.collapsed = len(items) > samples_per_group
         else:
             idxs = select_sample_indices(len(items), samples_per_group, False)
             groups_by_cat[cat].append(
-                ScannedGroup(rel_dir, ext, cat, len(items), sum(f.size_bytes for f in items), [items[i] for i in idxs])
+                ScannedGroup(
+                    rel_dir, ext, cat, len(items), sum(f.size_bytes for f in items),
+                    [items[i] for i in idxs], collapsed=len(items) > samples_per_group,
+                )
             )
     for groups in groups_by_cat.values():
         groups.sort(key=lambda g: (g.directory, g.extension))
 
 
-def _probe_groups[TFile, TGroup](
+def _record_inconsistencies(
+    anomalies: list[InspectAnomaly],
+    directory: str,
+    extension: str,
+    prefix: str,
+    inconsistencies: list[str],
+) -> None:
+    for msg in inconsistencies:
+        anomalies.append(
+            InspectAnomaly(
+                code="GROUP_INCONSISTENT",
+                path=f"{directory}/*{extension}",
+                message=f"{prefix}: {msg}",
+            )
+        )
+
+
+def _probe_groups[TFile, TGroup: BaseGroupReport](
     groups: list[ScannedGroup],
     *,
     probe_fn: Callable[[Path, str, int], TFile],
@@ -108,6 +170,7 @@ def _probe_groups[TFile, TGroup](
     anomalies: list[InspectAnomaly],
     consistency_fn: Callable[[list[TFile]], list[str]] | None = None,
     inconsistent_prefix: str = "",
+    defer_consistency: bool = False,
 ) -> list[TGroup]:
     """Generic group prober shared across all 6 file modalities."""
     reports: list[TGroup] = []
@@ -129,16 +192,9 @@ def _probe_groups[TFile, TGroup](
             "total_bytes": grp.total_bytes,
             "sampled": sampled,
         }
-        if consistency_fn is not None:
+        if consistency_fn is not None and not defer_consistency:
             inconsistencies = consistency_fn(sampled)
-            for msg in inconsistencies:
-                anomalies.append(
-                    InspectAnomaly(
-                        code="GROUP_INCONSISTENT",
-                        path=f"{grp.directory}/*{grp.extension}",
-                        message=f"{inconsistent_prefix}: {msg}",
-                    )
-                )
+            _record_inconsistencies(anomalies, grp.directory, grp.extension, inconsistent_prefix, inconsistencies)
             kwargs["inconsistencies"] = inconsistencies
         reports.append(group_cls(**kwargs))
     return reports
@@ -157,7 +213,8 @@ def inspect_raw_dataset(
     anomalies: list[InspectAnomaly] = list(scan.anomalies)
     calibrations: list[CalibrationSummaryInfo] = []
     timestamps: list[TimestampSummaryInfo] = []
-    fallback_files: list[ScannedFile] = []
+    fallback_files: list[ScannedFile] = list(scan.overflow_files)
+    budget_remaining: dict[str, int] = {}
 
     cat_counts: Counter[ModalityCategory] = Counter()
     cat_bytes: Counter[ModalityCategory] = Counter()
@@ -178,13 +235,16 @@ def inspect_raw_dataset(
             fallback_files.append(sf)
 
     for sf in scan.ts_candidates:
-        ts_info, ts_err = probe_timestamp_fast(sf.abs_path, sf.relative_path, sf.size_bytes)
+        ts_info, ts_err, consumed = probe_timestamp_bounded(
+            sf.abs_path, sf.relative_path, sf.size_bytes, max_total_bytes=MAX_FILE_PROBE_BYTES
+        )
         if ts_info is not None:
             timestamps.append(ts_info)
             _add_cat_stat(ModalityCategory.TIMESTAMPS, sf.extension, 1, sf.size_bytes)
         else:
             if ts_err:
                 anomalies.append(InspectAnomaly(code="UNREADABLE_FILE", path=sf.relative_path, message=ts_err))
+            budget_remaining[sf.relative_path] = max(0, MAX_FILE_PROBE_BYTES - consumed)
             fallback_files.append(sf)
 
     _merge_fallback_files(
@@ -198,57 +258,78 @@ def inspect_raw_dataset(
 
     # 2. Data-driven probing across all 6 file modalities
     parsed_json_cache: dict[str, Any] = {}
-    v = cfg.verbose
-    modality_specs: list[tuple[ModalityCategory, Callable[..., Any], tuple[type[BaseException], ...], str, type[Any], Callable[..., list[str]] | None, str]] = [
-        (ModalityCategory.VIDEO, lambda p, r, s: probe_video_fast(p, r, s, verbose=v), VIDEO_PROBE_ERRORS, "视频头读取失败", VideoGroupReport, check_video_group_consistency, "同组视频不一致"),
-        (ModalityCategory.IMAGE, lambda p, r, s: probe_image_fast(p, r, s, verbose=v), IMAGE_PROBE_ERRORS, "图像头读取失败", ImageGroupReport, check_image_group_consistency, "同组图像不一致"),
-        (ModalityCategory.TABULAR, lambda p, r, s: probe_tabular_fast(p, r, s, verbose=v), TABULAR_PROBE_ERRORS, "表格元数据读取失败", TabularGroupReport, check_tabular_group_consistency, "同组表格不一致"),
-        (ModalityCategory.STRUCTURED, lambda p, r, s: probe_structured_fast(p, r, s, verbose=v, parsed_cache=parsed_json_cache), STRUCTURED_PROBE_ERRORS, "结构化文件解析失败", StructuredGroupReport, check_structured_group_consistency, "同组结构化文件不一致"),
-        (ModalityCategory.NUMPY, lambda p, r, s: probe_numpy_fast(p, r, s, verbose=v), NUMPY_PROBE_ERRORS, "NumPy 文件头读取失败", NumpyGroupReport, check_numpy_group_consistency, "同组 NumPy 文件不一致"),
-        (ModalityCategory.TEXT, lambda p, r, s: probe_text_fast(p, r, s, verbose=v), TEXT_PROBE_ERRORS, "文本文件读取失败", TextGroupReport, None, ""),
-    ]
-    probed: dict[ModalityCategory, list[Any]] = {
-        cat: _probe_groups(
-            scan.groups_by_cat[cat],
-            probe_fn=pfn,
-            error_types=errs,
-            error_prefix=epref,
-            group_cls=gcls,
-            anomalies=anomalies,
-            consistency_fn=cfn,
-            inconsistent_prefix=ipref,
+    ts_csv_cache: dict[str, TimestampSummaryInfo] = {}
+    details = cfg.collect_details
+
+    def _probe_tabular(p: Path, r: str, s: int) -> TabularFileInfo:
+        return probe_tabular_fast(p, r, s, ts_csv_cache=ts_csv_cache)
+
+    def _probe_structured(p: Path, r: str, s: int) -> Any:
+        return probe_structured_fast(
+            p, r, s,
+            collect_details=details,
+            parsed_cache=parsed_json_cache,
+            max_total_bytes=budget_remaining.get(r),
         )
-        for cat, pfn, errs, epref, gcls, cfn, ipref in modality_specs
+
+    def _probe_numpy(p: Path, r: str, s: int) -> Any:
+        return probe_numpy_fast(p, r, s, collect_details=details)
+
+    def _probe_text(p: Path, r: str, s: int) -> Any:
+        return probe_text_fast(p, r, s, max_total_bytes=budget_remaining.get(r))
+
+    specs = (
+        _ModalitySpec(ModalityCategory.VIDEO, probe_video_fast, VIDEO_PROBE_ERRORS, "视频头读取失败", VideoGroupReport, check_video_group_consistency, "同组视频不一致"),
+        _ModalitySpec(ModalityCategory.IMAGE, probe_image_fast, IMAGE_PROBE_ERRORS, "图像头读取失败", ImageGroupReport, check_image_group_consistency, "同组图像不一致"),
+        _ModalitySpec(ModalityCategory.TABULAR, _probe_tabular, TABULAR_PROBE_ERRORS, "表格元数据读取失败", TabularGroupReport, check_tabular_group_consistency, "同组表格不一致", defer_consistency=True),
+        _ModalitySpec(ModalityCategory.STRUCTURED, _probe_structured, STRUCTURED_PROBE_ERRORS, "结构化文件解析失败", StructuredGroupReport, check_structured_group_consistency, "同组结构化文件不一致"),
+        _ModalitySpec(ModalityCategory.NUMPY, _probe_numpy, NUMPY_PROBE_ERRORS, "NumPy 文件头读取失败", NumpyGroupReport, check_numpy_group_consistency, "同组 NumPy 文件不一致"),
+        _ModalitySpec(ModalityCategory.TEXT, _probe_text, TEXT_PROBE_ERRORS, "文本文件读取失败", TextGroupReport),
+    )
+    probed: dict[ModalityCategory, list[Any]] = {
+        sp.category: _probe_groups(
+            scan.groups_by_cat[sp.category],
+            probe_fn=sp.probe_fn,
+            error_types=sp.error_types,
+            error_prefix=sp.error_prefix,
+            group_cls=sp.group_cls,
+            anomalies=anomalies,
+            consistency_fn=sp.consistency_fn,
+            inconsistent_prefix=sp.inconsistent_prefix,
+            defer_consistency=sp.defer_consistency,
+        )
+        for sp in specs
     }
 
-    # Promote pure-timestamp CSV/TSV discovered inside small tabular groups
+    # Promote ONLY individually probed & verified pure-timestamp CSV/TSV files (no file_count cap, zero extra opens).
+    # Unprobed files remain in tabular_groups without fabricating classification.
     kept_tabular: list[TabularGroupReport] = []
     for tgrp in probed[ModalityCategory.TABULAR]:
-        if (
-            tgrp.extension in {".csv", ".tsv"}
-            and tgrp.file_count <= 2
-            and len(tgrp.sampled) == tgrp.file_count
-            and tgrp.sampled
-            and all(tabular_is_pure_timestamps(t) for t in tgrp.sampled)
-        ):
-            promoted = [
-                ts_info
-                for tinfo in tgrp.sampled
-                for ts_info, _ in [
-                    probe_timestamp_fast(
-                        target if scan.input_kind == "file" else (target / tinfo.relative_path),
-                        tinfo.relative_path,
-                        tinfo.size_bytes,
-                    )
-                ]
-                if ts_info is not None
-            ]
-            if len(promoted) == len(tgrp.sampled):
-                timestamps.extend(promoted)
-                _add_cat_stat(ModalityCategory.TIMESTAMPS, tgrp.extension, tgrp.file_count, tgrp.total_bytes)
-                continue
+        if tgrp.extension in {".csv", ".tsv"} and tgrp.sampled:
+            remaining_sampled: list[TabularFileInfo] = []
+            promoted_count = 0
+            promoted_bytes = 0
+            for tinfo in tgrp.sampled:
+                ts_info = ts_csv_cache.get(tinfo.relative_path) if tabular_is_pure_timestamps(tinfo) else None
+                if ts_info is not None:
+                    timestamps.append(ts_info)
+                    promoted_count += 1
+                    promoted_bytes += tinfo.size_bytes
+                else:
+                    remaining_sampled.append(tinfo)
+            if promoted_count:
+                _add_cat_stat(ModalityCategory.TIMESTAMPS, tgrp.extension, promoted_count, promoted_bytes)
+                tgrp.file_count -= promoted_count
+                tgrp.total_bytes -= promoted_bytes
+                tgrp.sampled = remaining_sampled
+                if tgrp.file_count <= 0:
+                    continue
+        inconsistencies = check_tabular_group_consistency(tgrp.sampled)
+        _record_inconsistencies(anomalies, tgrp.directory, tgrp.extension, "同组表格不一致", inconsistencies)
+        tgrp.inconsistencies = inconsistencies
         kept_tabular.append(tgrp)
     probed[ModalityCategory.TABULAR] = kept_tabular
+    timestamps.sort(key=lambda t: t.relative_path)
 
     # 3. Other / unparsed files & O(groups) category/extension summary
     other_groups = [
