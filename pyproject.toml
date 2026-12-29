@@ -57,7 +57,7 @@ testpaths = ["tests"]
 addopts = [
     "-p", "no:pytest11",
     "-p", "no:launch_testing",
-    "-p", "no:launch_testing_ros",
+    "-p", "no:launch_ros",
     "-p", "no:ament_lint",
     "-p", "no:ament_copyright",
     "-p", "no:ament_flake8",
