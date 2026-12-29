@@ -206,7 +206,7 @@ def lerobot_convert_cmd(
     ] = False,
     strict: Annotated[
         bool,
-        typer.Option("--strict", help="源数据缺失 stats/* 时直接失败；校验 FAIL 默认返回退出码 1"),
+        typer.Option("--strict", help="stats 缺失、非法或无法聚合，以及 episode tasks 类型非法时直接失败；校验 FAIL 默认返回退出码 1"),
     ] = False,
     verify: Annotated[
         bool,

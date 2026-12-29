@@ -181,11 +181,30 @@ print(report.overall_status, report.calibration.baseline_m)
      - 按 episode 顺序拼接 parquet 为 `data/chunk-*/file-*.parquet`；超过大小上限时滚动新文件。
      - 按 episode 顺序拼接视频为 `videos/{video_key}/chunk-*/file-*.mp4`（支持 `--workers` 并行处理独立分片）。
      - 根据 `episodes_stats.jsonl` 按 count 加权聚合生成 `meta/stats.json`，不直接复制可能过期的全局统计；并保留 `images/` 以及数据集根目录附属文件。
+   - **转换前强制检查**：两个转换方向都会在发布前检查以下内容，任一异常即中止转换且不发布输出，`--no-verify` 也不会跳过：
+     - `episode_index`、`frame_index`、`index`、`task_index`、`timestamp` 必须在 `meta/info.json` 中声明，并存在于每个 parquet 文件。
+     - 全部 episode 的四个索引列必须是无 null 的标量整数；`episode_index` 与所属 episode 一致，`frame_index` 从 0 连续递增，`index` 按累计帧数连续递增，`task_index` 引用已定义任务。
+     - 任务表中的任务文本必须是字符串，null 或非字符串会直接报错。
+   - **任务字段校验**：episode 的 `tasks` 不是字符串列表时默认 `WARN` 并原样保留，`--strict` 下中止转换。
    - **统计 count 校验**：两个转换方向都会检查 stats `count` 是否为单元素正整数数组，并要求逐帧数值特征的 count 等于 episode 帧数；图像/视频统计允许抽样，episode 级只检查合法性，全局 count 需等于各 episode 之和或总帧数。异常时默认 `WARN` 并原样保留，`--strict` 下中止转换。
    - **转换后自动校验**：默认转换完成后自动调用 `inspect` 抽检 3 条（首/中/尾）验证结果，可传 `--all` 全量校验或 `--no-verify` 跳过。校验 `FAIL` 时不发布输出，报告标记未发布，CLI 默认返回退出码 1。
 2. **后续数据分析 · v2.1 / v3.0 统一校验**（`dtools lerobot inspect`）：
-   - **全量快检**：自动识别 `v2.1` / `v3.0`，全量校验 `meta/info.json`（含合法 `fps`）、任务索引与空任务文本、episode 连续性、`length > 0`、短于 1 秒的 episode、v3.0 `dataset_from_index`/`dataset_to_index` 与 length 对齐、`total_frames` 对齐、stats 覆盖率与动作/观测 `std == 0`，以及所有数据/视频文件存在性。
-   - **深度内容抽检**：对 parquet 行数/必需列/多维特征 shape 与 dtype、`action`/`observation.*` 的 null/NaN/Inf 与不规则向量、`episode_index`/`frame_index`/`index`/`task_index` 的 null、整数类型与连续性（`INDEX_INVALID`，双向转换对全部 episode 执行同一检查并在异常时中止）、这四列与 `timestamp` 是否同时在 info.json 声明并存在于 parquet（`REQUIRED_FIELD_MISSING`，缺失时转换中止）、时间戳单调性及与 `frame_index/fps` 对齐（含丢帧与间隔漂移）、动作整段恒定/中段冻结/起止空闲、死通道、饱和与尖峰、episode stats 与实值差异、视频可解码性/分辨率/编码/fps/精确帧数，默认**抽检首/中/尾 3 条 episode**（批量模式默认抽检 **3 个数据集**），可传 `--sample-episodes N` / `--sample-datasets N` 自定义数量，或传 `--all` 执行全量检查。`--all` 时额外检查数值轨迹重复的 episode（`DUPLICATE_EPISODE` 仅比较 action/observation 数值，不解码比较视频，并在 detail 中标出任务是否不同），同时校验 `meta/stats.json`：v3.0 缺失时 `WARN`，v2.1 视为可选；文件损坏或字段非法时 `FAIL`；字段缺失时 `WARN`；某特征存在无法统计的 episode 时报告覆盖率并跳过全局比较。视频声明同时读取特征里的 `info` 与官方 `video_info`。
+   - **全量快检**：自动识别 `v2.1` / `v3.0`，每次都检查全部元数据：
+     - `meta/info.json` 的合法 `fps`，以及 `episode_index`、`frame_index`、`index`、`task_index`、`timestamp` 的声明（缺失报 `REQUIRED_FIELD_MISSING`）。
+     - 任务索引、空任务文本（`EMPTY_TASK_TEXT`）、非法任务类型（`TASK_FIELD_INVALID`）和 episode 引用的未知任务。
+     - episode 连续性、`length > 0`、短于 1 秒的 episode、v3.0 `dataset_from_index`/`dataset_to_index` 与 length 对齐、`total_frames` 对齐。
+     - stats 覆盖率、动作/观测 `std == 0`，以及 stats `count` 的合法性和与帧数的一致性。
+     - 所有数据/视频文件是否存在。
+   - **深度内容抽检**：默认**抽检首/中/尾 3 条 episode**（批量模式默认抽检 **3 个数据集**），可传 `--sample-episodes N` / `--sample-datasets N` 自定义数量，或传 `--all` 执行全量检查：
+     - parquet 行数、已声明特征列，以及上述五个必需列是否存在（缺失报 `REQUIRED_FIELD_MISSING`）。
+     - 四个索引列的 null、整数类型与连续性（`INDEX_INVALID`），规则与转换前强制检查一致。
+     - 多维特征 shape 与 dtype，`action`/`observation.*` 的 null/NaN/Inf 与不规则向量。
+     - 时间戳单调性及与 `frame_index/fps` 对齐（含丢帧与间隔漂移）。
+     - 动作整段恒定/中段冻结/起止空闲、死通道、饱和与尖峰，以及 episode stats 与实值差异。
+     - 视频可解码性/分辨率/编码/fps/精确帧数；视频声明同时读取特征里的 `info` 与官方 `video_info`。
+   - **`--all` 额外检查**：
+     - 数值轨迹重复的 episode：`DUPLICATE_EPISODE` 仅比较 action/observation 数值，不解码比较视频，并在 detail 中标出任务是否不同。
+     - `meta/stats.json`：v3.0 缺失时 `WARN`，v2.1 视为可选；文件损坏或字段非法时 `FAIL`；字段缺失时 `WARN`；全局 count 与各 episode 统计核对。某特征存在无法统计的 episode 时报告覆盖率并跳过全局比较。
 
 ### 常用命令
 
@@ -218,7 +237,7 @@ dtools lerobot inspect /path/to/datasets_parent --batch --all -o batch_inspect.j
 | `lerobot convert` | `--from-version auto\|v2.1\|v3.0` / `--to-version auto\|v2.1\|v3.0` | 源/目标版本；`--to-version` 默认 `auto`（按源版本选择另一侧） |
 | `lerobot convert` | `--video-mode auto\|copy\|reencode` | 视频模式，默认 `auto`（可无损则拷贝/拼接，否则帧精确重编码） |
 | `lerobot convert` | `--vcodec` / `--workers` | 重编码编码器（默认 `libx264`）/ 视频并行线程数（默认 `min(4, CPU核数)`） |
-| `lerobot convert` | `--overwrite` / `--strict` | 允许覆盖已存在输出目录 / 缺失 `stats/*` 时直接失败；校验 `FAIL` 默认返回退出码 1 |
+| `lerobot convert` | `--overwrite` / `--strict` | 允许覆盖已存在输出目录 / stats 缺失、count 或统计值非法、无法聚合、`meta/stats.json` 损坏，以及 episode `tasks` 类型非法时中止转换；校验 `FAIL` 默认返回退出码 1 |
 | `lerobot convert` | `--verify` / `--no-verify` / `--sample-episodes` / `--all` | 控制转换后自动校验（默认抽检 3 条，`--all` 全量校验） |
 | `lerobot inspect` | `--sample-episodes` / `--sample-datasets` / `--all` | 深度校验抽检条数（默认均 3 条）或开启全量校验 |
 | `lerobot inspect` | `-b, --batch` / `-o, --output` / `--strict` | 批量扫描 / 导出结构化 JSON 报告 / `FAIL` 时返回退出码 1 |
