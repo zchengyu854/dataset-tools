@@ -7,7 +7,6 @@ import csv
 import io
 import json
 import math
-import re
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
@@ -28,7 +27,6 @@ from openpyxl.utils.exceptions import InvalidFileException
 from PIL import ExifTags, Image
 
 from dataset_tools.checks.calibration import inspect_calibration
-from dataset_tools.checks.timestamps import _analyze_stream
 from dataset_tools.config import AuditConfig
 from dataset_tools.inspect.models import (
     AudioStreamInfo,
@@ -46,6 +44,24 @@ from dataset_tools.inspect.models import (
     TimestampStreamBrief,
     TimestampSummaryInfo,
     VideoFileInfo,
+)
+from dataset_tools.timestamps import (
+    DEFAULT_MAX_LINE_BYTES,
+    DEFAULT_MAX_SAMPLE_ROWS,
+    DEFAULT_PROBE_BUDGET_BYTES,
+    MAX_TIMESTAMP_FILE_BYTES,
+    FilePrefix,
+    analyze_stream,
+    decode_utf8_prefix,
+    extract_headered_ts_rows,
+    headers_are_pure_timestamps,
+    is_finite_number,
+    parse_finite_float,
+    parse_timestamp_file,
+    read_file_prefix,
+    sniff_delimiter,
+    split_bounded_lines,
+    trim_to_last_complete_csv_record,
 )
 
 VIDEO_PROBE_ERRORS = (av.FFmpegError, OSError, ValueError, RuntimeError)
@@ -67,11 +83,9 @@ TEXT_PROBE_ERRORS = (OSError, UnicodeError, ValueError)
 STRUCTURED_FULL_PARSE_MAX_BYTES = 2 * 1024 * 1024
 _CSV_EXACT_COUNT_MAX_BYTES = 2 * 1024 * 1024
 _CSV_SAMPLE_READ_BYTES = 128 * 1024
-_MAX_SINGLE_LINE_BYTES = 64 * 1024
-MAX_FILE_PROBE_BYTES = 512 * 1024
+MAX_FILE_PROBE_BYTES = DEFAULT_PROBE_BUDGET_BYTES
 _NUMPY_STATS_MAX_BYTES = 10 * 1024 * 1024
 _NPZ_MEMBER_STATS_MAX_BYTES = 5 * 1024 * 1024
-_TS_MAX_BYTES = 10 * 1024 * 1024
 _SAMPLE_ROWS = 3
 _MAX_CONSISTENCY_ISSUES = 10
 
@@ -83,88 +97,10 @@ _PIL_MODE_BIT_DEPTH: dict[str, int] = {
 }
 _DEPTH_MODES = frozenset({"I;16", "I;16L", "I;16B", "I;16N", "I", "F"})
 
-_TS_COL_RE = re.compile(
-    r"(^|[_\-.])(timestamp|timestamps|time|time_s|time_ms|time_us|time_ns|ts|pts|stamp|nsec|usec|msec|sec)($|[_\-.])",
-    re.IGNORECASE,
-)
-_TS_EYE_COL_RE = re.compile(
-    r"(^|[_\-.])(left|right|cam0|cam1)([_\-.]?(ts|time|timestamp|pts|s|ms|us|ns))?$",
-    re.IGNORECASE,
-)
-_INDEX_COL_RE = re.compile(
-    r"^(frame|img|image|sample|row|step)$|"
-    r"^(frame|img|image|sample)?[_\-]?(id|idx|index|num|no|seq|sequence|filename|file)$",
-    re.IGNORECASE,
-)
-_JSON_UNIT_RE = re.compile(r'"unit"\s*:\s*("([^"]*)"|\[|\{|null|true|false|-?\d)')
-_JSON_TS_ARRAY_RE = re.compile(r'"(timestamps|left|right|left_timestamps|right_timestamps)"\s*:\s*\[')
-_JSON_NUM_RE = re.compile(r"-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
-_JSONL_TS_KV_RE = re.compile(
-    r'"(timestamp(?:_(?:s|ms|us|ns))?|ts(?:_(?:s|ms|us|ns))?|pts)"\s*:\s*(-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)'
-)
-_TS_JSON_KEYS = (
-    "timestamp", "timestamp_s", "timestamp_ms", "timestamp_us", "timestamp_ns",
-    "ts", "ts_s", "ts_ms", "ts_us", "ts_ns", "pts", "time", "time_s", "time_ms", "time_us", "time_ns",
-    "left_timestamp", "right_timestamp", "left_ts", "right_ts", "left_ts_ms", "right_ts_ms",
-)
-
 
 def _truncate(text: str, limit: int = 120) -> str:
     clean = text.replace("\n", "\\n").replace("\r", "")
     return clean if len(clean) <= limit else f"{clean[: limit - 1]}…"
-
-
-def _is_finite_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
-
-
-def _read_bounded_lines(
-    path: Path,
-    *,
-    max_line_bytes: int = _MAX_SINGLE_LINE_BYTES,
-    max_total_bytes: int = MAX_FILE_PROBE_BYTES,
-    max_lines: int = 1000,
-) -> tuple[list[tuple[bytes, bool]], int, bool, bool]:
-    """Read lines from a binary file with strict per-line and total byte budgets."""
-    if max_total_bytes <= 0:
-        return [], 0, False, True
-
-    lines: list[tuple[bytes, bool]] = []
-    consumed = 0
-    reached_eof = False
-    had_truncation = False
-
-    with path.open("rb") as f:
-        while len(lines) < max_lines and consumed < max_total_bytes:
-            read_limit = min(max_line_bytes + 1, max_total_bytes - consumed)
-            chunk = f.readline(read_limit)
-            if not chunk:
-                reached_eof = True
-                break
-            consumed += len(chunk)
-
-            if len(chunk) > max_line_bytes and not chunk.endswith(b"\n"):
-                had_truncation = True
-                lines.append((chunk[:max_line_bytes], True))
-                while consumed < max_total_bytes:
-                    rest = f.readline(min(max_line_bytes, max_total_bytes - consumed))
-                    if not rest:
-                        reached_eof = True
-                        break
-                    consumed += len(rest)
-                    if rest.endswith(b"\n"):
-                        break
-            elif consumed >= max_total_bytes and not chunk.endswith(b"\n"):
-                had_truncation = True
-                lines.append((chunk, True))
-                break
-            else:
-                lines.append((chunk, False))
-
-        if not reached_eof and consumed < max_total_bytes and len(lines) < max_lines and not f.read(1):
-            reached_eof = True
-
-    return lines, consumed, reached_eof, had_truncation
 
 
 def _estimate_line_count(
@@ -288,26 +224,17 @@ def probe_image_fast(path: Path, rel_path: str, size_bytes: int) -> ImageFileInf
                 depth_nz = round(float(np.mean(finite != 0)), 4)
 
         return ImageFileInfo(
-            relative_path=rel_path,
-            size_bytes=size_bytes,
-            format=fmt,
-            width=int(width),
-            height=int(height),
-            mode=mode,
-            channels=channels,
+            relative_path=rel_path, size_bytes=size_bytes, format=fmt,
+            width=int(width), height=int(height), mode=mode, channels=channels,
             bit_depth=_PIL_MODE_BIT_DEPTH.get(mode),
-            is_depth_suspected=is_depth,
-            depth_dtype=depth_dtype,
-            depth_min=depth_min,
-            depth_max=depth_max,
-            depth_nonzero_ratio=depth_nz,
-            exif_keys=exif_keys,
-            info_keys=info_keys,
+            is_depth_suspected=is_depth, depth_dtype=depth_dtype,
+            depth_min=depth_min, depth_max=depth_max, depth_nonzero_ratio=depth_nz,
+            exif_keys=exif_keys, info_keys=info_keys,
         )
 
 
 # ---------------------------------------------------------------------------
-# 3. Tabular Probe (Parquet footer / CSV-TSV logical records / Excel read_only)
+# 3. Tabular Probe (Parquet footer / CSV-TSV prefix reuse / Excel read_only)
 # ---------------------------------------------------------------------------
 
 
@@ -324,10 +251,7 @@ def _infer_scalar_type(values: list[str]) -> str:
                 int(v)
             except ValueError:
                 all_int = False
-        try:
-            if not math.isfinite(float(v)):
-                return "string"
-        except ValueError:
+        if parse_finite_float(v) is None:
             return "string"
     return "int" if all_int else "float"
 
@@ -337,27 +261,6 @@ def _is_blank_csv_row(row: list[str]) -> bool:
     if not row:
         return True
     return len(row) == 1 and row[0] != "" and not row[0].strip()
-
-
-def _trim_to_last_complete_csv_record(text: str) -> tuple[str, bool]:
-    """Trim text to the last newline outside double quotes so multiline fields aren't split."""
-    in_quotes = False
-    last_nl = -1
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == '"':
-            if in_quotes and i + 1 < n and text[i + 1] == '"':
-                i += 2
-                continue
-            in_quotes = not in_quotes
-        elif ch == "\n" and not in_quotes:
-            last_nl = i
-        i += 1
-    if last_nl >= 0:
-        return text[: last_nl + 1], (last_nl + 1 < n or in_quotes)
-    return text, in_quotes
 
 
 def _probe_parquet_fast(path: Path, rel_path: str, size_bytes: int) -> TabularFileInfo:
@@ -375,44 +278,12 @@ def _probe_parquet_fast(path: Path, rel_path: str, size_bytes: int) -> TabularFi
             sample_rows = [
                 {k: _truncate(str(v), 60) for k, v in row.items()} for row in batch.to_pylist()[:_SAMPLE_ROWS]
             ]
-
     return TabularFileInfo(
-        relative_path=rel_path,
-        size_bytes=size_bytes,
-        format="parquet",
-        row_count=int(meta.num_rows),
-        row_groups=int(meta.num_row_groups),
-        compression=compression,
-        column_count=len(columns),
-        columns=columns,
-        schema_metadata_keys=meta_keys,
-        sample_rows=sample_rows,
+        relative_path=rel_path, size_bytes=size_bytes, format="parquet",
+        row_count=int(meta.num_rows), row_groups=int(meta.num_row_groups),
+        compression=compression, column_count=len(columns), columns=columns,
+        schema_metadata_keys=meta_keys, sample_rows=sample_rows,
     )
-
-
-def _sniff_csv_delimiter(sample_text: str, is_tsv: bool) -> str:
-    if is_tsv:
-        return "\t"
-    try:
-        return csv.Sniffer().sniff(sample_text[:16384], delimiters=",\t;|").delimiter
-    except csv.Error:
-        first_line = sample_text.splitlines()[0] if sample_text else ""
-        return "," if "," in first_line else ("\t" if "\t" in first_line else ",")
-
-
-def _headers_are_pure_timestamps(col_names: list[str]) -> bool:
-    if not col_names or len(col_names) > 4:
-        return False
-    ts_cols = 0
-    for col in col_names:
-        c = col.strip()
-        if not c:
-            return False
-        if _TS_COL_RE.search(c) or _TS_EYE_COL_RE.search(c):
-            ts_cols += 1
-        elif not _INDEX_COL_RE.match(c):
-            return False
-    return ts_cols >= 1
 
 
 def _build_ts_summary(
@@ -428,33 +299,33 @@ def _build_ts_summary(
         if not values:
             continue
         raw_hint = stream_hints.get(label)
-        if raw_hint is not None and not isinstance(raw_hint, str):
-            return None, f"时间戳单位字段类型非法 ({type(raw_hint).__name__})，已回退通用探测"
         try:
-            rep, _, _ = _analyze_stream(
-                label=label,
-                values=values,
-                source="external_file",
-                source_path=rel_path,
-                unit_hint=raw_hint,
-                unit_confidence_override=None,
-                jump_multiplier=1.5,
-                video_frame_count=None,
+            rep, _, _ = analyze_stream(
+                label=label, values=values, source="external_file", source_path=rel_path,
+                unit_hint=raw_hint, unit_confidence_override=None,
+                jump_multiplier=1.5, video_frame_count=None,
             )
         except (ValueError, TypeError, OverflowError, FloatingPointError) as exc:
-            return None, f"时间戳流 '{label}' 分析失败（已回退通用探测）: {exc}"
+            return None, f"时间戳流 '{label}' 分析失败: {exc}"
+        dur_val = rep.duration_s if is_finite_number(rep.duration_s) else None
+        fps_val = rep.effective_fps if is_finite_number(rep.effective_fps) else None
         streams.append(
             TimestampStreamBrief(
                 label=label,
                 count=rep.count,
                 count_estimated=truncated,
+                sampled_count=rep.count,
+                total_count=None if truncated else rep.count,
+                estimated_total_count=None,
                 unit=rep.unit,
                 unit_confidence=rep.unit_confidence,
                 header=raw_hint,
-                start_raw=rep.start_raw if _is_finite_number(rep.start_raw) else None,
-                end_raw=rep.end_raw if _is_finite_number(rep.end_raw) else None,
-                duration_s=rep.duration_s if _is_finite_number(rep.duration_s) else None,
-                effective_fps=rep.effective_fps if _is_finite_number(rep.effective_fps) else None,
+                start_raw=rep.start_raw if is_finite_number(rep.start_raw) else None,
+                end_raw=rep.end_raw if is_finite_number(rep.end_raw) else None,
+                duration_s=None if truncated else dur_val,
+                sample_duration_s=dur_val,
+                effective_fps=fps_val,
+                truncated=truncated,
             )
         )
     if not streams:
@@ -464,62 +335,13 @@ def _build_ts_summary(
     ), None
 
 
-def _extract_ts_from_csv_rows(
-    header: list[str],
-    rows: list[list[str]],
-    rel_path: str,
-    size_bytes: int,
-    *,
-    truncated: bool,
-) -> TimestampSummaryInfo | None:
-    if not header or not rows or not _headers_are_pure_timestamps(header):
-        return None
-    ts_cols: list[tuple[int, str]] = [
-        (i, c.strip())
-        for i, c in enumerate(header)
-        if _TS_COL_RE.search(c.strip()) or _TS_EYE_COL_RE.search(c.strip())
-    ]
-    if not ts_cols:
-        return None
-    mapped_cols: list[tuple[int, str, str]] = (
-        [(ts_cols[0][0], "shared", ts_cols[0][1])]
-        if len(ts_cols) == 1
-        else [
-            (
-                i,
-                "left" if ("left" in name.lower() or "cam0" in name.lower()) else ("right" if ("right" in name.lower() or "cam1" in name.lower()) else name),
-                name,
-            )
-            for i, name in ts_cols
-        ]
-    )
-    stream_values: dict[str, list[float]] = {lb: [] for _, lb, _ in mapped_cols}
-    stream_hints: dict[str, str | None] = {lb: cname for _, lb, cname in mapped_cols}
-    for row in rows:
-        for idx, lb, _ in mapped_cols:
-            if idx < len(row):
-                raw = row[idx].strip()
-                if not raw:
-                    continue
-                try:
-                    val = float(raw)
-                except ValueError:
-                    return None
-                if not math.isfinite(val):
-                    return None
-                stream_values[lb].append(val)
-    if not any(stream_values.values()):
-        return None
-    info, _ = _build_ts_summary(rel_path, size_bytes, stream_values, stream_hints, truncated=truncated)
-    return info
-
-
 def _probe_csv_fast(
     path: Path,
     rel_path: str,
     size_bytes: int,
     *,
     ts_csv_cache: dict[str, TimestampSummaryInfo] | None = None,
+    prefetched: FilePrefix | None = None,
 ) -> TabularFileInfo:
     fmt = "tsv" if path.suffix.lower() == ".tsv" else "csv"
     parsed_rows: list[list[str]] = []
@@ -528,55 +350,47 @@ def _probe_csv_fast(
     total_non_empty = 0
     estimated = False
 
-    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as f:
-        head = f.read(min(size_bytes, _CSV_SAMPLE_READ_BYTES) if size_bytes > 0 else 0)
-        if not head.strip():
+    if prefetched is not None:
+        if not prefetched.data.strip():
             return TabularFileInfo(relative_path=rel_path, size_bytes=size_bytes, format=fmt, row_count=0)
-        delimiter = _sniff_csv_delimiter(head, fmt == "tsv")
+        text = decode_utf8_prefix(prefetched.data, strip_incomplete_tail=(not prefetched.reached_eof))
+        exact = prefetched.reached_eof
+    else:
+        # Single sequential read — no seek(0) re-reading of the first 128 KiB.
+        with path.open("rb") as f:
+            head_raw = f.read(min(size_bytes, _CSV_SAMPLE_READ_BYTES) if size_bytes > 0 else 0)
+            if not head_raw.strip():
+                return TabularFileInfo(relative_path=rel_path, size_bytes=size_bytes, format=fmt, row_count=0)
+            exact = size_bytes <= _CSV_EXACT_COUNT_MAX_BYTES
+            raw = (head_raw if size_bytes <= _CSV_SAMPLE_READ_BYTES else head_raw + f.read()) if exact else head_raw
+        text = raw.decode("utf-8-sig", errors="replace")
 
-        if size_bytes <= _CSV_EXACT_COUNT_MAX_BYTES:
-            f.seek(0)
-            for row in csv.reader(f, delimiter=delimiter):
-                if _is_blank_csv_row(row):
-                    continue
-                total_non_empty += 1
-                if len(parsed_rows) < 50:
-                    parsed_rows.append(row)
-                    if (
-                        len(parsed_rows) == 1
-                        and ts_csv_cache is not None
-                        and _headers_are_pure_timestamps(row)
-                    ):
-                        ts_capture_rows = []
-                elif ts_capture_rows is not None:
-                    if len(ts_capture_rows) < 10_000:
-                        ts_capture_rows.append(row)
-                    else:
-                        ts_capture_truncated = True
-        else:
-            estimated = True
-            bounded, ts_capture_truncated = _trim_to_last_complete_csv_record(head)
-            sample_bytes = max(1, len(bounded.encode("utf-8", errors="ignore")))
-            sample_records = 0
-            for row in csv.reader(io.StringIO(bounded, newline=""), delimiter=delimiter):
-                if _is_blank_csv_row(row):
-                    continue
-                sample_records += 1
-                if len(parsed_rows) < 50:
-                    parsed_rows.append(row)
-                    if (
-                        len(parsed_rows) == 1
-                        and ts_csv_cache is not None
-                        and _headers_are_pure_timestamps(row)
-                    ):
-                        ts_capture_rows = []
-                elif ts_capture_rows is not None and len(ts_capture_rows) < 10_000:
-                    ts_capture_rows.append(row)
-            if sample_records > 0:
-                total_non_empty = max(sample_records, round(size_bytes / (sample_bytes / sample_records)))
+    delim = sniff_delimiter(text, is_tsv=(fmt == "tsv")) or ","
+    if exact:
+        parse_text = text
+    else:
+        estimated = True
+        parse_text, ts_capture_truncated = trim_to_last_complete_csv_record(text)
 
+    for row in csv.reader(io.StringIO(parse_text, newline=""), delimiter=delim):
+        if _is_blank_csv_row(row):
+            continue
+        total_non_empty += 1
+        if len(parsed_rows) < 50:
+            parsed_rows.append(row)
+            if len(parsed_rows) == 1 and ts_csv_cache is not None and headers_are_pure_timestamps(row):
+                ts_capture_rows = []
+        elif ts_capture_rows is not None:
+            if len(ts_capture_rows) < DEFAULT_MAX_SAMPLE_ROWS:
+                ts_capture_rows.append(row)
+            else:
+                ts_capture_truncated = True
+
+    if estimated and total_non_empty > 0:
+        sample_bytes = max(1, len(parse_text.encode("utf-8", errors="ignore")))
+        total_non_empty = max(total_non_empty, round(size_bytes / (sample_bytes / total_non_empty)))
     if not parsed_rows:
-        return TabularFileInfo(relative_path=rel_path, size_bytes=size_bytes, format=fmt, row_count=0, delimiter=delimiter)
+        return TabularFileInfo(relative_path=rel_path, size_bytes=size_bytes, format=fmt, row_count=0, delimiter=delim)
 
     first_row = parsed_rows[0]
     first_all_str = all(_infer_scalar_type([tok]) == "string" for tok in first_row)
@@ -604,28 +418,17 @@ def _probe_csv_fast(
     ]
 
     if ts_csv_cache is not None and has_header and ts_capture_rows is not None:
-        all_ts_rows = [*data_rows, *ts_capture_rows]
-        ts_info = _extract_ts_from_csv_rows(
-            col_names,
-            all_ts_rows,
-            rel_path,
-            size_bytes,
-            truncated=estimated or ts_capture_truncated,
-        )
-        if ts_info is not None:
-            ts_csv_cache[rel_path] = ts_info
+        st, streams, hints, _ = extract_headered_ts_rows(col_names, [*data_rows, *ts_capture_rows])
+        if st == "ok":
+            ts_info, _ = _build_ts_summary(rel_path, size_bytes, streams, hints, truncated=estimated or ts_capture_truncated)
+            if ts_info is not None:
+                ts_csv_cache[rel_path] = ts_info
 
     return TabularFileInfo(
-        relative_path=rel_path,
-        size_bytes=size_bytes,
-        format=fmt,
+        relative_path=rel_path, size_bytes=size_bytes, format=fmt,
         row_count=max(0, total_non_empty - int(has_header)),
-        row_count_estimated=estimated,
-        delimiter=delimiter,
-        has_header=has_header,
-        column_count=len(columns),
-        columns=columns,
-        sample_rows=sample_rows,
+        row_count_estimated=estimated, delimiter=delim, has_header=has_header,
+        column_count=len(columns), columns=columns, sample_rows=sample_rows,
     )
 
 
@@ -636,7 +439,6 @@ def _probe_excel_fast(path: Path, rel_path: str, size_bytes: int) -> TabularFile
         primary_cols: list[ColumnInfo] = []
         primary_samples: list[dict[str, str]] = []
         total_rows = 0
-
         for s_idx, name in enumerate(wb.sheetnames):
             ws = wb[name]
             rows_iter = list(ws.iter_rows(max_row=_SAMPLE_ROWS + 1, values_only=True))
@@ -652,16 +454,10 @@ def _probe_excel_fast(path: Path, rel_path: str, size_bytes: int) -> TabularFile
                     for ci, cname in enumerate(header)
                 ]
                 primary_samples = [{header[i]: r[i] for i in range(min(len(header), len(r)))} for r in sample_vals]
-
         return TabularFileInfo(
-            relative_path=rel_path,
-            size_bytes=size_bytes,
-            format="excel",
-            row_count=total_rows,
-            column_count=len(primary_cols),
-            columns=primary_cols,
-            sample_rows=primary_samples,
-            sheets=sheets,
+            relative_path=rel_path, size_bytes=size_bytes, format="excel",
+            row_count=total_rows, column_count=len(primary_cols),
+            columns=primary_cols, sample_rows=primary_samples, sheets=sheets,
         )
     finally:
         wb.close()
@@ -673,13 +469,14 @@ def probe_tabular_fast(
     size_bytes: int,
     *,
     ts_csv_cache: dict[str, TimestampSummaryInfo] | None = None,
+    prefetched: FilePrefix | None = None,
 ) -> TabularFileInfo:
     ext = path.suffix.lower()
     if ext in {".parquet", ".pq"}:
         return _probe_parquet_fast(path, rel_path, size_bytes)
     if ext in {".xlsx", ".xlsm"}:
         return _probe_excel_fast(path, rel_path, size_bytes)
-    return _probe_csv_fast(path, rel_path, size_bytes, ts_csv_cache=ts_csv_cache)
+    return _probe_csv_fast(path, rel_path, size_bytes, ts_csv_cache=ts_csv_cache, prefetched=prefetched)
 
 
 # ---------------------------------------------------------------------------
@@ -751,14 +548,9 @@ def _summarize_structured_obj(
         else:
             previews = [_truncate(str(obj), 140)]
     return StructuredFileInfo(
-        relative_path=rel_path,
-        size_bytes=size_bytes,
-        format=fmt,  # type: ignore[arg-type]
-        root_type=root_type,
-        record_count=record_count,
-        top_keys=top_keys,
-        schema_nodes=nodes,
-        sample_previews=previews,
+        relative_path=rel_path, size_bytes=size_bytes, format=fmt,  # type: ignore[arg-type]
+        root_type=root_type, record_count=record_count,
+        top_keys=top_keys, schema_nodes=nodes, sample_previews=previews,
     )
 
 
@@ -769,25 +561,25 @@ def _probe_json_fast(
     *,
     collect_details: bool = True,
     parsed_cache: dict[str, Any] | None = None,
-    max_total_bytes: int | None = None,
+    prefetched: FilePrefix | None = None,
 ) -> StructuredFileInfo:
-    if max_total_bytes is not None and max_total_bytes <= 0:
-        return StructuredFileInfo(
-            relative_path=rel_path, size_bytes=size_bytes, format="json", root_type="unknown", truncated_large_file=True,
-        )
-    if size_bytes > STRUCTURED_FULL_PARSE_MAX_BYTES or (
-        max_total_bytes is not None and size_bytes > max_total_bytes
+    if (prefetched is not None and not prefetched.reached_eof) or (
+        prefetched is None and size_bytes > STRUCTURED_FULL_PARSE_MAX_BYTES
     ):
-        limit = min(4096, max_total_bytes) if max_total_bytes is not None else 4096
-        with path.open("rb") as f:
-            head = f.read(limit).lstrip()
+        if prefetched is not None:
+            head = prefetched.data[:4096].lstrip()
+        else:
+            with path.open("rb") as f:
+                head = f.read(4096).lstrip()
         root_type = "object" if head.startswith(b"{") else ("array" if head.startswith(b"[") else "unknown")
         preview = _truncate(head.decode("utf-8", errors="replace"), 140)
         return StructuredFileInfo(
             relative_path=rel_path, size_bytes=size_bytes, format="json", root_type=root_type,
             sample_previews=[preview] if (collect_details and preview) else [], truncated_large_file=True,
         )
-    raw = path.read_bytes()
+    raw = prefetched.data if prefetched is not None else path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
     try:
         obj = orjson.loads(raw)
     except orjson.JSONDecodeError:
@@ -803,16 +595,10 @@ def _probe_jsonl_fast(
     size_bytes: int,
     *,
     collect_details: bool = True,
-    max_total_bytes: int | None = None,
+    prefetched: FilePrefix | None = None,
 ) -> StructuredFileInfo:
-    budget = MAX_FILE_PROBE_BYTES if max_total_bytes is None else max(0, max_total_bytes)
-    if budget <= 0:
-        return StructuredFileInfo(
-            relative_path=rel_path, size_bytes=size_bytes, format="jsonl", root_type="unknown", truncated_large_file=True,
-        )
-    lines, consumed, reached_eof, had_truncation = _read_bounded_lines(
-        path, max_total_bytes=budget, max_lines=2000
-    )
+    prefix = prefetched if prefetched is not None else read_file_prefix(path, size_bytes=size_bytes, max_total_bytes=MAX_FILE_PROBE_BYTES)
+    lines, had_truncation = split_bounded_lines(prefix, max_line_bytes=DEFAULT_MAX_LINE_BYTES, max_lines=2000)
     key_types: dict[str, set[str]] = {}
     previews: list[str] = []
     root_types: Counter[str] = Counter()
@@ -839,19 +625,14 @@ def _probe_jsonl_fast(
         if collect_details and len(previews) < 2:
             previews.append(_truncate(stripped.decode("utf-8", errors="replace"), 140))
 
-    total_lines, estimated = _estimate_line_count(non_empty, consumed, size_bytes, reached_eof, had_truncation)
+    total_lines, estimated = _estimate_line_count(non_empty, prefix.budget_used, size_bytes, prefix.reached_eof, had_truncation)
     nodes = [KeyTypeNode(path=k, value_type="|".join(sorted(ts)[:3])) for k, ts in list(key_types.items())[:60]] if collect_details else []
     return StructuredFileInfo(
-        relative_path=rel_path,
-        size_bytes=size_bytes,
-        format="jsonl",
+        relative_path=rel_path, size_bytes=size_bytes, format="jsonl",
         root_type=root_types.most_common(1)[0][0] if root_types else "empty",
-        record_count=total_lines,
-        record_count_estimated=estimated,
-        top_keys=list(key_types)[:40],
-        schema_nodes=nodes,
-        sample_previews=previews,
-        truncated_large_file=had_truncation,
+        record_count=total_lines, record_count_estimated=estimated,
+        top_keys=list(key_types)[:40], schema_nodes=nodes,
+        sample_previews=previews, truncated_large_file=had_truncation,
     )
 
 
@@ -879,7 +660,6 @@ def _probe_xml_fast(path: Path, rel_path: str, size_bytes: int) -> StructuredFil
     child_tags: Counter[str] = Counter()
     depth = seen = 0
     truncated = False
-
     with path.open("rb") as f:
         for event, elem in ET.iterparse(f, events=("start", "end")):
             if event == "start":
@@ -897,17 +677,11 @@ def _probe_xml_fast(path: Path, rel_path: str, size_bytes: int) -> StructuredFil
                 if seen >= 5000:
                     truncated = True
                     break
-
     return StructuredFileInfo(
-        relative_path=rel_path,
-        size_bytes=size_bytes,
-        format="xml",
-        root_type=f"xml<{root_tag or 'unknown'}>",
-        top_keys=list(child_tags)[:40],
-        xml_root_tag=root_tag,
-        xml_root_attrs=root_attrs,
-        xml_child_tags=dict(child_tags.most_common(20)),
-        truncated_large_file=truncated,
+        relative_path=rel_path, size_bytes=size_bytes, format="xml",
+        root_type=f"xml<{root_tag or 'unknown'}>", top_keys=list(child_tags)[:40],
+        xml_root_tag=root_tag, xml_root_attrs=root_attrs,
+        xml_child_tags=dict(child_tags.most_common(20)), truncated_large_file=truncated,
     )
 
 
@@ -918,18 +692,13 @@ def probe_structured_fast(
     *,
     collect_details: bool = True,
     parsed_cache: dict[str, Any] | None = None,
-    max_total_bytes: int | None = None,
+    prefetched: FilePrefix | None = None,
 ) -> StructuredFileInfo:
     ext = path.suffix.lower()
     if ext == ".json":
-        return _probe_json_fast(
-            path, rel_path, size_bytes, collect_details=collect_details,
-            parsed_cache=parsed_cache, max_total_bytes=max_total_bytes,
-        )
+        return _probe_json_fast(path, rel_path, size_bytes, collect_details=collect_details, parsed_cache=parsed_cache, prefetched=prefetched)
     if ext in {".jsonl", ".ndjson"}:
-        return _probe_jsonl_fast(
-            path, rel_path, size_bytes, collect_details=collect_details, max_total_bytes=max_total_bytes
-        )
+        return _probe_jsonl_fast(path, rel_path, size_bytes, collect_details=collect_details, prefetched=prefetched)
     if ext in {".yaml", ".yml"}:
         return _probe_yaml_fast(path, rel_path, size_bytes, collect_details=collect_details)
     return _probe_xml_fast(path, rel_path, size_bytes)
@@ -940,9 +709,7 @@ def probe_structured_fast(
 # ---------------------------------------------------------------------------
 
 
-def _read_npy_header_and_validate(
-    stream: Any, available_bytes: int | None
-) -> tuple[list[int], np.dtype[Any], bool]:
+def _read_npy_header_and_validate(stream: Any, available_bytes: int | None) -> tuple[list[int], np.dtype[Any], bool]:
     ver = np_format.read_magic(stream)
     reader = np_format.read_array_header_1_0 if ver == (1, 0) else (
         np_format.read_array_header_2_0 if ver == (2, 0) else lambda s: np_format._read_array_header(s, ver)
@@ -953,17 +720,13 @@ def _read_npy_header_and_validate(
         if isinstance(d, bool) or not isinstance(d, (int, np.integer)) or int(d) < 0:
             raise ValueError(f"NumPy shape 包含非法维度: {shape!r}")
         dims.append(int(d))
-
     np_dtype = np.dtype(dtype)
     if available_bytes is not None and not np_dtype.hasobject and np_dtype.itemsize > 0:
         data_offset = int(stream.tell())
-        # Arbitrary-precision Python ints prevent overflow on malformed shapes.
         expected_payload = math.prod(dims) * int(np_dtype.itemsize)
         actual_payload = available_bytes - data_offset
         if actual_payload < expected_payload:
-            raise ValueError(
-                f"NumPy 数据区截断: 实际 {actual_payload} 字节 < 预期 {expected_payload} 字节"
-            )
+            raise ValueError(f"NumPy 数据区截断: 实际 {actual_payload} 字节 < 预期 {expected_payload} 字节")
     return dims, np_dtype, bool(fortran_order)
 
 
@@ -979,9 +742,7 @@ def _numeric_array_stats(arr: np.ndarray) -> tuple[float | None, float | None, f
     return round(float(np.min(arr)), 6), round(float(np.max(arr)), 6), round(float(np.mean(arr)), 6), 0
 
 
-def _build_numpy_array_info(
-    name: str, shape: list[int], dtype: str, fortran: bool, nbytes: int, arr: np.ndarray | None
-) -> NumpyArrayInfo:
+def _build_numpy_array_info(name: str, shape: list[int], dtype: str, fortran: bool, nbytes: int, arr: np.ndarray | None) -> NumpyArrayInfo:
     min_v, max_v, mean_v, nan_c = _numeric_array_stats(arr) if arr is not None else (None, None, None, None)
     return NumpyArrayInfo(
         name=name, shape=shape, dtype=dtype, fortran_order=fortran, uncompressed_bytes=nbytes,
@@ -989,9 +750,7 @@ def _build_numpy_array_info(
     )
 
 
-def probe_numpy_fast(
-    path: Path, rel_path: str, size_bytes: int, *, collect_details: bool = True
-) -> NumpyFileInfo:
+def probe_numpy_fast(path: Path, rel_path: str, size_bytes: int, *, collect_details: bool = True) -> NumpyFileInfo:
     if path.suffix.lower() == ".npy":
         with path.open("rb") as f:
             shape, np_dtype, fortran = _read_npy_header_and_validate(f, size_bytes)
@@ -1003,7 +762,6 @@ def probe_numpy_fast(
             relative_path=rel_path, size_bytes=size_bytes, format="npy",
             arrays=[_build_numpy_array_info(path.stem, shape, str(np_dtype), fortran, size_bytes, arr)],
         )
-
     arrays: list[NumpyArrayInfo] = []
     with zipfile.ZipFile(path, "r") as zf:
         infos = [zi for zi in zf.infolist() if zi.filename.endswith(".npy")]
@@ -1021,7 +779,7 @@ def probe_numpy_fast(
 
 
 # ---------------------------------------------------------------------------
-# 6. Calibration & Bounded Timestamps Specialization
+# 6. Calibration & Unified Timestamp Specialization
 # ---------------------------------------------------------------------------
 
 
@@ -1045,21 +803,15 @@ def probe_calibration_fast(path: Path, rel_path: str, size_bytes: int) -> Calibr
         )
 
     return CalibrationSummaryInfo(
-        relative_path=rel_path,
-        size_bytes=size_bytes,
-        format_detected=cal.format_detected,
-        camera_model=cal.camera_model,
-        distortion_model=cal.distortion_model,
-        left=_to_cam(cal.left),
-        right=_to_cam(cal.right),
+        relative_path=rel_path, size_bytes=size_bytes,
+        format_detected=cal.format_detected, camera_model=cal.camera_model,
+        distortion_model=cal.distortion_model, left=_to_cam(cal.left), right=_to_cam(cal.right),
         baseline_m=round(cal.baseline_m, 5) if cal.baseline_m is not None else None,
         raw_translation_norm=round(cal.raw_translation_norm, 5) if cal.raw_translation_norm is not None else None,
-        translation_unit=cal.translation_unit_assumed,
-        extrinsics_convention=cal.extrinsics_convention,
+        translation_unit=cal.translation_unit_assumed, extrinsics_convention=cal.extrinsics_convention,
         R=[[round(float(x), 6) for x in row] for row in cal.R] if cal.R else None,
         t=[round(float(x), 6) for x in cal.t] if cal.t else None,
-        rectifiable=cal.rectifiable,
-        rectify_backend=cal.rectify_backend,
+        rectifiable=cal.rectifiable, rectify_backend=cal.rectify_backend,
     )
 
 
@@ -1067,297 +819,63 @@ def tabular_is_pure_timestamps(info: TabularFileInfo) -> bool:
     return (
         info.format in {"csv", "tsv"}
         and bool(info.has_header)
-        and _headers_are_pure_timestamps([c.name for c in info.columns])
+        and headers_are_pure_timestamps([c.name for c in info.columns])
         and any(c.dtype in {"int", "float"} for c in info.columns)
     )
 
 
-def _probe_ts_csv_bounded(
-    path: Path, rel_path: str, size_bytes: int, max_total_bytes: int
-) -> tuple[TimestampSummaryInfo | None, str | None, int]:
-    lines, consumed, reached_eof, had_truncation = _read_bounded_lines(
-        path, max_total_bytes=max_total_bytes, max_lines=10_000
-    )
-    truncated = not (reached_eof and not had_truncation)
-    decoded: list[str] = []
-    for idx, (raw_ln, is_trunc) in enumerate(lines):
-        if is_trunc:
-            truncated = True
-            continue
-        text = raw_ln.decode("utf-8-sig" if idx == 0 else "utf-8", errors="replace").strip()
-        if text and not text.startswith("#"):
-            decoded.append(text)
-    if not decoded:
-        return None, None, consumed
-
-    delim = _sniff_csv_delimiter("\n".join(decoded[:10]), path.suffix.lower() == ".tsv")
-    rows = [r for r in csv.reader(io.StringIO("\n".join(decoded), newline=""), delimiter=delim) if r]
-    if not rows or not rows[0] or len(rows[0]) > 4:
-        return None, None, consumed
-
-    first = [c.strip() for c in rows[0]]
-    all_num_first = all(_infer_scalar_type([tok]) in {"int", "float"} for tok in first)
-    if all_num_first:
-        if len(first) > 2:
-            return None, None, consumed
-        labels = ["shared"] if len(first) == 1 else ["left", "right"]
-        stream_values: dict[str, list[float]] = {lb: [] for lb in labels}
-        stream_hints: dict[str, str | None] = dict.fromkeys(labels)
-        for row in rows:
-            if len(row) != len(labels):
-                return None, None, consumed
-            for i, lb in enumerate(labels):
-                try:
-                    val = float(row[i].strip())
-                except ValueError:
-                    return None, "时间戳 CSV 包含非数值元素，已回退通用探测", consumed
-                if not math.isfinite(val):
-                    return None, "时间戳 CSV 包含 NaN/Inf 元素，已回退通用探测", consumed
-                stream_values[lb].append(val)
-        info, err = _build_ts_summary(rel_path, size_bytes, stream_values, stream_hints, truncated=truncated)
-        return info, err, consumed
-
-    if not _headers_are_pure_timestamps(first):
-        return None, None, consumed
-    info = _extract_ts_from_csv_rows(first, rows[1:], rel_path, size_bytes, truncated=truncated)
-    return info, None, consumed
-
-
-def _probe_ts_txt_bounded(
-    path: Path, rel_path: str, size_bytes: int, max_total_bytes: int
-) -> tuple[TimestampSummaryInfo | None, str | None, int]:
-    lines, consumed, reached_eof, had_truncation = _read_bounded_lines(
-        path, max_total_bytes=max_total_bytes, max_lines=10_000
-    )
-    truncated = not (reached_eof and not had_truncation)
-    vals_single: list[float] = []
-    vals_pair: tuple[list[float], list[float]] = ([], [])
-    mode: int | None = None
-
-    for raw_ln, is_trunc in lines:
-        if is_trunc:
-            truncated = True
-            continue
-        text = raw_ln.decode("utf-8-sig", errors="replace").strip()
-        if not text or text.startswith("#"):
-            continue
-        parts = [p for p in re.split(r"[\s,;]+", text) if p]
-        if len(parts) not in {1, 2}:
-            return None, None, consumed
-        if mode is None:
-            mode = len(parts)
-        elif mode != len(parts):
-            return None, None, consumed
-        nums: list[float] = []
-        for p in parts:
-            try:
-                v = float(p)
-            except ValueError:
-                return None, None, consumed
-            if not math.isfinite(v):
-                return None, "时间戳文本包含 NaN/Inf 元素，已回退通用探测", consumed
-            nums.append(v)
-        if mode == 1:
-            vals_single.append(nums[0])
-        else:
-            vals_pair[0].append(nums[0])
-            vals_pair[1].append(nums[1])
-
-    if mode == 1 and vals_single:
-        info, err = _build_ts_summary(rel_path, size_bytes, {"shared": vals_single}, {"shared": None}, truncated=truncated)
-        return info, err, consumed
-    if mode == 2 and vals_pair[0]:
-        info, err = _build_ts_summary(
-            rel_path, size_bytes,
-            {"left": vals_pair[0], "right": vals_pair[1]},
-            {"left": None, "right": None},
-            truncated=truncated,
-        )
-        return info, err, consumed
-    return None, None, consumed
-
-
-def _probe_ts_json_bounded(
-    path: Path, rel_path: str, size_bytes: int, max_total_bytes: int
-) -> tuple[TimestampSummaryInfo | None, str | None, int]:
-    if max_total_bytes <= 0:
-        return None, None, 0
-    with path.open("rb") as f:
-        raw = f.read(min(size_bytes, max_total_bytes))
-    consumed = len(raw)
-
-    if size_bytes > max_total_bytes:
-        # Bounded prefix extraction for large JSON timestamp arrays (never misreport truncation as corrupt)
-        text = raw.decode("utf-8", errors="ignore")
-        unit_hint: str | None = None
-        um = _JSON_UNIT_RE.search(text)
-        if um:
-            if um.group(2) is None:
-                return None, "时间戳单位字段类型非法，已回退通用探测", consumed
-            unit_hint = um.group(2)
-
-        stripped = text.lstrip()
-        m_arr = _JSON_TS_ARRAY_RE.search(text)
-        if m_arr:
-            raw_lbl = m_arr.group(1)
-            label = "shared" if raw_lbl == "timestamps" else raw_lbl
-            arr_slice = text[m_arr.end() :]
-        elif stripped.startswith("["):
-            label = "shared"
-            arr_slice = stripped[1:]
-        else:
-            return None, None, consumed
-
-        bracket_end = arr_slice.find("]")
-        if bracket_end >= 0:
-            arr_slice = arr_slice[:bracket_end]
-        elif "," in arr_slice:
-            arr_slice = arr_slice[: arr_slice.rfind(",")]
-        values = [float(x) for x in _JSON_NUM_RE.findall(arr_slice)[:10_000]]
-        values = [v for v in values if math.isfinite(v)]
-        if not values:
-            return None, None, consumed
-        info, err = _build_ts_summary(rel_path, size_bytes, {label: values}, {label: unit_hint}, truncated=True)
-        return info, err, consumed
-
+def probe_timestamp_with_prefix(
+    path: Path,
+    rel_path: str,
+    size_bytes: int,
+    *,
+    max_total_bytes: int = MAX_FILE_PROBE_BYTES,
+) -> tuple[TimestampSummaryInfo | None, str | None, bool, FilePrefix | None]:
+    """Bounded timestamp probe returning `(info, error_msg, io_failed, prefix)`."""
+    if size_bytes == 0 or size_bytes > MAX_TIMESTAMP_FILE_BYTES:
+        return None, None, False, None
     try:
-        try:
-            obj = orjson.loads(raw)
-        except orjson.JSONDecodeError:
-            obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, orjson.JSONDecodeError, json.JSONDecodeError) as exc:
-        return None, f"时间戳文件解析失败（已回退通用探测）: {exc}", consumed
+        res = parse_timestamp_file(
+            path, size_bytes=size_bytes, max_total_bytes=max(0, max_total_bytes), max_rows=DEFAULT_MAX_SAMPLE_ROWS
+        )
+    except (OSError, UnicodeError, csv.Error, json.JSONDecodeError, orjson.JSONDecodeError, ValueError, TypeError, OverflowError) as exc:
+        return None, f"时间戳文件解析失败: {exc}", isinstance(exc, OSError), None
 
-    parsed: dict[str, Any] = {}
-    hints: dict[str, Any] = {}
-    if isinstance(obj, list):
-        parsed["shared"] = obj
-        hints["shared"] = None
-    elif isinstance(obj, dict):
-        unit = obj.get("unit")
-        if unit is not None and not isinstance(unit, str):
-            return None, f"时间戳单位字段类型非法 ({type(unit).__name__})，已回退通用探测", consumed
-        if "timestamps" in obj:
-            parsed["shared"] = obj["timestamps"]
-            hints["shared"] = unit
-        else:
-            for k, v in obj.items():
-                if k == "unit":
-                    continue
-                if isinstance(v, list):
-                    parsed[str(k)] = v
-                    hints[str(k)] = unit
-    else:
-        return None, "时间戳 JSON 顶层结构非法，已回退通用探测", consumed
+    if res.status == "error":
+        return None, res.error or "时间戳文件解析失败", (res.prefix is None), res.prefix
+    if res.status != "ok":
+        return None, None, False, res.prefix
 
-    if not parsed:
-        return None, None, consumed
-
-    stream_values: dict[str, list[float]] = {}
-    for label, values in parsed.items():
-        if not isinstance(values, list) or not values:
-            return None, f"时间戳流 '{label}' 为空或结构非法，已回退通用探测", consumed
-        if not all(_is_finite_number(v) for v in values):
-            return None, f"时间戳流 '{label}' 包含非数值或 NaN/Inf 元素，已回退通用探测", consumed
-        stream_values[label] = [float(v) for v in values]
-
-    info, err = _build_ts_summary(rel_path, size_bytes, stream_values, hints, truncated=False)
-    return info, err, consumed
-
-
-def _probe_ts_jsonl_bounded(
-    path: Path, rel_path: str, size_bytes: int, max_total_bytes: int
-) -> tuple[TimestampSummaryInfo | None, str | None, int]:
-    lines, consumed, reached_eof, had_truncation = _read_bounded_lines(
-        path, max_total_bytes=max_total_bytes, max_lines=5000
-    )
-    truncated = not (reached_eof and not had_truncation)
-    streams: dict[str, list[float]] = defaultdict(list)
-
-    for raw_ln, is_trunc in lines:
-        stripped = raw_ln.strip()
-        if not stripped:
-            continue
-        if is_trunc:
-            truncated = True
-            text = stripped.decode("utf-8", errors="ignore")
-            m = _JSONL_TS_KV_RE.search(text)
-            if m:
-                val = float(m.group(2))
-                if math.isfinite(val):
-                    streams[m.group(1)].append(val)
-            continue
-        try:
-            obj = orjson.loads(stripped)
-        except orjson.JSONDecodeError:
-            return None, None, consumed
-        if _is_finite_number(obj):
-            streams["timestamps"].append(float(obj))
-        elif isinstance(obj, dict):
-            ts_found = [k for k in _TS_JSON_KEYS if k in obj]
-            if not ts_found:
-                return None, None, consumed
-            non_meta = [k for k in obj if k not in ts_found and not _INDEX_COL_RE.match(str(k))]
-            if len(non_meta) > 2:
-                return None, None, consumed
-            for k in ts_found:
-                v = obj[k]
-                if not _is_finite_number(v):
-                    return None, f"时间戳字段 '{k}' 包含非数值或 NaN/Inf 元素，已回退通用探测", consumed
-                streams[k].append(float(v))
-        else:
-            return None, None, consumed
-
-    if not streams:
-        return None, None, consumed
-    hints = {k: k for k in streams}
-    info, err = _build_ts_summary(rel_path, size_bytes, dict(streams), hints, truncated=truncated)
-    return info, err, consumed
+    info, err = _build_ts_summary(rel_path, size_bytes, res.streams, res.unit_hints, truncated=res.truncated)
+    if err:
+        return None, err, False, res.prefix
+    return info, None, False, res.prefix
 
 
 def probe_timestamp_bounded(
     path: Path, rel_path: str, size_bytes: int, *, max_total_bytes: int = MAX_FILE_PROBE_BYTES
 ) -> tuple[TimestampSummaryInfo | None, str | None, int]:
-    """Bounded timestamp probe obeying strict per-line and total byte budgets."""
-    if size_bytes == 0 or size_bytes > _TS_MAX_BYTES:
-        return None, None, 0
-    ext = path.suffix.lower()
-    budget = max(0, max_total_bytes)
-    if ext in {".csv", ".tsv"}:
-        return _probe_ts_csv_bounded(path, rel_path, size_bytes, budget)
-    if ext in {".txt", ".log"}:
-        return _probe_ts_txt_bounded(path, rel_path, size_bytes, budget)
-    if ext == ".json":
-        return _probe_ts_json_bounded(path, rel_path, size_bytes, budget)
-    if ext in {".jsonl", ".ndjson"}:
-        return _probe_ts_jsonl_bounded(path, rel_path, size_bytes, budget)
-    return None, None, 0
+    """Compatibility wrapper returning `(info, error_msg, bytes_consumed)`."""
+    info, err, _, prefix = probe_timestamp_with_prefix(path, rel_path, size_bytes, max_total_bytes=max_total_bytes)
+    return info, err, (prefix.budget_used if prefix is not None else 0)
 
 
 def probe_timestamp_fast(path: Path, rel_path: str, size_bytes: int) -> tuple[TimestampSummaryInfo | None, str | None]:
-    """Public wrapper around bounded timestamp probing (preserves 2-tuple signature)."""
+    """Compatibility wrapper returning `(info, error_msg)`."""
     info, err, _ = probe_timestamp_bounded(path, rel_path, size_bytes)
     return info, err
 
 
 # ---------------------------------------------------------------------------
-# 7. Plain Text Probe (bounded per-line & per-file budget, single open)
+# 7. Plain Text Probe (bounded per-line & per-file budget, prefix reuse)
 # ---------------------------------------------------------------------------
 
 
 def probe_text_fast(
-    path: Path, rel_path: str, size_bytes: int, *, max_total_bytes: int | None = None
+    path: Path, rel_path: str, size_bytes: int, *, prefetched: FilePrefix | None = None
 ) -> TextFileInfo:
-    budget = MAX_FILE_PROBE_BYTES if max_total_bytes is None else max(0, max_total_bytes)
-    if budget <= 0:
-        return TextFileInfo(
-            relative_path=rel_path, size_bytes=size_bytes,
-            format=path.suffix.lstrip(".").lower() or "txt",
-            line_count=None, line_count_estimated=True, non_empty_lines=None, preview_lines=[],
-        )
-    lines, consumed, reached_eof, had_truncation = _read_bounded_lines(
-        path, max_total_bytes=budget, max_lines=10_000
-    )
+    prefix = prefetched if prefetched is not None else read_file_prefix(path, size_bytes=size_bytes, max_total_bytes=MAX_FILE_PROBE_BYTES)
+    lines, had_truncation = split_bounded_lines(prefix, max_line_bytes=DEFAULT_MAX_LINE_BYTES, max_lines=10_000)
     preview_lines: list[str] = []
     non_empty = 0
     for raw_ln, _ in lines:
@@ -1366,15 +884,12 @@ def probe_text_fast(
             non_empty += 1
             if len(preview_lines) < 3:
                 preview_lines.append(_truncate(stripped, 120))
-    total_lines, estimated = _estimate_line_count(len(lines), consumed, size_bytes, reached_eof, had_truncation)
+    total_lines, estimated = _estimate_line_count(len(lines), prefix.budget_used, size_bytes, prefix.reached_eof, had_truncation)
     return TextFileInfo(
-        relative_path=rel_path,
-        size_bytes=size_bytes,
+        relative_path=rel_path, size_bytes=size_bytes,
         format=path.suffix.lstrip(".").lower() or "txt",
-        line_count=total_lines,
-        line_count_estimated=estimated,
-        non_empty_lines=None if estimated else non_empty,
-        preview_lines=preview_lines,
+        line_count=total_lines, line_count_estimated=estimated,
+        non_empty_lines=None if estimated else non_empty, preview_lines=preview_lines,
     )
 
 
@@ -1391,22 +906,20 @@ def _diff_attr[T](items: list[T], key_fn: Callable[[T], str], label: str, limit:
 def check_video_group_consistency(sampled: list[VideoFileInfo]) -> list[str]:
     if len(sampled) < 2:
         return []
-    checks = (
+    return [m for m in (
         _diff_attr(sampled, lambda v: f"{v.width}x{v.height}", "分辨率"),
         _diff_attr(sampled, lambda v: v.codec, "视频编码"),
         _diff_attr(sampled, lambda v: v.pixel_format, "像素格式"),
-    )
-    return [m for m in checks if m]
+    ) if m]
 
 
 def check_image_group_consistency(sampled: list[ImageFileInfo]) -> list[str]:
     if len(sampled) < 2:
         return []
-    checks = (
+    return [m for m in (
         _diff_attr(sampled, lambda i: f"{i.width}x{i.height}", "图像尺寸"),
         _diff_attr(sampled, lambda i: i.mode, "色彩模式/位深"),
-    )
-    return [m for m in checks if m]
+    ) if m]
 
 
 def check_tabular_group_consistency(sampled: list[TabularFileInfo]) -> list[str]:
@@ -1429,11 +942,10 @@ def check_numpy_group_consistency(sampled: list[NumpyFileInfo]) -> list[str]:
     if len(sampled) < 2:
         return []
     if all(n.format == "npy" and n.arrays for n in sampled):
-        checks = (
+        return [m for m in (
             _diff_attr(sampled, lambda n: str(n.arrays[0].shape), "数组 shape"),
             _diff_attr(sampled, lambda n: n.arrays[0].dtype, "数组 dtype"),
-        )
-        return [m for m in checks if m]
+        ) if m]
     if all(n.format == "npz" for n in sampled):
         key_sets = {tuple(sorted(a.name for a in n.arrays)) for n in sampled}
         issues = ["npz 内部数组键集合不一致"] if len(key_sets) > 1 else []

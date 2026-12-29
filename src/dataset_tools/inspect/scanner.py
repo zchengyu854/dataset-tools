@@ -143,6 +143,9 @@ class ScanResult:
     groups_by_cat: dict[ModalityCategory, list[ScannedGroup]] = field(
         default_factory=lambda: defaultdict(list)
     )
+    deferred_buckets: dict[tuple[ModalityCategory, str, str], list[tuple[str, int]]] = field(
+        default_factory=dict
+    )
     calib_candidates: list[ScannedFile] = field(default_factory=list)
     ts_candidates: list[ScannedFile] = field(default_factory=list)
     overflow_files: list[ScannedFile] = field(default_factory=list)
@@ -253,12 +256,16 @@ def _route_special_or_other(
     accepted = False
 
     if _is_calib_candidate(rel_lower, ext, size):
+        if base_cat != ModalityCategory.OTHER:
+            res.deferred_buckets.setdefault((base_cat, rel_dir, ext), [])
         accepted, evicted = _try_insert_candidate(
             res.calib_candidates,
             MAX_CALIB_CANDIDATES,
             full_path=full_path, rel_f=rel_f, rel_dir=rel_dir, ext=ext, size=size, base_cat=base_cat,
         )
     elif _is_timestamp_name_candidate(rel_lower, ext, size):
+        if base_cat != ModalityCategory.OTHER:
+            res.deferred_buckets.setdefault((base_cat, rel_dir, ext), [])
         accepted, evicted = _try_insert_candidate(
             res.ts_candidates,
             MAX_TS_CANDIDATES,
@@ -268,11 +275,15 @@ def _route_special_or_other(
     if evicted is not None:
         if evicted.base_category == ModalityCategory.OTHER:
             _record_other(res, evicted.extension, evicted.size_bytes, evicted.relative_path)
-        elif local_buckets is not None and evicted.parent_rel == rel_dir:
-            ev_name = evicted.relative_path.rsplit("/", 1)[-1]
-            local_buckets[(evicted.base_category, evicted.extension)].append((ev_name, evicted.size_bytes))
         else:
-            res.overflow_files.append(evicted)
+            ev_name = evicted.relative_path.rsplit("/", 1)[-1]
+            ev_key = (evicted.base_category, evicted.parent_rel, evicted.extension)
+            if local_buckets is not None and evicted.parent_rel == rel_dir:
+                local_buckets[(evicted.base_category, evicted.extension)].append((ev_name, evicted.size_bytes))
+            elif ev_key in res.deferred_buckets:
+                res.deferred_buckets[ev_key].append((ev_name, evicted.size_bytes))
+            else:
+                res.overflow_files.append(evicted)
 
     if accepted:
         return True
@@ -392,6 +403,10 @@ def scan_target(target: Path, config: RawInspectConfig) -> ScanResult:
             res.video_dirs[rel_dir] = vid_summary
 
         for (cat, ext), items in sorted(local_buckets.items(), key=lambda kv: (kv[0][0].value, kv[0][1])):
+            bkey = (cat, rel_dir, ext)
+            if bkey in res.deferred_buckets:
+                res.deferred_buckets[bkey].extend(items)
+                continue
             items.sort(key=lambda pair: pair[0])
             count = len(items)
             sampled = [

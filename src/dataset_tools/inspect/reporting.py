@@ -409,21 +409,33 @@ def render_raw_inspect_report(
         )
         for ts in report.timestamps:
             for s in ts.streams:
+                if s.truncated or ts.truncated:
+                    sc = s.sampled_count if s.sampled_count is not None else s.count
+                    total_txt = f"~{s.estimated_total_count}" if s.estimated_total_count is not None else "总量未知"
+                    count_cell = f"已抽样 {sc} 条 | {total_txt}"
+                    span = s.sample_duration_s if s.sample_duration_s is not None else s.duration_s
+                    dur_txt = f"样本跨度 {span}s" if span is not None else "-"
+                    fps_txt = f"约 {s.effective_fps} fps" if s.effective_fps is not None else "-"
+                else:
+                    count_cell = str(s.total_count if s.total_count is not None else s.count)
+                    dur_txt = f"{s.duration_s}s" if s.duration_s is not None else "-"
+                    fps_txt = f"{s.effective_fps} fps" if s.effective_fps is not None else "-"
                 t_ts.add_row(
                     escape(ts.relative_path),
                     escape(s.label),
-                    f"~{s.count}" if s.count_estimated else str(s.count),
+                    count_cell,
                     escape(f"{s.unit} ({s.unit_confidence})"),
-                    f"{f'{s.duration_s}s' if s.duration_s is not None else '-'} / {f'{s.effective_fps} fps' if s.effective_fps is not None else '-'}",
+                    f"{dur_txt} / {fps_txt}",
                 )
         con.print(t_ts)
         if verbose:
             for ts in report.timestamps:
                 for s in ts.streams:
                     hdr = f" header={s.header!r}" if s.header else ""
+                    prefix_lbl = "sampled " if (s.truncated or ts.truncated) else ""
                     con.print(
                         f"  [dim]ts[/dim] {escape(ts.relative_path)} {escape(f'[{s.label}]')}: "
-                        + escape(f"start={s.start_raw} -> end={s.end_raw}{hdr}")
+                        + escape(f"{prefix_lbl}start={s.start_raw} -> end={s.end_raw}{hdr}")
                     )
 
     # 12. Plain Text

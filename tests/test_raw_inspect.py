@@ -1188,6 +1188,14 @@ def test_r3_timestamp_fallback_cumulative_budget(tmp_path: Path, monkeypatch):
 
 
 def test_r3_oversized_jsonl_valid_timestamp_extracted_as_estimated(tmp_path: Path):
+    """Verify large-line JSONL is parsed structurally without regex scraping.
+
+    Note (Round 4 update): The 200 KiB file fits entirely inside the 512 KiB
+    file probe budget, so both complete records are now parsed accurately
+    (`truncated=False`, `count_estimated=False`) instead of truncating line 1
+    at 64 KiB and regex-scraping `"timestamp"`. A genuinely >512 KiB JSONL is
+    also verified below to confirm honest truncation with zero false errors.
+    """
     d = tmp_path / "ts_jsonl_big"
     d.mkdir()
     line1 = '{"timestamp": 1000.0, "payload": "' + ("x" * (200 * 1024)) + '"}\n'
@@ -1197,8 +1205,21 @@ def test_r3_oversized_jsonl_valid_timestamp_extracted_as_estimated(tmp_path: Pat
     rep = inspect_raw_dataset(d)
     assert not any(a.code == "UNREADABLE_FILE" for a in rep.anomalies)
     assert len(rep.timestamps) == 1
-    assert rep.timestamps[0].truncated is True
-    assert rep.timestamps[0].streams[0].count_estimated is True
+    assert rep.timestamps[0].truncated is False
+    assert rep.timestamps[0].streams[0].count == 2
+    assert rep.timestamps[0].streams[0].total_count == 2
+
+    # Genuinely oversized (> 512 KiB) JSONL must truncate cleanly without corrupting stats
+    d_trunc = tmp_path / "ts_jsonl_over_budget"
+    d_trunc.mkdir()
+    rows = [f'{{"timestamp": {1000 + i * 33}, "payload": "{"p" * 200}"}}\n' for i in range(3000)]
+    (d_trunc / "timestamps.jsonl").write_text("".join(rows), encoding="utf-8")
+    rep_t = inspect_raw_dataset(d_trunc)
+    assert not any(a.code == "UNREADABLE_FILE" for a in rep_t.anomalies)
+    assert len(rep_t.timestamps) == 1
+    assert rep_t.timestamps[0].truncated is True
+    assert rep_t.timestamps[0].streams[0].count_estimated is True
+    assert rep_t.timestamps[0].streams[0].total_count is None
 
 
 def test_r3_cli_default_is_lightweight_and_verbose_is_detailed(tmp_path: Path, monkeypatch):
@@ -1222,16 +1243,24 @@ def test_r3_cli_default_is_lightweight_and_verbose_is_detailed(tmp_path: Path, m
 
 
 def test_r3_merge_fallback_preserves_collapsed_middle_sample(tmp_path: Path):
-    from collections import Counter
+    """Verify fallback merge recomputes exact first/middle/last sample indices.
 
-    from dataset_tools.inspect.pipeline import _merge_fallback_files
-    from dataset_tools.inspect.scanner import ScannedFile, ScannedGroup
+    Note (Round 4 update): The Round 3 test asserted that the stale middle
+    sample (`a050.yaml`) stayed unchanged after fallback insertion — which was
+    actually a bug when fallback files shifted the true midpoint index (P2-2).
+    Here we verify exact `select_sample_indices` semantics via `deferred_buckets`
+    on a real directory case (`a0..a6` + `timestamps_a`, `timestamps_b`).
+    """
+    d = tmp_path / "exact_fallback_merge"
+    d.mkdir()
+    for i in range(7):
+        (d / f"a{i}.csv").write_text("col_a,col_b\n1,2\n", encoding="utf-8")
+    (d / "timestamps_a.csv").write_text("col_a,col_b\n3,4\n", encoding="utf-8")
+    (d / "timestamps_b.csv").write_text("col_a,col_b\n5,6\n", encoding="utf-8")
 
-    def _sf(name: str) -> ScannedFile:
-        return ScannedFile(tmp_path / name, name, ".", ".yaml", 10, ModalityCategory.STRUCTURED)
-
-    grp = ScannedGroup(".", ".yaml", ModalityCategory.STRUCTURED, 100, 1000, [_sf("a000.yaml"), _sf("a050.yaml"), _sf("a099.yaml")], collapsed=True)
-    groups = {ModalityCategory.STRUCTURED: [grp]}
-    _merge_fallback_files(groups, [_sf("a010.yaml")], 3, Counter(), Counter(), {})
-    assert [f.relative_path for f in grp.sampled] == ["a000.yaml", "a050.yaml", "a099.yaml"]
-    assert grp.file_count == 101
+    rep = inspect_raw_dataset(d, RawInspectConfig(samples_per_group=3))
+    assert rep.timestamps == []
+    grp = rep.tabular_groups[0]
+    assert grp.file_count == 9
+    # Sorted: [a0, a1, a2, a3, a4, a5, a6, timestamps_a, timestamps_b] -> indices [0, 4, 8]
+    assert [s.relative_path for s in grp.sampled] == ["a0.csv", "a4.csv", "timestamps_b.csv"]

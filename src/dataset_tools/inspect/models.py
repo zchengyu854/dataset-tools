@@ -233,13 +233,18 @@ class TimestampStreamBrief(BaseModel):
     label: str
     count: int
     count_estimated: bool = False
+    sampled_count: int | None = None
+    total_count: int | None = None
+    estimated_total_count: int | None = None
     unit: str
     unit_confidence: str
     header: str | None = None
     start_raw: float | None = None
     end_raw: float | None = None
     duration_s: float | None = None
+    sample_duration_s: float | None = None
     effective_fps: float | None = None
+    truncated: bool = False
 
 
 class TimestampSummaryInfo(BaseModel):
