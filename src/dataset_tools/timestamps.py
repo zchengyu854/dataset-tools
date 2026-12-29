@@ -53,19 +53,20 @@ _HEADER_UNIT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(^|[_\s(\[])(s|sec|second|seconds)([_\s)\]]|$)", re.IGNORECASE), "s"),
 )
 
-_UNIT_SUFFIX = r"(?:[_\-.]?(?:s|ms|us|ns|sec|msec|usec|nsec))?"
+_UNIT_WORDS = r"(?:s|ms|us|ns|sec|msec|usec|nsec|second|seconds|millisecond|milliseconds|microsecond|microseconds|nanosecond|nanoseconds)"
+_UNIT_SUFFIX = rf"(?:[_\-.]?{_UNIT_WORDS}|\s*[\(\[]\s*{_UNIT_WORDS}\s*[\)\]])?"
 _SHARED_TS_RE = re.compile(
     rf"^(?:timestamp|timestamps|time|times|ts|pts|t|stamp|frame[_\-.]?time|frame[_\-.]?timestamp){_UNIT_SUFFIX}$",
     re.IGNORECASE,
 )
 _LEFT_TS_RE = re.compile(
-    rf"^(?:left|cam0)(?:[_\-.]?(?:ts|time|timestamp|pts))?{_UNIT_SUFFIX}$|"
+    rf"^(?:left|cam0)(?:[_\-.]?(?:ts|time|timestamp|pts|t))?{_UNIT_SUFFIX}$|"
     rf"^(?:ts|time|timestamp|pts)[_\-.]?(?:left|cam0|l){_UNIT_SUFFIX}$|"
     rf"^l[_\-.]?(?:ts|time|timestamp|pts){_UNIT_SUFFIX}$",
     re.IGNORECASE,
 )
 _RIGHT_TS_RE = re.compile(
-    rf"^(?:right|cam1)(?:[_\-.]?(?:ts|time|timestamp|pts))?{_UNIT_SUFFIX}$|"
+    rf"^(?:right|cam1)(?:[_\-.]?(?:ts|time|timestamp|pts|t))?{_UNIT_SUFFIX}$|"
     rf"^(?:ts|time|timestamp|pts)[_\-.]?(?:right|cam1|r){_UNIT_SUFFIX}$|"
     rf"^r[_\-.]?(?:ts|time|timestamp|pts){_UNIT_SUFFIX}$",
     re.IGNORECASE,
@@ -149,8 +150,8 @@ def split_bounded_lines(
     *,
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
     max_lines: int = 10_000,
-) -> tuple[list[tuple[bytes, bool]], bool]:
-    """Split buffered bytes into `(line_bytes, is_truncated)` honoring line/count limits."""
+) -> tuple[list[tuple[bytes, bool]], bool, int]:
+    """Split buffered bytes into `(lines, had_truncation, bytes_consumed)`."""
     buf, n, pos = prefix.data, len(prefix.data), 0
     lines: list[tuple[bytes, bool]] = []
     had_truncation = not prefix.reached_eof
@@ -164,7 +165,7 @@ def split_bounded_lines(
             chunk = chunk[:max_line_bytes]
         lines.append((chunk, is_trunc))
         pos = end
-    return lines, had_truncation or pos < n
+    return lines, had_truncation or pos < n, pos
 
 
 def trim_to_last_complete_csv_record(text: str) -> tuple[str, bool]:
@@ -305,10 +306,12 @@ def _map_ts_columns(headers: list[str]) -> list[tuple[int, str, str]]:
 
 
 def extract_headered_ts_rows(
-    headers: list[str], rows: list[list[str]]
+    headers: list[str], rows: list[list[str]], *, strict_schema: bool = True
 ) -> tuple[Literal["ok", "mismatch", "error"], dict[str, list[float]], dict[str, str | None], str | None]:
     """Extract validated timestamp streams from headered CSV/TSV/TXT rows."""
-    if not headers or not rows or not headers_are_pure_timestamps(headers):
+    if not headers or not rows:
+        return "mismatch", {}, {}, None
+    if strict_schema and not headers_are_pure_timestamps(headers):
         return "mismatch", {}, {}, None
     mapped = _map_ts_columns(headers)
     if not mapped:
@@ -354,7 +357,14 @@ def _reject_json_constant(token: str) -> Any:
 
 
 def _parse_delimited_timestamp_text(
-    text: str, *, is_tsv: bool, is_txt: bool, truncated: bool, max_rows: int | None, prefix: FilePrefix
+    text: str,
+    *,
+    is_tsv: bool,
+    is_txt: bool,
+    truncated: bool,
+    max_rows: int | None,
+    prefix: FilePrefix,
+    strict_schema: bool = True,
 ) -> TimestampParseResult:
     if truncated:
         text, _ = trim_to_last_complete_csv_record(text)
@@ -374,6 +384,8 @@ def _parse_delimited_timestamp_text(
         break
     body_lines = [ln for ln in raw_lines[start_idx:] if ln.strip() and not ln.lstrip().startswith("#")]
     if not body_lines:
+        if not strict_schema:
+            return TimestampParseResult("ok", {"shared": []}, {"shared": None}, False, prefix=prefix)
         return TimestampParseResult("mismatch", prefix=prefix)
 
     delim = sniff_delimiter("\n".join(body_lines[:10]), is_tsv=is_tsv)
@@ -392,10 +404,11 @@ def _parse_delimited_timestamp_text(
                 first_checked = True
                 f0 = [c.strip() for c in row]
                 f0_has_num = any(parse_finite_float(t) is not None or t.lower() in _NONFINITE_TOKENS for t in f0)
-                if not f0_has_num and not headers_are_pure_timestamps(f0):
-                    return TimestampParseResult("mismatch", prefix=prefix)
-                if f0_has_num and (len(f0) > 2 or (is_txt and len(f0) not in {1, 2})):
-                    return TimestampParseResult("mismatch", prefix=prefix)
+                if strict_schema:
+                    if not f0_has_num and not headers_are_pure_timestamps(f0):
+                        return TimestampParseResult("mismatch", prefix=prefix)
+                    if f0_has_num and (len(f0) > 2 or (is_txt and len(f0) not in {1, 2})):
+                        return TimestampParseResult("mismatch", prefix=prefix)
             rows.append(row)
             if max_rows is not None and len(rows) > max_rows + 1:
                 truncated = True
@@ -411,14 +424,30 @@ def _parse_delimited_timestamp_text(
         data_rows = rows[1:]
         if max_rows is not None and len(data_rows) > max_rows:
             data_rows, truncated = data_rows[:max_rows], True
-        st, streams, hints, err = extract_headered_ts_rows(first, data_rows)
+        st, streams, hints, err = extract_headered_ts_rows(first, data_rows, strict_schema=strict_schema)
         if st == "error":
             return TimestampParseResult("error", error=err, prefix=prefix)
         if st != "ok":
             return TimestampParseResult("mismatch", prefix=prefix)
         return TimestampParseResult("ok", streams=streams, unit_hints=hints, truncated=truncated, prefix=prefix)
 
-    if len(first) > 2 or (is_txt and len(first) not in {1, 2}):
+    # In audit (non-strict) mode, check EuRoC-style commented header line like `#timestamp [ns],filename`
+    if not strict_schema and comment_header:
+        c_headers = (
+            [t.strip() for t in next(csv.reader([comment_header], delimiter=delim))]
+            if delim is not None
+            else comment_header.split()
+        )
+        if _map_ts_columns(c_headers):
+            if max_rows is not None and len(rows) > max_rows:
+                rows, truncated = rows[:max_rows], True
+            st, streams, hints, err = extract_headered_ts_rows(c_headers, rows, strict_schema=False)
+            if st == "ok":
+                return TimestampParseResult("ok", streams=streams, unit_hints=hints, truncated=truncated, prefix=prefix)
+            if st == "error":
+                return TimestampParseResult("error", error=err, prefix=prefix)
+
+    if strict_schema and (len(first) > 2 or (is_txt and len(first) not in {1, 2})):
         return TimestampParseResult("mismatch", prefix=prefix)
     if max_rows is not None and len(rows) > max_rows:
         rows, truncated = rows[:max_rows], True
@@ -426,17 +455,29 @@ def _parse_delimited_timestamp_text(
     cols: list[list[float]] = [[] for _ in range(ncols)]
     for row in rows:
         if len(row) != ncols:
+            if not strict_schema:
+                continue
             return TimestampParseResult("mismatch", prefix=prefix)
         for i in range(ncols):
             tok = row[i].strip()
             val = parse_finite_float(tok)
             if val is None:
+                if not strict_schema and i > 0 and ncols >= 3:
+                    continue
                 kind = "NaN/Inf" if tok.lower() in _NONFINITE_TOKENS else "非数值"
                 return TimestampParseResult("error", error=f"时间戳包含{kind}元素: {tok!r}", prefix=prefix)
             cols[i].append(val)
 
     if ncols == 1:
         return TimestampParseResult("ok", {"shared": cols[0]}, {"shared": comment_header}, truncated, prefix=prefix)
+    if ncols >= 3:
+        # Legacy audit fallback for headerless 3+ numeric columns: pick first non-index numeric column
+        non_empty_cols = [(i, c) for i, c in enumerate(cols) if len(c) == len(rows)]
+        if not non_empty_cols:
+            return TimestampParseResult("mismatch", prefix=prefix)
+        non_idx = [c for _, c in non_empty_cols if not is_frame_index_sequence(c[:20])]
+        chosen = non_idx[0] if non_idx else non_empty_cols[-1][1]
+        return TimestampParseResult("ok", {"shared": chosen}, {"shared": comment_header}, truncated, prefix=prefix)
     idx0, idx1 = is_frame_index_sequence(cols[0][:20]), is_frame_index_sequence(cols[1][:20])
     if idx0 and not idx1:
         return TimestampParseResult("ok", {"shared": cols[1]}, {"shared": comment_header}, truncated, prefix=prefix)
@@ -450,42 +491,56 @@ def _parse_delimited_timestamp_text(
 
 
 def _extract_object_ts_row(
-    obj: dict[str, Any],
-) -> tuple[Literal["ok", "mismatch", "error"], dict[str, float], str | None]:
+    obj: dict[str, Any], *, strict_schema: bool = True
+) -> tuple[Literal["ok", "mismatch", "error"], dict[str, float], dict[str, str | None], str | None]:
     found: list[tuple[str, str, Any]] = []
     extra = 0
+    row_unit: str | None = None
     for k, v in obj.items():
-        ks, role = str(k), classify_column_role(str(k))
+        ks = str(k)
+        if ks.lower() == "unit":
+            row_unit, uerr = normalize_unit(v)
+            if uerr:
+                return "error", {}, {}, uerr
+            continue
+        role = classify_column_role(ks)
         if role in {"left", "right", "shared"}:
             found.append((role, ks, v))
         elif role != "index" and ks.lower() not in _JSON_META_KEYS:
             extra += 1
-    if not found or extra > 2:
-        return "mismatch", {}, None
+    if not found or (strict_schema and extra > 2):
+        return "mismatch", {}, {}, None
     has_lr = {r for r, _, _ in found} >= {"left", "right"}
     extracted: dict[str, float] = {}
+    hints: dict[str, str | None] = {}
     for role, ks, val in found:
         if not is_finite_number(val):
-            return "error", {}, f"时间戳字段 '{ks}' 包含非数值或 NaN/Inf 元素"
+            return "error", {}, {}, f"时间戳字段 '{ks}' 包含非数值或 NaN/Inf 元素"
         label = role if (has_lr and role in {"left", "right"}) else ("shared" if role == "shared" else role)
         extracted[label] = float(val)
-    return "ok", extracted, None
+        hints[label] = row_unit if row_unit is not None else ks
+    return "ok", extracted, hints, None
 
 
-def _parse_json_list_items(items: list[Any], prefix: FilePrefix, *, truncated: bool) -> TimestampParseResult:
+def _parse_json_list_items(
+    items: list[Any], prefix: FilePrefix, *, truncated: bool, strict_schema: bool = True
+) -> TimestampParseResult:
     if not items:
         return TimestampParseResult("mismatch", prefix=prefix)
     if isinstance(items[0], dict):
         streams: dict[str, list[float]] = defaultdict(list)
+        hints: dict[str, str | None] = {}
         for row in items:
             if not isinstance(row, dict):
                 return TimestampParseResult("error", error="时间戳 JSON 对象数组包含非对象元素", prefix=prefix)
-            st, vals, err = _extract_object_ts_row(row)
+            st, vals, row_hints, err = _extract_object_ts_row(row, strict_schema=strict_schema)
             if st != "ok":
                 return TimestampParseResult(st, error=err, prefix=prefix)
             for lb, v in vals.items():
                 streams[lb].append(v)
-        return TimestampParseResult("ok", dict(streams), dict.fromkeys(streams), truncated, prefix=prefix)
+                if lb not in hints or hints[lb] is None:
+                    hints[lb] = row_hints.get(lb)
+        return TimestampParseResult("ok", dict(streams), hints, truncated, prefix=prefix)
     if not all(is_finite_number(x) for x in items):
         return TimestampParseResult("error", error="时间戳 JSON 数值数组包含非数值或 NaN/Inf 元素", prefix=prefix)
     return TimestampParseResult("ok", {"shared": [float(x) for x in items]}, {"shared": None}, truncated, prefix=prefix)
@@ -512,18 +567,24 @@ def _decode_array_prefix(
             return items, pos, False, None
         except ValueError as exc:
             return items, pos, False, str(exc)
-        items.append(val)
         pos = _skip_ws(text, end)
         if pos >= n:
+            # Token ended right at the chunk boundary; discard it because a number/literal may be cut in half.
             return items, pos, False, None
         if text[pos] == ",":
+            items.append(val)
             pos = _skip_ws(text, pos + 1)
             continue
-        return (items, pos + 1, True, None) if text[pos] == "]" else (items, pos, False, f"JSON 数组语法非法 (偏移 {pos})")
+        if text[pos] == "]":
+            items.append(val)
+            return items, pos + 1, True, None
+        return items, pos, False, f"JSON 数组语法非法 (偏移 {pos})"
     return items, pos, False, None
 
 
-def _parse_json_bounded_prefix(text: str, prefix: FilePrefix, *, max_rows: int) -> TimestampParseResult:
+def _parse_json_bounded_prefix(
+    text: str, prefix: FilePrefix, *, max_rows: int, strict_schema: bool = True
+) -> TimestampParseResult:
     decoder = json.JSONDecoder(parse_constant=_reject_json_constant)
     n, pos = len(text), _skip_ws(text, 0)
     if pos >= n:
@@ -532,7 +593,7 @@ def _parse_json_bounded_prefix(text: str, prefix: FilePrefix, *, max_rows: int) 
         items, _, _, err = _decode_array_prefix(decoder, text, pos, max_items=max_rows)
         if err:
             return TimestampParseResult("error", error=err, prefix=prefix)
-        return _parse_json_list_items(items, prefix, truncated=True)
+        return _parse_json_list_items(items, prefix, truncated=True, strict_schema=strict_schema)
     if text[pos] != "{":
         return TimestampParseResult("mismatch", prefix=prefix)
 
@@ -551,15 +612,17 @@ def _parse_json_bounded_prefix(text: str, prefix: FilePrefix, *, max_rows: int) 
         if pos >= n:
             break
         ks = str(key)
-        if ks == "unit":
+        if ks.lower() == "unit":
             try:
                 uval, end = decoder.raw_decode(text, pos)
             except (json.JSONDecodeError, ValueError):
                 break
+            pos = _skip_ws(text, end)
+            if pos >= n or text[pos] not in ",}":
+                break
             unit, uerr = normalize_unit(uval)
             if uerr:
                 return TimestampParseResult("error", error=uerr, prefix=prefix)
-            pos = _skip_ws(text, end)
         elif (role := classify_column_role(ks)) in {"left", "right", "shared"} and text[pos] == "[":
             arr_items, end, closed, err = _decode_array_prefix(decoder, text, pos, max_items=max_rows)
             if err:
@@ -579,7 +642,7 @@ def _parse_json_bounded_prefix(text: str, prefix: FilePrefix, *, max_rows: int) 
                 val, end = decoder.raw_decode(text, pos)
             except (json.JSONDecodeError, ValueError):
                 break
-            if ks.lower() not in _JSON_META_KEYS and isinstance(val, (list, dict)):
+            if strict_schema and ks.lower() not in _JSON_META_KEYS and isinstance(val, (list, dict)):
                 return TimestampParseResult("mismatch", prefix=prefix)
             pos = _skip_ws(text, end)
         if pos < n and text[pos] == ",":
@@ -591,13 +654,17 @@ def _parse_json_bounded_prefix(text: str, prefix: FilePrefix, *, max_rows: int) 
     return _finalize_named_streams(entries, unit, truncated=True, prefix=prefix)
 
 
-def _parse_json_timestamp_prefix(prefix: FilePrefix, *, max_rows: int | None) -> TimestampParseResult:
+def _parse_json_timestamp_prefix(
+    prefix: FilePrefix, *, max_rows: int | None, strict_schema: bool = True
+) -> TimestampParseResult:
     try:
         text = decode_utf8_prefix(prefix.data, strip_incomplete_tail=(not prefix.reached_eof))
     except UnicodeDecodeError as exc:
         return TimestampParseResult("error", error=f"UTF-8 解码失败: {exc}", prefix=prefix)
     if not prefix.reached_eof:
-        return _parse_json_bounded_prefix(text, prefix, max_rows=max_rows or DEFAULT_MAX_SAMPLE_ROWS)
+        return _parse_json_bounded_prefix(
+            text, prefix, max_rows=max_rows or DEFAULT_MAX_SAMPLE_ROWS, strict_schema=strict_schema
+        )
     raw = prefix.data[3:] if prefix.data.startswith(b"\xef\xbb\xbf") else prefix.data
     try:
         try:
@@ -608,12 +675,16 @@ def _parse_json_timestamp_prefix(prefix: FilePrefix, *, max_rows: int | None) ->
         return TimestampParseResult("error", error=f"JSON 解析失败: {exc}", prefix=prefix)
 
     if isinstance(obj, list):
-        return _parse_json_list_items(obj, prefix, truncated=False)
+        return _parse_json_list_items(obj, prefix, truncated=False, strict_schema=strict_schema)
     if not isinstance(obj, dict):
         return TimestampParseResult("mismatch", prefix=prefix)
-    unit, uerr = normalize_unit(obj["unit"]) if "unit" in obj else (None, None)
-    if uerr:
-        return TimestampParseResult("error", error=uerr, prefix=prefix)
+    unit: str | None = None
+    for k, v in obj.items():
+        if str(k).lower() == "unit":
+            unit, uerr = normalize_unit(v)
+            if uerr:
+                return TimestampParseResult("error", error=uerr, prefix=prefix)
+            break
     entries: list[tuple[str, str, list[float]]] = []
     for k, v in obj.items():
         ks = str(k)
@@ -626,17 +697,22 @@ def _parse_json_timestamp_prefix(prefix: FilePrefix, *, max_rows: int | None) ->
             if not all(is_finite_number(x) for x in v):
                 return TimestampParseResult("error", error=f"时间戳流 '{ks}' 包含非数值或 NaN/Inf 元素", prefix=prefix)
             entries.append((role, ks, [float(x) for x in v]))
-        elif isinstance(v, (list, dict)):
+        elif strict_schema and isinstance(v, (list, dict)):
             return TimestampParseResult("mismatch", prefix=prefix)
     if not entries:
         return TimestampParseResult("mismatch", prefix=prefix)
     return _finalize_named_streams(entries, unit, truncated=False, prefix=prefix)
 
 
-def _parse_jsonl_timestamp_prefix(prefix: FilePrefix, *, max_rows: int | None) -> TimestampParseResult:
+def _parse_jsonl_timestamp_prefix(
+    prefix: FilePrefix, *, max_rows: int | None, strict_schema: bool = True
+) -> TimestampParseResult:
     line_cap = prefix.read_limit if prefix.read_limit is not None else max(len(prefix.data), DEFAULT_MAX_LINE_BYTES)
-    lines, truncated = split_bounded_lines(prefix, max_line_bytes=line_cap, max_lines=max_rows or max(1, len(prefix.data)))
+    lines, truncated, _ = split_bounded_lines(
+        prefix, max_line_bytes=line_cap, max_lines=max_rows or max(1, len(prefix.data))
+    )
     streams: dict[str, list[float]] = defaultdict(list)
+    hints: dict[str, str | None] = {}
     for raw_ln, is_trunc in lines:
         stripped = raw_ln.strip()
         if not stripped:
@@ -659,17 +735,20 @@ def _parse_jsonl_timestamp_prefix(prefix: FilePrefix, *, max_rows: int | None) -
                 return TimestampParseResult("error", error=f"JSONL 解析失败: {exc}", prefix=prefix)
         if is_finite_number(obj):
             streams["shared"].append(float(obj))
+            hints.setdefault("shared", None)
         elif isinstance(obj, dict):
-            st, vals, err = _extract_object_ts_row(obj)
+            st, vals, row_hints, err = _extract_object_ts_row(obj, strict_schema=strict_schema)
             if st != "ok":
                 return TimestampParseResult(st, error=err, prefix=prefix)
             for lb, v in vals.items():
                 streams[lb].append(v)
+                if lb not in hints or hints[lb] is None:
+                    hints[lb] = row_hints.get(lb)
         else:
             return TimestampParseResult("mismatch", prefix=prefix)
     if not streams:
         return TimestampParseResult("mismatch", prefix=prefix)
-    return TimestampParseResult("ok", dict(streams), dict.fromkeys(streams), truncated, prefix=prefix)
+    return TimestampParseResult("ok", dict(streams), hints, truncated, prefix=prefix)
 
 
 def parse_timestamp_file(
@@ -679,6 +758,7 @@ def parse_timestamp_file(
     max_total_bytes: int | None = DEFAULT_PROBE_BUDGET_BYTES,
     max_rows: int | None = DEFAULT_MAX_SAMPLE_ROWS,
     prefix: FilePrefix | None = None,
+    strict_schema: bool = True,
 ) -> TimestampParseResult:
     """Unified entry point for parsing TXT/CSV/TSV/JSON/JSONL timestamp files."""
     ext = path.suffix.lower()
@@ -690,11 +770,13 @@ def parse_timestamp_file(
     except (OSError, ValueError) as exc:
         return TimestampParseResult("error", error=f"无法读取时间戳文件: {exc}")
     if not prefix.data:
+        if not strict_schema and ext in {".csv", ".tsv", ".txt", ".log"}:
+            return TimestampParseResult("ok", {"shared": []}, {"shared": None}, False, prefix=prefix)
         return TimestampParseResult("mismatch", prefix=prefix)
     if ext == ".json":
-        return _parse_json_timestamp_prefix(prefix, max_rows=max_rows)
+        return _parse_json_timestamp_prefix(prefix, max_rows=max_rows, strict_schema=strict_schema)
     if ext in {".jsonl", ".ndjson"}:
-        return _parse_jsonl_timestamp_prefix(prefix, max_rows=max_rows)
+        return _parse_jsonl_timestamp_prefix(prefix, max_rows=max_rows, strict_schema=strict_schema)
     try:
         text = decode_utf8_prefix(prefix.data, strip_incomplete_tail=(not prefix.reached_eof))
     except UnicodeDecodeError as exc:
@@ -702,6 +784,7 @@ def parse_timestamp_file(
     return _parse_delimited_timestamp_text(
         text, is_tsv=(ext == ".tsv"), is_txt=(ext in {".txt", ".log"}),
         truncated=(not prefix.reached_eof), max_rows=max_rows, prefix=prefix,
+        strict_schema=strict_schema,
     )
 
 

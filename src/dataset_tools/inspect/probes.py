@@ -598,7 +598,7 @@ def _probe_jsonl_fast(
     prefetched: FilePrefix | None = None,
 ) -> StructuredFileInfo:
     prefix = prefetched if prefetched is not None else read_file_prefix(path, size_bytes=size_bytes, max_total_bytes=MAX_FILE_PROBE_BYTES)
-    lines, had_truncation = split_bounded_lines(prefix, max_line_bytes=DEFAULT_MAX_LINE_BYTES, max_lines=2000)
+    lines, had_truncation, bytes_consumed = split_bounded_lines(prefix, max_line_bytes=DEFAULT_MAX_LINE_BYTES, max_lines=2000)
     key_types: dict[str, set[str]] = {}
     previews: list[str] = []
     root_types: Counter[str] = Counter()
@@ -625,7 +625,7 @@ def _probe_jsonl_fast(
         if collect_details and len(previews) < 2:
             previews.append(_truncate(stripped.decode("utf-8", errors="replace"), 140))
 
-    total_lines, estimated = _estimate_line_count(non_empty, prefix.budget_used, size_bytes, prefix.reached_eof, had_truncation)
+    total_lines, estimated = _estimate_line_count(non_empty, bytes_consumed, size_bytes, prefix.reached_eof, had_truncation)
     nodes = [KeyTypeNode(path=k, value_type="|".join(sorted(ts)[:3])) for k, ts in list(key_types.items())[:60]] if collect_details else []
     return StructuredFileInfo(
         relative_path=rel_path, size_bytes=size_bytes, format="jsonl",
@@ -875,7 +875,7 @@ def probe_text_fast(
     path: Path, rel_path: str, size_bytes: int, *, prefetched: FilePrefix | None = None
 ) -> TextFileInfo:
     prefix = prefetched if prefetched is not None else read_file_prefix(path, size_bytes=size_bytes, max_total_bytes=MAX_FILE_PROBE_BYTES)
-    lines, had_truncation = split_bounded_lines(prefix, max_line_bytes=DEFAULT_MAX_LINE_BYTES, max_lines=10_000)
+    lines, had_truncation, bytes_consumed = split_bounded_lines(prefix, max_line_bytes=DEFAULT_MAX_LINE_BYTES, max_lines=10_000)
     preview_lines: list[str] = []
     non_empty = 0
     for raw_ln, _ in lines:
@@ -884,7 +884,7 @@ def probe_text_fast(
             non_empty += 1
             if len(preview_lines) < 3:
                 preview_lines.append(_truncate(stripped, 120))
-    total_lines, estimated = _estimate_line_count(len(lines), prefix.budget_used, size_bytes, prefix.reached_eof, had_truncation)
+    total_lines, estimated = _estimate_line_count(len(lines), bytes_consumed, size_bytes, prefix.reached_eof, had_truncation)
     return TextFileInfo(
         relative_path=rel_path, size_bytes=size_bytes,
         format=path.suffix.lstrip(".").lower() or "txt",

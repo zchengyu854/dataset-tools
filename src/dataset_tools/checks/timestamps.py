@@ -38,7 +38,7 @@ def _read_timestamp_file(
     path: Path,
 ) -> tuple[dict[str, list[float]], dict[str, str | None]]:
     """Full-file timestamp reader delegating to `dataset_tools.timestamps.parse_timestamp_file`."""
-    res = parse_timestamp_file(path, max_total_bytes=None, max_rows=None)
+    res = parse_timestamp_file(path, max_total_bytes=None, max_rows=None, strict_schema=False)
     if res.status != "ok":
         raise ValueError(res.error or f"Unsupported or invalid timestamp file: {path.name}")
     return res.streams, res.unit_hints

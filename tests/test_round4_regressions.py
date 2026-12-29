@@ -667,3 +667,224 @@ def test_p2_4_stereo_video_and_other_modalities_conservation(tmp_path: Path):
     assert sum(c.file_count for c in rep.categories) == rep.total_files == 4
     assert sum(c.total_bytes for c in rep.categories) == rep.total_bytes
     assert any(c.category == ModalityCategory.TIMESTAMPS for c in rep.categories)
+
+
+# ---------------------------------------------------------------------------
+# Round 4.1 Review Fixes: 4 P1 bugs found in 3451b37
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "expected_units"),
+    [
+        (
+            "timestamps.json",
+            json.dumps([{"timestamp_ns": 10}, {"timestamp_ns": 20}, {"timestamp_ns": 30}]),
+            {"shared": "ns"},
+        ),
+        (
+            "timestamps.json",
+            json.dumps([{"timestamp_ms": 0.1}, {"timestamp_ms": 0.2}, {"timestamp_ms": 0.3}]),
+            {"shared": "ms"},
+        ),
+        (
+            "timestamps.json",
+            json.dumps([
+                {"left_ts_us": 1, "right_ts_us": 2},
+                {"left_ts_us": 11, "right_ts_us": 12},
+            ]),
+            {"left": "us", "right": "us"},
+        ),
+        (
+            "timestamps.jsonl",
+            '{"timestamp_ns": 10}\n{"timestamp_ns": 20}\n{"timestamp_ns": 30}\n',
+            {"shared": "ns"},
+        ),
+        (
+            "timestamps.jsonl",
+            '{"left_ts_ms": 0.1, "right_ts_ms": 0.2}\n{"left_ts_ms": 0.3, "right_ts_ms": 0.4}\n',
+            {"left": "ms", "right": "ms"},
+        ),
+        (
+            "timestamps.json",
+            json.dumps({"timestamps": [1, 2, 3], "UNIT": "us"}),
+            {"shared": "us"},
+        ),
+        (
+            "timestamps.json",
+            json.dumps([{"timestamp": 1, "unit": "ms"}, {"timestamp": 2, "unit": "ms"}]),
+            {"shared": "ms"},
+        ),
+        (
+            "timestamps.jsonl",
+            '{"timestamp": 1, "unit": "ns"}\n{"timestamp": 2, "unit": "ns"}\n',
+            {"shared": "ns"},
+        ),
+    ],
+)
+def test_p1_json_and_jsonl_preserve_explicit_and_key_units(
+    tmp_path: Path, filename: str, content: str, expected_units: dict[str, str]
+):
+    d = tmp_path / "json_unit_keep"
+    d.mkdir()
+    fpath = d / filename
+    fpath.write_text(content, encoding="utf-8")
+
+    # Stage 1: inspect
+    insp = inspect_raw_dataset(d)
+    assert len(insp.timestamps) == 1
+    s1 = {s.label: (s.unit, s.unit_confidence) for s in insp.timestamps[0].streams}
+    assert {k: v[0] for k, v in s1.items()} == expected_units
+    assert all(v[1] == "header" for v in s1.values())
+
+    # Stage 2: audit
+    assets = DiscoveredAssets(root=d, shared_timestamps=fpath)
+    ts_rep, _ = inspect_timestamps(assets, None, [], [], AuditConfig())
+    s2 = {r.label: (r.unit, r.unit_confidence) for r in (ts_rep.left, ts_rep.right) if r is not None}
+    assert {k: v[0] for k, v in s2.items()} == expected_units
+    assert all(v[1] == "header" for v in s2.values())
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "expected_label", "expected_count", "expected_unit"),
+    [
+        # IMU / multi-column CSV explicitly provided to audit
+        (
+            "imu.csv",
+            "timestamp,ax,ay,az\n1000,0.1,0.2,0.3\n1033,0.2,0.3,0.4\n1066,0.3,0.4,0.5\n",
+            "shared",
+            3,
+            "ms",
+        ),
+        # EuRoC-style commented header with bracketed unit + filename column
+        (
+            "data.csv",
+            "#timestamp [ns],filename\n1700000000000000000,0.png\n1700000000033333333,1.png\n",
+            "shared",
+            2,
+            "ns",
+        ),
+        # Multi-column CSV with extra exposure/gain/status columns
+        (
+            "frames.csv",
+            "frame,timestamp_ms,exposure,gain,ok\n0,1000,10,1.0,1\n1,1033,10,1.0,1\n",
+            "shared",
+            2,
+            "ms",
+        ),
+        # Headerless 3-column numeric CSV (index + ts + extra)
+        (
+            "raw.csv",
+            "0,1000,99\n1,1033,99\n2,1066,99\n",
+            "shared",
+            3,
+            "ms",
+        ),
+        # JSON object array with >2 extra metadata fields
+        (
+            "events.json",
+            json.dumps([
+                {"frame": 0, "timestamp": 1000, "a": 1, "b": 2, "c": 3},
+                {"frame": 1, "timestamp": 1033, "a": 4, "b": 5, "c": 6},
+            ]),
+            "shared",
+            2,
+            "ms",
+        ),
+        # JSONL with >2 extra metadata fields
+        (
+            "events.jsonl",
+            (
+                '{"frame": 0, "timestamp_ms": 1000, "a": 1, "b": 2, "c": 3}\n'
+                '{"frame": 1, "timestamp_ms": 1033, "a": 4, "b": 5, "c": 6}\n'
+            ),
+            "shared",
+            2,
+            "ms",
+        ),
+        # JSON dict with extra non-timestamp list alongside timestamps
+        (
+            "bundle.json",
+            json.dumps({"timestamps": [1000, 1033, 1066], "positions": [1, 2, 3], "unit": "ms"}),
+            "shared",
+            3,
+            "ms",
+        ),
+        # Comment-only / empty CSV should not hard-fail audit (warns TS_SHARED_TOO_FEW like bea9382)
+        (
+            "empty.csv",
+            "# just a comment\n",
+            "shared",
+            0,
+            "unknown",
+        ),
+    ],
+)
+def test_p1_audit_preserves_legacy_file_format_compatibility(
+    tmp_path: Path,
+    filename: str,
+    content: str,
+    expected_label: str,
+    expected_count: int,
+    expected_unit: str,
+):
+    d = tmp_path / "audit_compat"
+    d.mkdir()
+    fpath = d / filename
+    fpath.write_text(content, encoding="utf-8")
+
+    assets = DiscoveredAssets(root=d, shared_timestamps=fpath)
+    ts_rep, findings = inspect_timestamps(assets, None, [], [], AuditConfig())
+    assert not any(f.code == "TS_PARSE_ERROR" for f in findings), f"unexpected parse error: {findings}"
+    assert ts_rep.left is not None
+    assert ts_rep.left.label == expected_label
+    assert ts_rep.left.count == expected_count
+    assert ts_rep.left.unit == expected_unit
+
+
+def test_p1_truncated_json_number_must_not_pollute_stats(tmp_path: Path):
+    """When the 512 KiB budget slices right through a JSON number, drop that partial token."""
+    d = tmp_path / "trunc_json_num"
+    d.mkdir()
+    target_cut = 512 * 1024
+    # Put metadata padding right before the array so the 512 KiB cut lands inside the 3rd number (before max_rows=10000)
+    tail_prefix = '", "timestamps": [1700000000000000000, 1700000000033333333, 1700000000'
+    head_prefix = '{"unit": "ns", "note": "'
+    pad_len = target_cut - len(head_prefix) - len(tail_prefix)
+    raw = head_prefix + ("p" * pad_len) + tail_prefix + "066666666, 1700000000100000000]}"
+    assert len(raw[:target_cut]) == target_cut
+    assert raw[target_cut - 1].isdigit() and raw[target_cut].isdigit()
+    (d / "timestamps.json").write_text(raw, encoding="utf-8")
+
+    rep = inspect_raw_dataset(d)
+    assert not any(a.code == "UNREADABLE_FILE" for a in rep.anomalies)
+    assert len(rep.timestamps) == 1
+    s = rep.timestamps[0].streams[0]
+    assert s.truncated is True
+    assert s.unit == "ns"
+    # Must contain ONLY the 2 complete timestamps — NEVER the truncated '1700000000'!
+    assert s.sampled_count == 2
+    assert s.start_raw == 1_700_000_000_000_000_000.0
+    assert s.end_raw == 1_700_000_000_033_333_333.0
+    assert s.sample_duration_s is not None and s.sample_duration_s > 0
+
+
+def test_p1_jsonl_and_txt_line_counts_use_consumed_bytes(tmp_path: Path):
+    """When line caps stop before EOF, estimation must divide by consumed bytes, not total buffer bytes."""
+    d = tmp_path / "line_counts"
+    d.mkdir()
+    # 5,000 short JSONL lines (~45 KB < 512 KiB, > 2,000 max_lines cap)
+    (d / "records.jsonl").write_text('{"a": 1}\n' * 5_000, encoding="utf-8")
+    # 50,000 short TXT lines (~200 KB < 512 KiB, > 10,000 max_lines cap)
+    (d / "notes.txt").write_text("abc\n" * 50_000, encoding="utf-8")
+
+    rep = inspect_raw_dataset(d)
+    jsonl_info = next(s for g in rep.structured_groups for s in g.sampled if s.relative_path == "records.jsonl")
+    assert jsonl_info.record_count is not None
+    assert 4_800 <= jsonl_info.record_count <= 5_200, f"got {jsonl_info.record_count}"
+    assert jsonl_info.record_count_estimated is True
+
+    txt_info = next(t for g in rep.text_groups for t in g.sampled if t.relative_path == "notes.txt")
+    assert txt_info.line_count is not None
+    assert 48_000 <= txt_info.line_count <= 52_000, f"got {txt_info.line_count}"
+    assert txt_info.line_count_estimated is True
