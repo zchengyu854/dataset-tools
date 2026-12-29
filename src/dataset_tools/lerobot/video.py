@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -41,6 +41,13 @@ class VideoProbeInfo:
     avg_fps: float | None
     duration_s: float | None
     keyframe_count: int
+    time_base: Fraction | None = None
+    starts_on_keyframe: bool = False
+    start_pts: int | None = None
+    start_dts: int | None = None
+    min_pts: int | None = None
+    min_dts: int | None = None
+    display_timestamps: tuple[float, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,7 +84,7 @@ def canonical_codec_name(encoder_or_codec: str) -> str:
     return _ENCODER_TO_CODEC_NAME.get(encoder_or_codec.lower(), encoder_or_codec.lower())
 
 
-def probe_video(path: Path) -> VideoProbeInfo:
+def probe_video(path: Path, *, collect_timestamps: bool = False) -> VideoProbeInfo:
     """Inspect a video file using PyAV packet demuxing (fast, exact frame count)."""
     with av.open(str(path), mode="r") as container:
         if not container.streams.video:
@@ -96,19 +103,35 @@ def probe_video(path: Path) -> VideoProbeInfo:
         min_pts: int | None = None
         max_pts: int | None = None
         last_dur: int = 0
-
+        start_pts: int | None = None
+        start_dts: int | None = None
+        min_dts: int | None = None
+        starts_on_keyframe = False
+        packet_pts: list[int] = []
+        missing_pts = False
         for packet in container.demux(stream):
             if packet.dts is None:
                 continue
+            pts = packet.pts if packet.pts is not None else packet.dts
+            if frame_count == 0:
+                starts_on_keyframe = bool(packet.is_keyframe)
+                start_pts = pts
+                start_dts = packet.dts
             frame_count += 1
             if packet.is_keyframe:
                 keyframe_count += 1
-            pts = packet.pts if packet.pts is not None else packet.dts
             if min_pts is None or pts < min_pts:
                 min_pts = pts
             if max_pts is None or pts > max_pts:
                 max_pts = pts
                 last_dur = packet.duration or 0
+            if min_dts is None or packet.dts < min_dts:
+                min_dts = packet.dts
+            if collect_timestamps:
+                if packet.pts is None:
+                    missing_pts = True
+                else:
+                    packet_pts.append(int(packet.pts))
 
         duration_s: float | None = None
         if min_pts is not None and max_pts is not None and time_base is not None:
@@ -118,7 +141,7 @@ def probe_video(path: Path) -> VideoProbeInfo:
         if duration_s is None and avg_fps and frame_count > 0:
             duration_s = round(frame_count / avg_fps, 6)
 
-        return VideoProbeInfo(
+        probe = VideoProbeInfo(
             path=str(path),
             frame_count=frame_count,
             codec=codec,
@@ -128,7 +151,36 @@ def probe_video(path: Path) -> VideoProbeInfo:
             avg_fps=round(avg_fps, 4) if avg_fps is not None else None,
             duration_s=duration_s,
             keyframe_count=keyframe_count,
+            time_base=time_base,
+            starts_on_keyframe=starts_on_keyframe,
+            start_pts=start_pts,
+            start_dts=start_dts,
+            min_pts=min_pts,
+            min_dts=min_dts,
         )
+    if not collect_timestamps:
+        return probe
+    if missing_pts or probe.time_base is None:
+        return replace(probe, display_timestamps=decode_display_timestamps(path))
+    time_base = probe.time_base
+    display = tuple(float(pts * time_base) for pts in sorted(packet_pts))
+    return replace(probe, display_timestamps=display)
+
+
+def decode_display_timestamps(path: Path) -> tuple[float, ...]:
+    """Return decoded frame timestamps in display order."""
+    timestamps: list[float] = []
+    with av.open(str(path), mode="r") as container:
+        if not container.streams.video:
+            raise ValueError(f"No video stream found in {path}")
+        stream = container.streams.video[0]
+        time_base = stream.time_base
+        for frame in container.decode(stream):
+            if frame.pts is None or time_base is None:
+                timestamps.append(float("nan"))
+            else:
+                timestamps.append(float(frame.pts * time_base))
+    return tuple(timestamps)
 
 
 def _index_packets(src: Path) -> tuple[list[PacketMeta], float, Fraction, str, str, int, int]:
@@ -632,3 +684,340 @@ def split_video_file(
 
     results.sort(key=lambda r: r.episode_index)
     return results
+
+
+@dataclass(frozen=True)
+class ConcatVideoResult:
+    dest_path: Path
+    method: str  # "copy" | "reencode"
+    output_codec: str
+    output_pix_fmt: str
+    frame_count: int
+    episode_frame_counts: list[int]
+    warning: str | None = None
+    output_probe: VideoProbeInfo | None = None
+
+
+def _fps_close(a: float | None, b: float | None) -> bool:
+    if a is None or b is None:
+        return True
+    return abs(a - b) <= 0.05
+
+
+def _concat_incompatibility(probes: list[VideoProbeInfo]) -> str | None:
+    if not probes:
+        return "no input videos"
+    first = probes[0]
+    first_codec = canonical_codec_name(first.codec)
+    for probe in probes[1:]:
+        if canonical_codec_name(probe.codec) != first_codec:
+            return f"codec mismatch ({first.codec} vs {probe.codec})"
+        if probe.pix_fmt != first.pix_fmt:
+            return f"pix_fmt mismatch ({first.pix_fmt} vs {probe.pix_fmt})"
+        if (probe.width, probe.height) != (first.width, first.height):
+            return (
+                f"resolution mismatch ({first.width}x{first.height} vs "
+                f"{probe.width}x{probe.height})"
+            )
+        if not _fps_close(probe.avg_fps, first.avg_fps):
+            return f"fps mismatch ({first.avg_fps} vs {probe.avg_fps})"
+    return None
+
+
+def _rescale_ticks(value: int, src_tb: Fraction, dst_tb: Fraction) -> int:
+    if src_tb == dst_tb:
+        return value
+    return round(Fraction(value) * src_tb / dst_tb)
+
+
+def _frame_duration_ticks(probe: VideoProbeInfo, src_tb: Fraction, dst_tb: Fraction) -> int:
+    if probe.avg_fps and probe.avg_fps > 0:
+        ticks = _rescale_ticks(max(1, round(1.0 / (probe.avg_fps * float(src_tb)))), src_tb, dst_tb)
+        return max(ticks, 1)
+    return 1
+
+
+def _concat_remux_videos(
+    sources: list[Path],
+    dest: Path,
+    probes: list[VideoProbeInfo],
+) -> ConcatVideoResult:
+    """Losslessly concatenate videos by rewriting PTS/DTS onto one continuous timeline."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    episode_frames = [p.frame_count for p in probes]
+    if any(count <= 0 for count in episode_frames):
+        raise ValueError(f"Cannot concat videos with empty frame counts: {episode_frames}")
+
+    out_tb = probes[0].time_base or Fraction(1, 1000)
+    pts_offset = 0
+    last_dts: int | None = None
+    written = 0
+    try:
+        with av.open(str(sources[0]), mode="r") as first_in:
+            if not first_in.streams.video:
+                raise ValueError(f"No video stream found in {sources[0]}")
+            template = first_in.streams.video[0]
+            with av.open(str(dest), mode="w") as out:
+                out_stream = out.add_stream_from_template(template, opaque=True)
+                out_stream.time_base = out_tb
+                for src, probe in zip(sources, probes, strict=True):
+                    src_tb = probe.time_base or out_tb
+                    frame_dur = _frame_duration_ticks(probe, src_tb, out_tb)
+                    pts0 = probe.min_pts
+                    dts0 = probe.min_dts
+                    if pts0 is None or dts0 is None:
+                        with av.open(str(src), mode="r") as inp:
+                            if not inp.streams.video:
+                                raise ValueError(f"No video stream found in {src}")
+                            stream = inp.streams.video[0]
+                            for pkt in inp.demux(stream):
+                                if pkt.dts is None:
+                                    continue
+                                pts = pkt.pts if pkt.pts is not None else pkt.dts
+                                pts0 = pts if pts0 is None else min(pts0, pts)
+                                dts0 = pkt.dts if dts0 is None else min(dts0, pkt.dts)
+                    if pts0 is None or dts0 is None:
+                        raise ValueError(f"No video packets found in {src}")
+                    # Shift PTS and DTS by the same origin so B-frame reorder
+                    # stays valid and the first displayed frame lands at pts_offset.
+                    delay = _rescale_ticks(pts0 - dts0, src_tb, out_tb)
+                    if last_dts is not None:
+                        pts_offset = max(pts_offset, last_dts + 1 + delay)
+                    max_pts_end = pts_offset
+                    with av.open(str(src), mode="r") as inp:
+                        if not inp.streams.video:
+                            raise ValueError(f"No video stream found in {src}")
+                        stream = inp.streams.video[0]
+                        for pkt in inp.demux(stream):
+                            if pkt.dts is None:
+                                continue
+                            pts = pkt.pts if pkt.pts is not None else pkt.dts
+                            dts = pkt.dts
+                            new_pts = _rescale_ticks(pts - pts0, src_tb, out_tb) + pts_offset
+                            new_dts = _rescale_ticks(dts - pts0, src_tb, out_tb) + pts_offset
+                            duration = (
+                                _rescale_ticks(pkt.duration, src_tb, out_tb)
+                                if pkt.duration
+                                else frame_dur
+                            )
+                            if new_dts > new_pts:
+                                raise RuntimeError(
+                                    f"Remux produced DTS {new_dts} > PTS {new_pts} for '{src}'"
+                                )
+                            if last_dts is not None and new_dts <= last_dts:
+                                raise RuntimeError(
+                                    f"Remux produced non-increasing DTS for '{src}': "
+                                    f"{new_dts} <= {last_dts}"
+                                )
+                            pkt.pts = new_pts
+                            pkt.dts = new_dts
+                            pkt.duration = duration
+                            pkt.stream = out_stream
+                            pkt.time_base = out_tb
+                            out.mux(pkt)
+                            last_dts = new_dts
+                            max_pts_end = max(max_pts_end, new_pts + duration)
+                            written += 1
+                    planned_span = probe.frame_count * frame_dur
+                    pts_offset = max(max_pts_end, pts_offset + planned_span)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+
+    expected = sum(episode_frames)
+    if written != expected:
+        dest.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Concatenated video '{dest}' wrote {written} packets, expected {expected}"
+        )
+    out_probe = probe_video(dest, collect_timestamps=True)
+    if out_probe.frame_count != expected:
+        dest.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Concatenated video '{dest}' has {out_probe.frame_count} frames, expected {expected}"
+        )
+    return ConcatVideoResult(
+        dest_path=dest,
+        method="copy",
+        output_codec=canonical_codec_name(out_probe.codec or probes[0].codec),
+        output_pix_fmt=out_probe.pix_fmt or probes[0].pix_fmt,
+        frame_count=out_probe.frame_count,
+        episode_frame_counts=episode_frames,
+        output_probe=out_probe,
+    )
+
+
+def _concat_reencode_videos(
+    sources: list[Path],
+    dest: Path,
+    probes: list[VideoProbeInfo],
+    *,
+    fps: float,
+    vcodec: str,
+    pix_fmt: str,
+    crf: int,
+    preset: str,
+) -> ConcatVideoResult:
+    """Decode every source video and write one continuous re-encoded output."""
+    episode_frames = [p.frame_count for p in probes]
+    if any(count <= 0 for count in episode_frames):
+        raise ValueError(f"Cannot concat videos with empty frame counts: {episode_frames}")
+
+    width = probes[0].width
+    height = probes[0].height
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid video resolution in {sources[0]}: {width}x{height}")
+
+    container, stream, time_base = _open_encoder(
+        dest,
+        width=width,
+        height=height,
+        fps=fps,
+        vcodec=vcodec,
+        pix_fmt=pix_fmt,
+        crf=crf,
+        preset=preset,
+    )
+    ticks_per_frame = 1000
+    written = 0
+    try:
+        for src in sources:
+            with av.open(str(src), mode="r") as in_container:
+                if not in_container.streams.video:
+                    raise ValueError(f"No video stream found in {src}")
+                in_stream = in_container.streams.video[0]
+                for frame in in_container.decode(in_stream):
+                    out_frame = frame.reformat(width=width, height=height, format=pix_fmt)
+                    out_frame.pts = written * ticks_per_frame
+                    out_frame.time_base = time_base
+                    for pkt in stream.encode(out_frame):
+                        container.mux(pkt)
+                    written += 1
+        for pkt in stream.encode():
+            container.mux(pkt)
+    except Exception:
+        container.close()
+        dest.unlink(missing_ok=True)
+        raise
+    else:
+        container.close()
+
+    expected = sum(episode_frames)
+    if written != expected:
+        dest.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Re-encoded concat '{dest}' wrote {written} frames, expected {expected}"
+        )
+    out_probe = probe_video(dest, collect_timestamps=True)
+    if out_probe.frame_count != expected:
+        dest.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Concatenated video '{dest}' has {out_probe.frame_count} frames, expected {expected}"
+        )
+    return ConcatVideoResult(
+        dest_path=dest,
+        method="reencode",
+        output_codec=canonical_codec_name(vcodec),
+        output_pix_fmt=pix_fmt,
+        frame_count=written,
+        episode_frame_counts=episode_frames,
+        output_probe=out_probe,
+    )
+
+
+def _with_warning(result: ConcatVideoResult, warning: str | None) -> ConcatVideoResult:
+    if not warning:
+        return result
+    return ConcatVideoResult(
+        dest_path=result.dest_path,
+        method=result.method,
+        output_codec=result.output_codec,
+        output_pix_fmt=result.output_pix_fmt,
+        frame_count=result.frame_count,
+        episode_frame_counts=result.episode_frame_counts,
+        warning=warning,
+        output_probe=result.output_probe,
+    )
+
+
+def concat_video_files(
+    sources: list[Path],
+    dest: Path,
+    *,
+    mode: VideoSplitMode = VideoSplitMode.AUTO,
+    vcodec: str = "libx264",
+    pix_fmt: str = "yuv420p",
+    crf: int = 23,
+    preset: str = "fast",
+    fps_override: float | None = None,
+    probes: list[VideoProbeInfo] | None = None,
+) -> ConcatVideoResult:
+    """Concatenate per-episode v2.1 MP4 files into one v3.0 shard with PyAV."""
+    if not sources:
+        raise ValueError(f"No source videos provided for concat output '{dest}'")
+
+    probes = probes or [probe_video(src) for src in sources]
+    fps = float(fps_override) if fps_override and fps_override > 0 else (probes[0].avg_fps or 30.0)
+    incompat = _concat_incompatibility(probes)
+    missing_keyframe = next(
+        (src for src, probe in zip(sources, probes, strict=True) if not probe.starts_on_keyframe),
+        None,
+    )
+    remux_ok = incompat is None and missing_keyframe is None
+
+    if mode == VideoSplitMode.COPY:
+        if incompat is not None:
+            raise ValueError(
+                f"Cannot losslessly concat videos into '{dest}': {incompat}"
+            )
+        if missing_keyframe is not None:
+            raise ValueError(
+                f"Cannot losslessly concat videos into '{dest}': "
+                f"'{missing_keyframe}' does not start on a keyframe"
+            )
+        return _concat_remux_videos(sources, dest, probes)
+
+    if mode == VideoSplitMode.AUTO and remux_ok:
+        try:
+            return _concat_remux_videos(sources, dest, probes)
+        except OSError:
+            dest.unlink(missing_ok=True)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            dest.unlink(missing_ok=True)
+            warning = f"auto concat fell back to reencode (remux failed: {exc})"
+            result = _concat_reencode_videos(
+                sources,
+                dest,
+                probes,
+                fps=fps,
+                vcodec=vcodec,
+                pix_fmt=pix_fmt,
+                crf=crf,
+                preset=preset,
+            )
+            return _with_warning(result, warning)
+
+    warning = None
+    if incompat is not None:
+        warning = (
+            f"auto concat fell back to reencode ({incompat})"
+            if mode == VideoSplitMode.AUTO
+            else f"reencode concat with mixed inputs ({incompat})"
+        )
+    elif missing_keyframe is not None and mode == VideoSplitMode.AUTO:
+        warning = (
+            f"auto concat fell back to reencode "
+            f"('{missing_keyframe}' does not start on a keyframe)"
+        )
+    result = _concat_reencode_videos(
+        sources,
+        dest,
+        probes,
+        fps=fps,
+        vcodec=vcodec,
+        pix_fmt=pix_fmt,
+        crf=crf,
+        preset=preset,
+    )
+    return _with_warning(result, warning)

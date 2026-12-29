@@ -1,4 +1,4 @@
-"""End-to-end tests for LeRobot v3.0 -> v2.1 conversion and v2.1/v3.0 inspection."""
+"""End-to-end tests for LeRobot v2.1 <-> v3.0 conversion and v2.1/v3.0 inspection."""
 
 from __future__ import annotations
 
@@ -25,7 +25,16 @@ from dataset_tools.lerobot import (
     inspect_lerobot_batch,
     inspect_lerobot_dataset,
 )
-from dataset_tools.lerobot.video import probe_video
+from dataset_tools.lerobot import convert_v3_to_v2 as convert_v3_mod
+from dataset_tools.lerobot.convert_v3_to_v2 import load_v30_episode_records, load_v30_tasks
+from dataset_tools.lerobot.video import (
+    EpisodeVideoSpec,
+    PacketMeta,
+    _index_packets,
+    _is_remux_safe,
+    _remux_segments_linear,
+    probe_video,
+)
 from dataset_tools.models import Severity
 
 
@@ -566,5 +575,480 @@ def test_inspect_v21_malformed_jsonl_and_bad_template_returns_fail(tmp_path: Pat
     rep2 = inspect_lerobot_dataset(dst)
     assert rep2.overall_status == Severity.FAIL
     assert any(f.code == "EPISODES_FILE_INVALID" for f in rep2.findings)
+
+
+def _v21_from_synthetic_v30(tmp_path: Path, name: str, **kwargs) -> tuple[Path, Path]:
+    src_v3 = _create_synthetic_v30_dataset(tmp_path / f"{name}_v3", **kwargs)
+    dst_v21 = tmp_path / f"{name}_v21"
+    convert_lerobot_dataset(src_v3, dst_v21, ConvertConfig(verify=False))
+    return src_v3, dst_v21
+
+
+def test_roundtrip_v30_to_v21_to_v30(tmp_path: Path) -> None:
+    src_v3, dst_v21 = _v21_from_synthetic_v30(
+        tmp_path,
+        "roundtrip",
+        episode_lengths=[6, 8, 5],
+        video_keys=["observation.images.top"],
+        gop_size=1,
+    )
+    dst_v3 = tmp_path / "roundtrip_back_v3"
+    report = convert_lerobot_dataset(
+        dst_v21, dst_v3, ConvertConfig(to_version="v3.0", verify_all=True)
+    )
+    assert report.overall_status == Severity.PASS
+    assert report.source_version == "v2.1"
+    assert report.target_version == "v3.0"
+    assert report.total_episodes == 3
+    assert report.total_frames == 19
+
+    inspect = inspect_lerobot_dataset(dst_v3, InspectConfig(check_all_episodes=True))
+    assert inspect.overall_status == Severity.PASS
+    assert inspect.codebase_version == "v3.0"
+    assert inspect.total_episodes == 3
+    assert inspect.total_frames == 19
+    assert inspect.total_tasks == 2
+
+    info = json.loads((dst_v3 / "meta" / "info.json").read_text(encoding="utf-8"))
+    assert info["codebase_version"] == "v3.0"
+    assert info["data_path"] == "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
+    assert info["video_path"] == "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"
+    assert info["data_files_size_in_mb"] == 100
+    assert info["video_files_size_in_mb"] == 500
+    assert info["features"]["action"]["fps"] == 10
+
+    tasks = load_v30_tasks(dst_v3)
+    assert tasks == [(0, "pick up cube"), (1, "place cube in bin")]
+    tasks_df = pd.read_parquet(dst_v3 / "meta" / "tasks.parquet")
+    assert list(tasks_df.index) == ["pick up cube", "place cube in bin"]
+    assert list(tasks_df.columns) == ["task_index"]
+    assert int(tasks_df.loc["pick up cube", "task_index"]) == 0
+    assert int(tasks_df.loc["place cube in bin", "task_index"]) == 1
+    records = load_v30_episode_records(dst_v3)
+    assert [r["length"] for r in records] == [6, 8, 5]
+    running = 0
+    fps = 10.0
+    frames_before = 0
+    for rec in records:
+        assert rec["dataset_from_index"] == running
+        running += int(rec["length"])
+        assert rec["dataset_to_index"] == running
+        from_ts = float(rec["videos/observation.images.top/from_timestamp"])
+        to_ts = float(rec["videos/observation.images.top/to_timestamp"])
+        assert from_ts == frames_before / fps
+        assert to_ts == (frames_before + int(rec["length"])) / fps
+        frames_before += int(rec["length"])
+
+    vid = dst_v3 / "videos" / "observation.images.top" / "chunk-000" / "file-000.mp4"
+    assert vid.is_file()
+    assert probe_video(vid).frame_count == 19
+    assert (dst_v3 / "data" / "chunk-000" / "file-000.parquet").is_file()
+    assert (dst_v3 / "meta" / "stats.json").is_file()
+    src_info = json.loads((src_v3 / "meta" / "info.json").read_text(encoding="utf-8"))
+    assert src_info["codebase_version"] == "v3.0"
+
+
+def test_convert_v21_to_v30_explicit_and_auto(tmp_path: Path) -> None:
+    _, dst_v21 = _v21_from_synthetic_v30(
+        tmp_path,
+        "direct",
+        episode_lengths=[5, 5],
+        video_keys=["observation.images.top"],
+    )
+
+    explicit = tmp_path / "direct_explicit_v3"
+    rep_explicit = convert_lerobot_dataset(
+        dst_v21, explicit, ConvertConfig(to_version="v3.0", verify_all=True)
+    )
+    assert rep_explicit.overall_status == Severity.PASS
+    assert rep_explicit.target_version == "v3.0"
+    assert inspect_lerobot_dataset(explicit, InspectConfig(check_all_episodes=True)).overall_status == (
+        Severity.PASS
+    )
+
+    auto_out = tmp_path / "direct_auto_v3"
+    rep_auto = convert_lerobot_dataset(dst_v21, auto_out, ConvertConfig(verify_all=True))
+    assert rep_auto.overall_status == Severity.PASS
+    assert rep_auto.source_version == "v2.1"
+    assert rep_auto.target_version == "v3.0"
+
+
+def test_roundtrip_preserves_frame_counts_and_colors(tmp_path: Path) -> None:
+    lengths = [6, 7, 5]
+    src_v3, dst_v21 = _v21_from_synthetic_v30(
+        tmp_path,
+        "colors",
+        episode_lengths=lengths,
+        video_keys=["observation.images.top"],
+        gop_size=1,
+    )
+    dst_v3 = tmp_path / "colors_back_v3"
+    convert_lerobot_dataset(dst_v21, dst_v3, ConvertConfig(to_version="v3.0", verify_all=True))
+    records = load_v30_episode_records(dst_v3)
+    fps = 10.0
+    for rec, expected_len in zip(records, lengths, strict=True):
+        from_ts = float(rec["videos/observation.images.top/from_timestamp"])
+        to_ts = float(rec["videos/observation.images.top/to_timestamp"])
+        assert abs(round((to_ts - from_ts) * fps) - expected_len) <= 1
+
+    back_v21 = tmp_path / "colors_back_v21"
+    convert_lerobot_dataset(dst_v3, back_v21, ConvertConfig(verify_all=True))
+    expected_dominant_channel = [0, 1, 2]
+    for ep_idx, expected_len in enumerate(lengths):
+        vid = (
+            back_v21
+            / "videos"
+            / "chunk-000"
+            / "observation.images.top"
+            / f"episode_{ep_idx:06d}.mp4"
+        )
+        assert probe_video(vid).frame_count == expected_len
+        mean_rgb = _read_first_frame_mean_rgb(vid)
+        assert mean_rgb[expected_dominant_channel[ep_idx]] > 180
+        orig = (
+            dst_v21
+            / "videos"
+            / "chunk-000"
+            / "observation.images.top"
+            / f"episode_{ep_idx:06d}.mp4"
+        )
+        assert probe_video(orig).frame_count == expected_len
+    assert src_v3.is_dir()
+
+
+def test_cli_convert_v21_to_v30(tmp_path: Path) -> None:
+    _, dst_v21 = _v21_from_synthetic_v30(
+        tmp_path,
+        "cli_v21",
+        episode_lengths=[4, 4, 4],
+        video_keys=["observation.images.top"],
+    )
+    dst_v3 = tmp_path / "cli_v30"
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        ["lerobot", "convert", str(dst_v21), "-o", str(dst_v3), "--to-version", "v3.0", "--strict"],
+    )
+    assert res.exit_code == 0, res.output
+    info = json.loads((dst_v3 / "meta" / "info.json").read_text(encoding="utf-8"))
+    assert info["codebase_version"] == "v3.0"
+    assert (dst_v3 / "meta" / "tasks.parquet").is_file()
+    assert (dst_v3 / "meta" / "episodes" / "chunk-000" / "file-000.parquet").is_file()
+
+
+def test_same_version_conversion_rejected(tmp_path: Path) -> None:
+    src = _create_synthetic_v30_dataset(
+        tmp_path / "same_v3", episode_lengths=[4, 4], video_keys=[]
+    )
+    with pytest.raises(ValueError, match="Same-version"):
+        convert_lerobot_dataset(src, tmp_path / "same_out", ConvertConfig(to_version="v3.0"))
+
+
+def test_v21_to_v30_shard_rollover_keeps_boundary_episode_on_new_file(tmp_path: Path) -> None:
+    """Size-limit rollover must assign the boundary episode to the new shard."""
+    _, dst_v21 = _v21_from_synthetic_v30(
+        tmp_path,
+        "shard",
+        episode_lengths=[6, 8, 5, 7],
+        video_keys=["observation.images.top"],
+        gop_size=1,
+    )
+    def _uncompressed_mb(path: Path) -> float:
+        metadata = pq.read_metadata(path)
+        total = 0
+        for row_group in range(metadata.num_row_groups):
+            group = metadata.row_group(row_group)
+            for column in range(group.num_columns):
+                total += group.column(column).total_uncompressed_size
+        return total / (1024 * 1024)
+
+    data_sizes = [
+        _uncompressed_mb(dst_v21 / "data" / "chunk-000" / f"episode_{i:06d}.parquet")
+        for i in range(4)
+    ]
+    video_sizes = [
+        (
+            dst_v21 / "videos" / "chunk-000" / "observation.images.top" / f"episode_{i:06d}.mp4"
+        ).stat().st_size
+        / (1024 * 1024)
+        for i in range(4)
+    ]
+    data_limit = (data_sizes[0] + data_sizes[1] + data_sizes[2]) * 0.99
+    video_limit = (video_sizes[0] + video_sizes[1] + video_sizes[2]) * 0.99
+    assert data_sizes[0] + data_sizes[1] < data_limit
+    assert video_sizes[0] + video_sizes[1] < video_limit
+
+    info_path = dst_v21 / "meta" / "info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    info["data_files_size_in_mb"] = data_limit
+    info["video_files_size_in_mb"] = video_limit
+    info_path.write_text(json.dumps(info, indent=2), encoding="utf-8")
+
+    dst_v3 = tmp_path / "shard_back_v3"
+    report = convert_lerobot_dataset(
+        dst_v21, dst_v3, ConvertConfig(to_version="v3.0", verify_all=True)
+    )
+    assert report.overall_status == Severity.PASS
+
+    records = load_v30_episode_records(dst_v3)
+    assert [int(rec["data/file_index"]) for rec in records] == [0, 0, 1, 1]
+    assert [int(rec["videos/observation.images.top/file_index"]) for rec in records] == [0, 0, 1, 1]
+    assert float(records[2]["videos/observation.images.top/from_timestamp"]) == 0.0
+
+    table0 = pq.read_table(dst_v3 / "data" / "chunk-000" / "file-000.parquet")
+    table1 = pq.read_table(dst_v3 / "data" / "chunk-000" / "file-001.parquet")
+    assert set(table0.column("episode_index").to_pylist()) == {0, 1}
+    assert set(table1.column("episode_index").to_pylist()) == {2, 3}
+    assert inspect_lerobot_dataset(dst_v3, InspectConfig(check_all_episodes=True)).overall_status == (
+        Severity.PASS
+    )
+
+
+def test_v30_to_v21_aligned_split_closes_writer_per_episode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = _create_synthetic_v30_dataset(
+        tmp_path / "many_eps_v3",
+        episode_lengths=[2] * 40,
+        video_keys=[],
+    )
+    source_table = pq.read_table(src / "data" / "chunk-000" / "file-000.parquet")
+    dst = tmp_path / "many_eps_v21"
+
+    real_writer = pq.ParquetWriter
+    state = {"open": 0, "peak": 0}
+
+    class TrackingWriter:
+        def __init__(self, *args, **kwargs):
+            state["open"] += 1
+            state["peak"] = max(state["peak"], state["open"])
+            self._inner = real_writer(*args, **kwargs)
+            self._closed = False
+
+        def write_batch(self, *args, **kwargs):
+            return self._inner.write_batch(*args, **kwargs)
+
+        def write_table(self, *args, **kwargs):
+            return self._inner.write_table(*args, **kwargs)
+
+        def close(self):
+            if not self._closed:
+                state["open"] -= 1
+                self._closed = True
+            return self._inner.close()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    monkeypatch.setattr(convert_v3_mod.pq, "ParquetWriter", TrackingWriter)
+    report = convert_lerobot_dataset(src, dst, ConvertConfig(to_version="v2.1", verify=False))
+    assert report.overall_status != Severity.FAIL
+    assert state["peak"] <= 1
+    assert state["open"] == 0
+
+    records = load_v30_episode_records(src)
+    for rec in records:
+        ep = int(rec["episode_index"])
+        start = int(rec["dataset_from_index"])
+        stop = int(rec["dataset_to_index"])
+        expected = source_table.slice(start, stop - start)
+        got = pq.read_table(dst / "data" / "chunk-000" / f"episode_{ep:06d}.parquet")
+        assert got.num_rows == 2
+        assert got.column("episode_index").to_pylist() == [ep, ep]
+        assert got.to_pylist() == expected.to_pylist()
+
+
+def test_v30_convert_data_closes_parquet_on_invalid_length(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pq.write_table(pa.table({"row": [0, 1, 2, 3]}), tmp_path / "data.parquet")
+    records = [
+        {
+            "data/chunk_index": 0,
+            "data/file_index": 0,
+            "episode_index": 0,
+            "dataset_from_index": 0,
+            "dataset_to_index": 0,
+        }
+    ]
+    closed = {"n": 0}
+    real_parquet_file = convert_v3_mod.pq.ParquetFile
+
+    class TrackingParquetFile:
+        def __init__(self, path):
+            self._inner = real_parquet_file(path)
+
+        def close(self):
+            closed["n"] += 1
+            return self._inner.close()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(convert_v3_mod.pq, "ParquetFile", TrackingParquetFile)
+    with pytest.raises(ValueError, match="Invalid episode length"):
+        convert_v3_mod._convert_data(tmp_path, tmp_path, records, 1000, "data.parquet")
+    assert closed["n"] == 1
+
+
+def test_v30_overlapping_ranges_without_episode_index_keep_shared_rows(tmp_path: Path) -> None:
+    pq.write_table(pa.table({"row": list(range(6))}), tmp_path / "data.parquet")
+    records = [
+        {
+            "data/chunk_index": 0,
+            "data/file_index": 0,
+            "episode_index": 0,
+            "dataset_from_index": 0,
+            "dataset_to_index": 4,
+        },
+        {
+            "data/chunk_index": 0,
+            "data/file_index": 0,
+            "episode_index": 1,
+            "dataset_from_index": 2,
+            "dataset_to_index": 6,
+        },
+    ]
+    convert_v3_mod._convert_data(tmp_path, tmp_path, records, 1000, "data.parquet")
+    ep0 = pq.read_table(tmp_path / "data" / "chunk-000" / "episode_000000.parquet")
+    ep1 = pq.read_table(tmp_path / "data" / "chunk-000" / "episode_000001.parquet")
+    assert ep0.column("row").to_pylist() == [0, 1, 2, 3]
+    assert ep1.column("row").to_pylist() == [2, 3, 4, 5]
+
+
+def _bframe_packets() -> list[PacketMeta]:
+    # Decode order I, P, B with PTS/DTS reordering inside the first GOP.
+    return [
+        PacketMeta(0, 0, 0, 0.0, 1, True),
+        PacketMeta(1, 2, 1, 0.2, 1, False),
+        PacketMeta(2, 1, 2, 0.1, 1, False),
+        PacketMeta(3, 3, 3, 0.3, 1, True),
+        PacketMeta(4, 5, 4, 0.5, 1, False),
+        PacketMeta(5, 4, 5, 0.4, 1, False),
+    ]
+
+
+def test_is_remux_safe_rejects_bframe_gop_crossing_non_keyframe() -> None:
+    packets = _bframe_packets()
+    spec = EpisodeVideoSpec(0, Path("ep0.mp4"), 0.0, 0.2, expected_length=2)
+    safe, reason = _is_remux_safe(packets, 0, 2, spec, 10.0)
+    assert safe is False
+    assert reason is not None and "B-frame" in reason
+
+
+def test_is_remux_safe_allows_bframe_slice_before_keyframe_or_eof() -> None:
+    packets = _bframe_packets()
+    before_key = EpisodeVideoSpec(0, Path("ep0.mp4"), 0.0, 0.3, expected_length=3)
+    safe, reason = _is_remux_safe(packets, 0, 3, before_key, 10.0)
+    assert safe is True and reason is None
+
+    to_eof = EpisodeVideoSpec(0, Path("ep0.mp4"), 0.0, 0.6, expected_length=6)
+    safe, reason = _is_remux_safe(packets, 0, 6, to_eof, 10.0)
+    assert safe is True and reason is None
+
+
+def _write_bframe_mp4(path: Path, n_frames: int = 12, fps: int = 10) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with av.open(str(path), mode="w") as container:
+        stream = container.add_stream("libx264", rate=fps)
+        stream.codec_context.width = 64
+        stream.codec_context.height = 48
+        stream.codec_context.pix_fmt = "yuv420p"
+        stream.time_base = Fraction(1, fps * 1000)
+        stream.codec_context.options = {
+            "preset": "ultrafast",
+            "crf": "18",
+            "g": "6",
+            "keyint_min": "6",
+            "bf": "2",
+            "sc_threshold": "0",
+        }
+        arr = np.zeros((48, 64, 3), dtype=np.uint8)
+        arr[:, :, 1] = 180
+        for i in range(n_frames):
+            frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            frame.pts = i * 1000
+            frame.time_base = stream.time_base
+            for pkt in stream.encode(frame):
+                container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+
+
+def _demux_pts_dts(path: Path) -> tuple[list[int], list[int]]:
+    pts_vals: list[int] = []
+    dts_vals: list[int] = []
+    with av.open(str(path), mode="r") as container:
+        for pkt in container.demux(video=0):
+            if pkt.dts is None:
+                continue
+            dts_vals.append(int(pkt.dts))
+            pts_vals.append(int(pkt.pts if pkt.pts is not None else pkt.dts))
+    return pts_vals, dts_vals
+
+
+def test_remux_bframe_slice_keeps_pts_ahead_of_strictly_increasing_dts(tmp_path: Path) -> None:
+    src = tmp_path / "bframes.mp4"
+    _write_bframe_mp4(src)
+    packets, _fps, _tb, codec, pix_fmt, _w, _h = _index_packets(src)
+    assert any(pkt.pts != pkt.dts for pkt in packets)
+
+    start_idx = next(i for i, pkt in enumerate(packets) if pkt.is_keyframe and i > 0)
+    end_idx = next(
+        (i for i, pkt in enumerate(packets) if i > start_idx and pkt.is_keyframe),
+        len(packets),
+    )
+    assert any(pkt.pts != pkt.dts for pkt in packets[start_idx:end_idx])
+
+    dest = tmp_path / "split.mp4"
+    spec = EpisodeVideoSpec(
+        0,
+        dest,
+        packets[start_idx].pts_s,
+        packets[end_idx - 1].pts_s + 0.1,
+        expected_length=end_idx - start_idx,
+    )
+    results = _remux_segments_linear(src, [(spec, start_idx, end_idx, None)], codec, pix_fmt)
+    assert results[0].method == "copy"
+    assert results[0].frame_count == end_idx - start_idx
+
+    pts_vals, dts_vals = _demux_pts_dts(dest)
+    assert pts_vals and dts_vals
+    assert all(pts >= dts for pts, dts in zip(pts_vals, dts_vals, strict=True))
+    assert all(dts_vals[i] < dts_vals[i + 1] for i in range(len(dts_vals) - 1))
+
+
+def test_empty_v30_episodes_and_tasks_are_rejected(tmp_path: Path) -> None:
+    src = _create_synthetic_v30_dataset(tmp_path / "empty_v30", episode_lengths=[4], video_keys=[])
+    ep_path = next((src / "meta" / "episodes").glob("chunk-*/file-*.parquet"))
+    pq.write_table(pq.read_table(ep_path).slice(0, 0), ep_path)
+    info = json.loads((src / "meta" / "info.json").read_text(encoding="utf-8"))
+    info["total_episodes"] = 0
+    info["total_frames"] = 0
+    (src / "meta" / "info.json").write_text(json.dumps(info), encoding="utf-8")
+    dst = tmp_path / "empty_v30_out"
+    with pytest.raises(ValueError, match="episode metadata is empty"):
+        convert_lerobot_dataset(src, dst, ConvertConfig(to_version="v2.1", verify=False))
+    assert not dst.exists()
+    assert list(tmp_path.glob(".empty_v30_out_*")) == []
+
+    src_tasks = _create_synthetic_v30_dataset(
+        tmp_path / "empty_v30_tasks", episode_lengths=[4], video_keys=[]
+    )
+    tasks_path = src_tasks / "meta" / "tasks.parquet"
+    pq.write_table(pq.read_table(tasks_path).slice(0, 0), tasks_path)
+    info = json.loads((src_tasks / "meta" / "info.json").read_text(encoding="utf-8"))
+    info["total_tasks"] = 0
+    (src_tasks / "meta" / "info.json").write_text(json.dumps(info), encoding="utf-8")
+    dst_tasks = tmp_path / "empty_v30_tasks_out"
+    with pytest.raises(ValueError, match="tasks parquet is empty"):
+        convert_lerobot_dataset(
+            src_tasks, dst_tasks, ConvertConfig(to_version="v2.1", verify=False)
+        )
+    assert not dst_tasks.exists()
+    assert list(tmp_path.glob(".empty_v30_tasks_out_*")) == []
 
 

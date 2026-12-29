@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `dtools inspect` | 第一阶段 · 基础检测 | 秒级扫描任意文件/目录，仅读文件头与少量抽样，分类列举全部原始数据信息与参数，识别形态并推荐下一步命令 |
 | `dtools audit` | 第二阶段 · 专项分析 | 双目视觉数据集 5 维体检（清单、标定/基线、视频/黑边、时间戳同步、原图 vs 校正图交互式 HTML 报告） |
-| `dtools lerobot convert` | 第二阶段 · 专项转换 | LeRobot 格式转换（支持标准 **v3.0 → v2.1**，内置 PyAV 智能视频切分，非破坏性输出与批量转换） |
+| `dtools lerobot convert` | 第二阶段 · 专项转换 | LeRobot 格式转换（支持标准 **v2.1 ↔ v3.0**，内置 PyAV 智能视频切分/拼接，非破坏性输出与批量转换） |
 | `dtools lerobot inspect` | 第二阶段 · 专项分析 | LeRobot **v2.1 / v3.0** 统一体检与校验（默认抽检首/中/尾 3 条，`--all` 支持全量校验） |
 | `dtools version` | 工具信息 | 查看当前工具版本 |
 
@@ -147,17 +147,27 @@ print(report.overall_status, report.calibration.baseline_m)
 
 ### 核心特性
 
-1. **标准 LeRobot v3.0 → v2.1 转换**（`dtools lerobot convert`）：
-   - **非破坏性 & 原子落盘**：默认输出至同级 `<name>_v2.1`（或 `-o` 指定目录），先写入临时目录完成后再原子移动，不修改源目录；拒绝目标目录与源目录相同或相互嵌套；目标已存在时需显式传 `--overwrite`。
-   - **智能视频切分（`--video-mode auto`）**：基于 PyAV 扫描包头，判断每个 episode 起点是否命中关键帧且帧数对齐——命中则走**无损包级流拷贝**（支持 AV1 `opaque=True` 零重编、秒级完成），未命中（如大 GOP）则自动回退为**帧精确重编码**（默认 `libx264` + `yuv420p`，可通过 `--vcodec` 指定如 `libsvtav1` 并同步更新 `info.json` 编码字段），避免 `ffmpeg -c copy` 提前起播与帧错位问题。
-   - **完整结构映射**：
+1. **标准 LeRobot v2.1 ↔ v3.0 双向转换**（`dtools lerobot convert`）：
+   - **版本选择**：`--from-version` 默认 `auto`（读取 `meta/info.json`）；`--to-version` 默认 `auto`（v3.0 → v2.1，v2.1 → v3.0）。同版本转换会直接报错。
+   - **非破坏性 & 原子落盘**：默认输出至同级 `<name>_<to_version>`（如 `<name>_v2.1` / `<name>_v3.0`，或 `-o` 指定目录），先写入临时目录完成后再原子移动，不修改源目录；拒绝目标目录与源目录相同或相互嵌套；目标已存在时需显式传 `--overwrite`。
+   - **智能视频处理（`--video-mode auto`）**：
+     - **v3.0 → v2.1**：基于 PyAV 扫描包头，判断每个 episode 起点是否命中关键帧且帧数对齐——命中则走**无损包级流拷贝**（支持 AV1 `opaque=True` 零重编、秒级完成），未命中（如大 GOP）则自动回退为**帧精确重编码**（默认 `libx264` + `yuv420p`，可通过 `--vcodec` 指定如 `libsvtav1` 并同步更新 `info.json` 编码字段），避免 `ffmpeg -c copy` 提前起播与帧错位问题。
+     - **v2.1 → v3.0**：将同一分片内的 episode 视频用 PyAV 拼接；编码、像素格式、分辨率与帧率一致且各段起始为关键帧时走**无损包级拼接**并重写连续 PTS/DTS（`time_base` 不同时先 rescale 再 copy），否则回退为**整段重编码**。`--video-mode copy` 在不兼容时直接失败，不会静默丢帧。
+   - **v3.0 → v2.1 结构映射**：
      - `meta/info.json`：`codebase_version` 更新为 `"v2.1"`，还原 `data_path` / `video_path` 模板，移除 v3.0 专属字段并重算 `total_chunks` / `total_videos`。
      - `meta/tasks.parquet` → `meta/tasks.jsonl`
      - `meta/episodes/chunk-*/file-*.parquet` → `meta/episodes.jsonl` + `meta/episodes_stats.jsonl`（严格按 NVIDIA 方式解包 `stats/*`；若缺失则写空并 `WARN`，`--strict` 下直接失败）。
      - `data/chunk-*/file-*.parquet` → `data/chunk-{chunk:03d}/episode_{ep:06d}.parquet`
      - `videos/{video_key}/chunk-*/file-*.mp4` → `videos/chunk-{chunk:03d}/{video_key}/episode_{ep:06d}.mp4`（支持 `--workers` 并行切分）。
-     - 保留 `meta/stats.json` 与 `images/` 等附属文件。
-   - **转换后自动校验**：默认转换完成后自动调用 `inspect` 抽检 3 条（首/中/尾）验证结果，可传 `--all` 全量校验或 `--no-verify` 跳过。
+     - 保留 `meta/stats.json`、`images/` 以及数据集根目录的 `README.md`、`.gitattributes` 等附属文件。
+   - **v2.1 → v3.0 结构映射**：
+     - `meta/info.json`：`codebase_version` 更新为 `"v3.0"`，写入 v3 `data_path` / `video_path` 模板，以及 `data_files_size_in_mb` / `video_files_size_in_mb`（默认 100 / 500）。
+     - `meta/tasks.jsonl` → `meta/tasks.parquet`（pandas index 为任务文本，数据列仅为 `task_index`；读取端同时兼容旧的 `task` 列）。
+     - `meta/episodes.jsonl` + `meta/episodes_stats.jsonl` → `meta/episodes/chunk-000/file-000.parquet`（全部 episode 元数据写入单文件，`meta/episodes/chunk_index` 与 `file_index` 固定为 0；含全局 `dataset_from_index` / `dataset_to_index`、分片索引、按文件内帧数计算的视频时间戳，以及展平的 `stats/*`；缺失 stats 时 `WARN`，`--strict` 下直接失败）。
+     - 按 episode 顺序拼接 parquet 为 `data/chunk-*/file-*.parquet`；超过大小上限时滚动新文件。
+     - 按 episode 顺序拼接视频为 `videos/{video_key}/chunk-*/file-*.mp4`（支持 `--workers` 并行处理独立分片）。
+     - 根据 `episodes_stats.jsonl` 按 count 加权聚合生成 `meta/stats.json`，不直接复制可能过期的全局统计；并保留 `images/` 以及数据集根目录附属文件。
+   - **转换后自动校验**：默认转换完成后自动调用 `inspect` 抽检 3 条（首/中/尾）验证结果，可传 `--all` 全量校验或 `--no-verify` 跳过。校验 `FAIL` 时不发布输出，报告标记未发布，CLI 默认返回退出码 1。
 2. **v2.1 / v3.0 统一校验**（`dtools lerobot inspect`）：
    - **全量快检**：自动识别 `v2.1` / `v3.0`，全量校验 `meta/info.json`、任务索引、episode 连续性与 `total_frames` 对齐、stats 覆盖率以及所有数据/视频文件存在性。
    - **深度内容抽检**：对 parquet 行数/必需列/时间戳单调性、视频可解码性/分辨率/编码/精确帧数，默认**抽检首/中/尾 3 条 episode**（批量模式默认抽检 **3 个数据集**），可传 `--sample-episodes N` / `--sample-datasets N` 自定义数量，或传 `--all` 执行全量检查。
@@ -165,14 +175,16 @@ print(report.overall_status, report.calibration.baseline_m)
 ### 常用命令
 
 ```bash
-# 单数据集 v3.0 -> v2.1 转换（默认输出到同级 <name>_v2.1，auto 智能切分 + 抽检 3 条验证）
+# 单数据集转换（默认 auto：v3.0 → v2.1 或 v2.1 → v3.0；输出到同级 <name>_<to_version>）
 dtools lerobot convert /path/to/dataset_v3
+dtools lerobot convert /path/to/dataset_v21
 
-# 指定输出目录、并行线程、全量校验，或强制帧精确重编码为 H.264
+# 指定输出目录、目标版本、并行线程、全量校验，或强制帧精确重编码为 H.264
 dtools lerobot convert /path/to/dataset_v3 -o /path/to/dataset_v21 --workers 4 --all --strict
+dtools lerobot convert /path/to/dataset_v21 -o /path/to/dataset_v3 --to-version v3.0 --strict
 dtools lerobot convert /path/to/dataset_v3 -o /path/to/dataset_v21_h264 --video-mode reencode --vcodec libx264
 
-# 批量转换父目录下的全部 LeRobot v3.0 数据集
+# 批量转换父目录下的全部 LeRobot v2.1 / v3.0 数据集
 dtools lerobot convert /path/to/datasets_parent --batch -o /path/to/output_root
 
 # 体检 v2.1 / v3.0 数据集（默认抽检 3 条；加 --all 全量校验；支持导出 JSON 报告）
@@ -188,9 +200,10 @@ dtools lerobot inspect /path/to/datasets_parent --batch --all -o batch_inspect.j
 
 | 命令 | 参数 | 说明 |
 | --- | --- | --- |
-| `lerobot convert` | `--video-mode auto\|copy\|reencode` | 视频切分模式，默认 `auto`（关键帧对齐无损拷贝，否则帧精确重编码） |
+| `lerobot convert` | `--from-version auto\|v2.1\|v3.0` / `--to-version auto\|v2.1\|v3.0` | 源/目标版本；`--to-version` 默认 `auto`（按源版本选择另一侧） |
+| `lerobot convert` | `--video-mode auto\|copy\|reencode` | 视频模式，默认 `auto`（可无损则拷贝/拼接，否则帧精确重编码） |
 | `lerobot convert` | `--vcodec` / `--workers` | 重编码编码器（默认 `libx264`）/ 视频并行线程数（默认 `min(4, CPU核数)`） |
-| `lerobot convert` | `--overwrite` / `--strict` | 允许覆盖已存在输出目录 / 缺失 `stats/*` 或校验 `FAIL` 时返回非零退出码 |
+| `lerobot convert` | `--overwrite` / `--strict` | 允许覆盖已存在输出目录 / 缺失 `stats/*` 时直接失败；校验 `FAIL` 默认返回退出码 1 |
 | `lerobot convert` | `--verify` / `--no-verify` / `--sample-episodes` / `--all` | 控制转换后自动校验（默认抽检 3 条，`--all` 全量校验） |
 | `lerobot inspect` | `--sample-episodes` / `--sample-datasets` / `--all` | 深度校验抽检条数（默认均 3 条）或开启全量校验 |
 | `lerobot inspect` | `-b, --batch` / `-o, --output` / `--strict` | 批量扫描 / 导出结构化 JSON 报告 / `FAIL` 时返回退出码 1 |
@@ -206,13 +219,20 @@ from dataset_tools import (
 )
 from dataset_tools.lerobot import ConvertConfig, InspectConfig, VideoSplitMode
 
-# 转换 v3.0 -> v2.1
+# 转换 v3.0 -> v2.1 或 v2.1 -> v3.0（默认 to_version=auto）
 conv_report = convert_lerobot_dataset(
     "/path/to/dataset_v3",
     "/path/to/dataset_v21",
     config=ConvertConfig(video_mode=VideoSplitMode.AUTO, verify_all=False),
 )
 print(conv_report.overall_status, conv_report.total_episodes, conv_report.elapsed_s)
+
+conv_report_v3 = convert_lerobot_dataset(
+    "/path/to/dataset_v21",
+    "/path/to/dataset_v3",
+    config=ConvertConfig(to_version="v3.0"),
+)
+print(conv_report_v3.target_version, conv_report_v3.overall_status)
 
 # 校验 v2.1 / v3.0（默认抽检 3 条；check_all_episodes=True 执行全量检查）
 insp_report = inspect_lerobot_dataset(

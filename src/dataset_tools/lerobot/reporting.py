@@ -149,7 +149,8 @@ def render_convert_report(report: ConvertReport, console: Console | None = None)
             f"[cyan]{report.source_version} -> {report.target_version}[/cyan]  |  "
             f"状态: {_badge(report.overall_status)}  |  耗时: {report.elapsed_s:.2f}s\n"
             f"源目录: {report.source_path}\n"
-            f"输出目录: {report.output_path}\n"
+            f"输出目录: {report.output_path or '(未发布)'}\n"
+            f"发布状态: {'已发布' if report.published else '未发布'}\n"
             f"Episodes: {report.total_episodes}  |  Frames: {report.total_frames}  |  "
             f"Tasks: {report.total_tasks}  |  视频模式: {report.video_mode}",
             title="LeRobot Format Conversion",
@@ -205,7 +206,7 @@ def render_batch_convert_report(
     con.print(
         Panel(
             f"批量转换源目录: [bold]{batch.root_path}[/bold]\n"
-            f"输出根目录: {batch.output_root or '(各数据集同级 <name>_v2.1)'}\n"
+            f"输出根目录: {batch.output_root or '(各数据集同级 <name>_<to_version>)'}\n"
             f"数据集总数: {batch.total_datasets}  |  "
             f"[green]PASS: {batch.pass_count}[/green]  "
             f"[yellow]WARN: {batch.warn_count}[/yellow]  "

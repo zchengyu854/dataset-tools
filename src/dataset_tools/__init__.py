@@ -8,6 +8,7 @@ from dataset_tools.inspect import (
 from dataset_tools.lerobot import (
     convert_lerobot_batch,
     convert_lerobot_dataset,
+    convert_v21_to_v30,
     convert_v30_to_v21,
     inspect_lerobot_batch,
     inspect_lerobot_dataset,
@@ -21,6 +22,7 @@ __all__ = [
     "audit_dataset",
     "convert_lerobot_batch",
     "convert_lerobot_dataset",
+    "convert_v21_to_v30",
     "convert_v30_to_v21",
     "inspect_lerobot_batch",
     "inspect_lerobot_dataset",

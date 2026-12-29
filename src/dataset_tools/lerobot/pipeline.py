@@ -7,6 +7,8 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
+from dataset_tools.lerobot.convert_io import assert_batch_path_plan, resolve_path
+from dataset_tools.lerobot.convert_v2_to_v3 import convert_v21_to_v30
 from dataset_tools.lerobot.convert_v3_to_v2 import convert_v30_to_v21, load_info
 from dataset_tools.lerobot.schema import (
     LEROBOT_V21,
@@ -25,10 +27,48 @@ from dataset_tools.models import Severity
 
 ConverterFn = Callable[[str | Path, str | Path | None, ConvertConfig | None], ConvertReport]
 
-# Registry keyed by (source_version, target_version) — ready for future v2.1 -> v3.0 extension.
+# Registry keyed by (source_version, target_version).
 CONVERTER_REGISTRY: dict[tuple[str, str], ConverterFn] = {
     (LEROBOT_V30, LEROBOT_V21): convert_v30_to_v21,
+    (LEROBOT_V21, LEROBOT_V30): convert_v21_to_v30,
 }
+
+_AUTO_TARGET_VERSION = {
+    LEROBOT_V30: LEROBOT_V21,
+    LEROBOT_V21: LEROBOT_V30,
+}
+
+
+def resolve_conversion_versions(
+    detected_version: str,
+    config: ConvertConfig,
+    *,
+    dataset_path: str | Path | None = None,
+) -> tuple[str, str]:
+    """Resolve `(from_version, to_version)` including `auto` defaults."""
+    from_ver = detected_version if config.from_version == "auto" else config.from_version
+    if from_ver != detected_version:
+        location = f" at '{dataset_path}'" if dataset_path is not None else ""
+        raise ValueError(
+            f"Requested --from-version={from_ver}, but dataset{location} "
+            f"has codebase_version='{detected_version}'"
+        )
+
+    if config.to_version == "auto":
+        to_ver = _AUTO_TARGET_VERSION.get(from_ver)
+        if to_ver is None:
+            raise ValueError(
+                f"Cannot auto-select target version for codebase_version='{from_ver}' "
+                f"(supported: {LEROBOT_V21}, {LEROBOT_V30})"
+            )
+    else:
+        to_ver = config.to_version
+
+    if from_ver == to_ver:
+        raise ValueError(
+            f"Same-version conversion is unsupported: {from_ver} -> {to_ver}"
+        )
+    return from_ver, to_ver
 
 
 def discover_lerobot_datasets(parent_dir: str | Path) -> list[Path]:
@@ -70,23 +110,19 @@ def convert_lerobot_dataset(
     info = load_info(src)
     detected_version = str(info.get("codebase_version", "unknown"))
 
-    from_ver = detected_version if cfg.from_version == "auto" else cfg.from_version
-    if from_ver != detected_version:
-        raise ValueError(
-            f"Requested --from-version={from_ver}, but dataset at '{src}' "
-            f"has codebase_version='{detected_version}'"
-        )
+    from_ver, to_ver = resolve_conversion_versions(detected_version, cfg, dataset_path=src)
 
-    key = (from_ver, cfg.to_version)
+    key = (from_ver, to_ver)
     converter = CONVERTER_REGISTRY.get(key)
     if converter is None:
         supported = ", ".join(f"{s} -> {t}" for s, t in sorted(CONVERTER_REGISTRY))
         raise ValueError(
-            f"Unsupported LeRobot conversion path: {from_ver} -> {cfg.to_version} "
+            f"Unsupported LeRobot conversion path: {from_ver} -> {to_ver} "
             f"(supported: {supported})"
         )
 
-    return converter(src, output_dir, cfg)
+    resolved_cfg = cfg if cfg.to_version == to_ver else cfg.model_copy(update={"to_version": to_ver})
+    return converter(src, output_dir, resolved_cfg)
 
 
 def convert_lerobot_batch(
@@ -100,6 +136,23 @@ def convert_lerobot_batch(
     datasets = discover_lerobot_datasets(root)
 
     out_base = Path(output_root).resolve() if output_root is not None else None
+    planned: list[tuple[Path, Path]] = []
+    for ds_dir in datasets:
+        src = resolve_path(ds_dir)
+        if out_base is not None:
+            rel = src.relative_to(root) if src != root else Path(src.name)
+            target_dir = resolve_path(out_base / rel)
+        else:
+            try:
+                info = load_info(src)
+                detected_version = str(info.get("codebase_version", "unknown"))
+                _, resolved_to = resolve_conversion_versions(detected_version, cfg)
+            except Exception:  # noqa: BLE001
+                resolved_to = cfg.to_version if cfg.to_version != "auto" else "converted"
+            target_dir = resolve_path(src.parent / f"{src.name}_{resolved_to}")
+        planned.append((src, target_dir))
+
+    assert_batch_path_plan(planned)
     if out_base is not None:
         out_base.mkdir(parents=True, exist_ok=True)
 
@@ -107,13 +160,7 @@ def convert_lerobot_batch(
     reports: list[ConvertReport] = []
     pass_c = warn_c = fail_c = 0
 
-    for ds_dir in datasets:
-        if out_base is not None:
-            rel = ds_dir.relative_to(root) if ds_dir != root else Path(ds_dir.name)
-            target_dir = out_base / rel
-        else:
-            target_dir = ds_dir.parent / f"{ds_dir.name}_{cfg.to_version}"
-
+    for ds_dir, target_dir in planned:
         try:
             rep = convert_lerobot_dataset(ds_dir, output_dir=target_dir, config=cfg)
             reports.append(rep)

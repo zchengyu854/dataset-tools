@@ -232,7 +232,14 @@ def classify_dataset_shape(
         if lr is not None:
             ver = lr.codebase_version
             ev = [f"检测到 meta/info.json (codebase_version={ver})", *([f"共声明 {len(lr.features)} 个特征字段"] if lr.features else []), *notes]
-            cmds = [f"dtools lerobot inspect {qpath}", *([f"dtools lerobot convert {qpath}"] if ver == "v3.0" else [])]
+            cmds = [
+                f"dtools lerobot inspect {qpath}",
+                *(
+                    [f"dtools lerobot convert {qpath}"]
+                    if ver in {"v2.1", "v3.0"}
+                    else []
+                ),
+            ]
             return DatasetShapeHint(dataset_type=f"LeRobot {ver} 数据集", tags=["lerobot", ver, *tags], evidence=ev, suggested_commands=cmds, lerobot_summary=lr)
 
     # 2. Nested LeRobot parent directory
@@ -244,7 +251,14 @@ def classify_dataset_shape(
     ]
     if nested_vers:
         versions = sorted(set(nested_vers))
-        cmds = [f"dtools lerobot inspect {qpath} --batch", *([f"dtools lerobot convert {qpath} --batch"] if "v3.0" in versions else [])]
+        cmds = [
+            f"dtools lerobot inspect {qpath} --batch",
+            *(
+                [f"dtools lerobot convert {qpath} --batch"]
+                if any(v in {"v2.1", "v3.0"} for v in versions)
+                else []
+            ),
+        ]
         return DatasetShapeHint(
             dataset_type=f"LeRobot 多数据集父目录 ({len(nested_vers)} 个)",
             tags=["lerobot", "batch", *tags],

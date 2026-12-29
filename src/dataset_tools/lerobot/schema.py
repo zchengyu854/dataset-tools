@@ -17,6 +17,8 @@ from dataset_tools.models import Finding, Severity
 LEROBOT_V21 = "v2.1"
 LEROBOT_V30 = "v3.0"
 DEFAULT_CHUNK_SIZE = 1000
+DEFAULT_DATA_FILES_SIZE_IN_MB = 100
+DEFAULT_VIDEO_FILES_SIZE_IN_MB = 500
 
 V30_INFO_PATH = "meta/info.json"
 V30_TASKS_PATH = "meta/tasks.parquet"
@@ -52,8 +54,8 @@ class VideoSplitMode(str, Enum):
 class ConvertConfig(BaseModel):
     """Runtime configuration for LeRobot format conversion."""
 
-    from_version: Literal["auto", "v3.0"] = "auto"
-    to_version: Literal["v2.1"] = "v2.1"
+    from_version: Literal["auto", "v2.1", "v3.0"] = "auto"
+    to_version: Literal["auto", "v2.1", "v3.0"] = "auto"
     video_mode: VideoSplitMode = VideoSplitMode.AUTO
     vcodec: str = "libx264"
     pix_fmt: str = "yuv420p"
@@ -170,6 +172,7 @@ class ConvertReport(BaseModel):
     video_stats: list[VideoConversionStats] = Field(default_factory=list)
     findings: list[Finding] = Field(default_factory=list)
     verification: LeRobotInspectReport | None = None
+    published: bool = True
 
 
 class BatchConvertRow(BaseModel):
@@ -278,3 +281,15 @@ def unflatten_dict(flat: dict[str, Any], sep: str = "/") -> dict[str, Any]:
             cursor = cursor[part]
         cursor[parts[-1]] = val
     return nested
+
+
+def flatten_dict(nested: dict[str, Any], parent_key: str = "", sep: str = "/") -> dict[str, Any]:
+    """Flatten a nested dict into slash-separated keys (inverse of `unflatten_dict`)."""
+    items: dict[str, Any] = {}
+    for key, value in nested.items():
+        flat_key = f"{parent_key}{sep}{key}" if parent_key else str(key)
+        if isinstance(value, dict):
+            items.update(flatten_dict(value, flat_key, sep=sep))
+        else:
+            items[flat_key] = value
+    return items

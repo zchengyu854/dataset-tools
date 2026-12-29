@@ -5,13 +5,10 @@ from __future__ import annotations
 import json
 import math
 import os
-import shutil
-import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +18,16 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from dataset_tools.lerobot.convert_io import (
+    assert_non_destructive_paths,
+    build_convert_report,
+    cleanup_dir,
+    copy_dataset_ancillary,
+    default_output_dir,
+    make_staging_dir,
+    resolve_path,
+    verify_and_publish,
+)
 from dataset_tools.lerobot.schema import (
     DEFAULT_CHUNK_SIZE,
     LEROBOT_V21,
@@ -29,21 +36,17 @@ from dataset_tools.lerobot.schema import (
     V21_EPISODES_PATH,
     V21_EPISODES_STATS_PATH,
     V21_INFO_PATH,
-    V21_STATS_PATH,
     V21_TASKS_PATH,
     V21_VIDEO_PATH_TEMPLATE,
     V30_DATA_PATH_TEMPLATE,
     V30_EPISODES_DIR,
     V30_INFO_PATH,
-    V30_STATS_PATH,
     V30_TASKS_PATH,
     V30_VIDEO_PATH_TEMPLATE,
     VALID_VIDEO_EXTENSIONS,
     ConvertConfig,
     ConvertReport,
     VideoConversionStats,
-    VideoSplitMode,
-    compute_overall_status,
     to_serializable,
     unflatten_dict,
     validate_path_within_root,
@@ -54,7 +57,7 @@ from dataset_tools.lerobot.video import (
     SegmentSplitResult,
     split_video_file,
 )
-from dataset_tools.models import Finding, Findings, Severity
+from dataset_tools.models import Finding, Findings
 
 
 def load_info(root: Path) -> dict[str, Any]:
@@ -122,6 +125,8 @@ def load_v30_tasks(root: Path) -> list[tuple[int, str]]:
 
 def _convert_tasks(root: Path, new_root: Path) -> int:
     tasks = load_v30_tasks(root)
+    if not tasks:
+        raise ValueError(f"v3.0 tasks parquet is empty: {root / V30_TASKS_PATH}")
     out_path = new_root / V21_TASKS_PATH
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with jsonlines.open(out_path, mode="w") as writer:
@@ -157,71 +162,147 @@ def _convert_data(
         if not source_path.is_file():
             raise FileNotFoundError(f"Expected source parquet file not found: {source_path}")
 
-        table = pq.read_table(source_path)
-        records_sorted = sorted(records, key=lambda rec: int(rec["dataset_from_index"]))
-        file_offset = int(records_sorted[0]["dataset_from_index"])
-        rows_by_episode = None
-        has_ep_col = "episode_index" in table.column_names
-
-        for rec in records_sorted:
-            episode_index = int(rec["episode_index"])
-            start = int(rec["dataset_from_index"]) - file_offset
-            stop = int(rec["dataset_to_index"]) - file_offset
-            length = stop - start
-
-            if length <= 0:
-                raise ValueError(
-                    f"Invalid episode length computed during data conversion: "
-                    f"episode_index={episode_index}, length={length}"
-                )
-
-            # Fast zero-copy slice when indices align; verify episode_index if column exists
-            use_slice = 0 <= start and stop <= table.num_rows
-            episode_table = table.slice(start, length) if use_slice else None
-
-            if episode_table is not None and has_ep_col:
-                ep_vals = episode_table.column("episode_index")
-                mismatch = pc.any(pc.not_equal(ep_vals, episode_index)).as_py()
-                if mismatch:
-                    episode_table = None
-
-            if episode_table is None:
-                if not has_ep_col:
-                    raise ValueError(
-                        f"Data slice out of bounds for episode {episode_index} "
-                        f"([{start}, {stop}) vs {table.num_rows} rows) and no episode_index column"
-                    )
-                # Build only for misaligned files. Preserve input order within each episode.
-                if rows_by_episode is None:
-                    index = pa.table({"id": table["episode_index"], "row": np.arange(table.num_rows)})
-                    groups = index.group_by("id", use_threads=False).aggregate([("row", "list")])
-                    rows_by_episode = {
-                        key.as_py(): rows.values
-                        for key, rows in zip(groups["id"], groups["row_list"], strict=True)
-                    }
-                rows = rows_by_episode.get(episode_index)
-                episode_table = table.take(rows) if rows is not None else table.slice(0, 0)
-                if episode_table.num_rows != length:
-                    findings.warn(
-                        "data", "DATA_SLICE_FALLBACK_LENGTH_MISMATCH",
-                        f"Episode {episode_index}: 按 episode_index 过滤得到 "
-                        f"{episode_table.num_rows} 行，与元信息 length={length} 不一致",
-                    )
-                else:
-                    findings.warn(
-                        "data", "DATA_SLICE_FALLBACK_FILTER",
-                        f"Episode {episode_index}: dataset_from/to_index 在源 parquet "
-                        "中存在偏移，已自动回退为按 episode_index 精确过滤",
-                    )
-
-            dest_chunk = episode_index // chunks_size
-            dest_path = new_root / V21_DATA_PATH_TEMPLATE.format(
-                episode_chunk=dest_chunk,
-                episode_index=episode_index,
+        parquet_file = pq.ParquetFile(source_path)
+        try:
+            records_sorted = sorted(records, key=lambda rec: int(rec["dataset_from_index"]))
+            file_offset = int(records_sorted[0]["dataset_from_index"])
+            num_rows = parquet_file.metadata.num_rows if parquet_file.metadata is not None else 0
+            has_ep_col = "episode_index" in parquet_file.schema_arrow.names
+            slices: list[tuple[int, int, int, Path]] = []
+            aligned = True
+            episode_index_col = (
+                pq.read_table(source_path, columns=["episode_index"]).column("episode_index")
+                if has_ep_col
+                else None
             )
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            pq.write_table(episode_table, dest_path)
-            total_frames += episode_table.num_rows
+
+            prev_stop = 0
+            for rec in records_sorted:
+                episode_index = int(rec["episode_index"])
+                start = int(rec["dataset_from_index"]) - file_offset
+                stop = int(rec["dataset_to_index"]) - file_offset
+                length = stop - start
+                if length <= 0:
+                    raise ValueError(
+                        f"Invalid episode length computed during data conversion: "
+                        f"episode_index={episode_index}, length={length}"
+                    )
+                dest_chunk = episode_index // chunks_size
+                dest_path = new_root / V21_DATA_PATH_TEMPLATE.format(
+                    episode_chunk=dest_chunk,
+                    episode_index=episode_index,
+                )
+                use_slice = 0 <= start and start >= prev_stop and stop <= num_rows
+                if use_slice and episode_index_col is not None:
+                    mismatch = pc.any(
+                        pc.not_equal(episode_index_col.slice(start, length), episode_index)
+                    ).as_py()
+                    if mismatch:
+                        use_slice = False
+                if not use_slice:
+                    aligned = False
+                    break
+                slices.append((episode_index, start, stop, dest_path))
+                prev_stop = stop
+
+            if aligned:
+                cursor = 0
+                writer: pq.ParquetWriter | None = None
+                try:
+                    row = 0
+                    schema = parquet_file.schema_arrow
+                    for batch in parquet_file.iter_batches():
+                        batch_stop = row + batch.num_rows
+                        while cursor < len(slices):
+                            _episode_index, start, stop, dest_path = slices[cursor]
+                            if stop <= row:
+                                if writer is not None:
+                                    writer.close()
+                                    writer = None
+                                cursor += 1
+                                continue
+                            if start >= batch_stop:
+                                break
+                            overlap_start = max(start, row)
+                            overlap_stop = min(stop, batch_stop)
+                            if overlap_start < overlap_stop:
+                                if writer is None:
+                                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                                    writer = pq.ParquetWriter(dest_path, schema)
+                                writer.write_batch(
+                                    batch.slice(overlap_start - row, overlap_stop - overlap_start)
+                                )
+                            if stop <= batch_stop:
+                                if writer is not None:
+                                    writer.close()
+                                    writer = None
+                                cursor += 1
+                                continue
+                            break
+                        row = batch_stop
+                finally:
+                    if writer is not None:
+                        writer.close()
+                total_frames += sum(stop - start for _, start, stop, _ in slices)
+                continue
+
+            table = pq.read_table(source_path)
+            rows_by_episode = None
+            for rec in records_sorted:
+                episode_index = int(rec["episode_index"])
+                start = int(rec["dataset_from_index"]) - file_offset
+                stop = int(rec["dataset_to_index"]) - file_offset
+                length = stop - start
+
+                use_slice = 0 <= start and stop <= table.num_rows
+                episode_table = table.slice(start, length) if use_slice else None
+
+                if episode_table is not None and has_ep_col:
+                    ep_vals = episode_table.column("episode_index")
+                    mismatch = pc.any(pc.not_equal(ep_vals, episode_index)).as_py()
+                    if mismatch:
+                        episode_table = None
+
+                if episode_table is None:
+                    if not has_ep_col:
+                        raise ValueError(
+                            f"Data slice out of bounds for episode {episode_index} "
+                            f"([{start}, {stop}) vs {table.num_rows} rows) and no episode_index column"
+                        )
+                    if rows_by_episode is None:
+                        index = pa.table(
+                            {"id": table["episode_index"], "row": np.arange(table.num_rows)}
+                        )
+                        groups = index.group_by("id", use_threads=False).aggregate([("row", "list")])
+                        rows_by_episode = {
+                            key.as_py(): rows.values
+                            for key, rows in zip(groups["id"], groups["row_list"], strict=True)
+                        }
+                    rows = rows_by_episode.get(episode_index)
+                    episode_table = table.take(rows) if rows is not None else table.slice(0, 0)
+                    if episode_table.num_rows != length:
+                        findings.warn(
+                            "data", "DATA_SLICE_FALLBACK_LENGTH_MISMATCH",
+                            f"Episode {episode_index}: 按 episode_index 过滤得到 "
+                            f"{episode_table.num_rows} 行，与元信息 length={length} 不一致",
+                        )
+                    else:
+                        findings.warn(
+                            "data", "DATA_SLICE_FALLBACK_FILTER",
+                            f"Episode {episode_index}: dataset_from/to_index 在源 parquet "
+                            "中存在偏移，已自动回退为按 episode_index 精确过滤",
+                        )
+
+                dest_chunk = episode_index // chunks_size
+                dest_path = new_root / V21_DATA_PATH_TEMPLATE.format(
+                    episode_chunk=dest_chunk,
+                    episode_index=episode_index,
+                )
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                pq.write_table(episode_table, dest_path)
+                total_frames += episode_table.num_rows
+        finally:
+            parquet_file.close()
 
     return total_frames, findings
 
@@ -504,16 +585,7 @@ def _build_v21_info(
 
 
 def _copy_ancillary(root: Path, new_root: Path) -> None:
-    source_stats = root / V30_STATS_PATH
-    if source_stats.is_file():
-        target_stats = new_root / V21_STATS_PATH
-        target_stats.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source_stats, target_stats)
-
-    for subdir in ("images",):
-        src = root / subdir
-        if src.is_dir():
-            shutil.copytree(src, new_root / subdir, dirs_exist_ok=True)
+    copy_dataset_ancillary(root, new_root, copy_stats=True)
 
 
 def convert_v30_to_v21(
@@ -522,12 +594,9 @@ def convert_v30_to_v21(
     config: ConvertConfig | None = None,
 ) -> ConvertReport:
     """Convert a local LeRobot v3.0 dataset directory into a standard v2.1 dataset directory."""
-    from dataset_tools.lerobot.inspect import inspect_lerobot_dataset
-    from dataset_tools.lerobot.schema import InspectConfig
-
     t0 = time.monotonic()
     cfg = config or ConvertConfig()
-    src = Path(source_dir).resolve()
+    src = resolve_path(source_dir)
     if not src.exists() or not src.is_dir():
         raise FileNotFoundError(f"Source dataset directory does not exist: {src}")
 
@@ -538,22 +607,16 @@ def convert_v30_to_v21(
             f"Source dataset codebase_version is '{src_version}', expected '{LEROBOT_V30}'"
         )
 
-    dst = (
-        Path(output_dir).resolve()
-        if output_dir is not None
-        else (src.parent / f"{src.name}_{LEROBOT_V21}").resolve()
-    )
-    if dst == src or dst.is_relative_to(src) or src.is_relative_to(dst):
-        raise ValueError(
-            f"Output directory ({dst}) cannot equal, contain, or be inside "
-            f"source directory ({src}) in non-destructive mode"
-        )
+    dst = resolve_path(output_dir) if output_dir is not None else default_output_dir(src, LEROBOT_V21)
+    assert_non_destructive_paths(src, dst)
     if dst.exists() and not cfg.overwrite:
         raise FileExistsError(
             f"Output directory already exists: {dst} (pass --overwrite to replace)"
         )
 
     episode_records = load_v30_episode_records(src)
+    if not episode_records:
+        raise ValueError(f"v3.0 episode metadata is empty: {src / V30_EPISODES_DIR}")
     video_keys = [
         key for key, ft in info.get("features", {}).items() if ft.get("dtype") == "video"
     ]
@@ -564,10 +627,13 @@ def convert_v30_to_v21(
     data_template = info.get("data_path") or V30_DATA_PATH_TEMPLATE
     video_template = info.get("video_path") or V30_VIDEO_PATH_TEMPLATE
 
-    # Stage into a sibling temporary directory so partial failures never corrupt target
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{dst.name}_tmp_", dir=dst.parent))
+    tmp_dir = make_staging_dir(dst)
     findings = Findings()
+    verification = None
+    published = False
+    total_frames = 0
+    total_tasks = 0
+    video_stats: list[VideoConversionStats] = []
     try:
         total_tasks = _convert_tasks(src, tmp_dir)
         total_frames, f_data = _convert_data(
@@ -587,48 +653,27 @@ def convert_v30_to_v21(
         write_info(v21_info, tmp_dir)
         _copy_ancillary(src, tmp_dir)
 
-        if dst.exists():
-            shutil.rmtree(dst)
-        shutil.move(str(tmp_dir), str(dst))
+        verification, published = verify_and_publish(tmp_dir, dst, cfg, findings)
+        tmp_dir = None
     except Exception:
-        if tmp_dir.exists():
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+        cleanup_dir(tmp_dir)
+        tmp_dir = None
         raise
+    finally:
+        cleanup_dir(tmp_dir)
 
-    verification = None
-    if cfg.verify:
-        inspect_cfg = InspectConfig(
-            sample_episodes=cfg.verify_sample_episodes,
-            check_all_episodes=cfg.verify_all,
-        )
-        verification = inspect_lerobot_dataset(dst, config=inspect_cfg)
-        for vf in verification.findings:
-            if vf.severity != Severity.PASS:
-                findings.append(
-                    Finding(
-                        code=f"VERIFY_{vf.code}",
-                        severity=vf.severity,
-                        category=f"verify/{vf.category}",
-                        message=vf.message,
-                        detail=vf.detail,
-                    )
-                )
-
-    elapsed_s = round(time.monotonic() - t0, 3)
-    return ConvertReport(
-        dataset_name=src.name,
-        source_path=str(src),
-        output_path=str(dst),
+    return build_convert_report(
+        src=src,
+        dst=dst,
         source_version=src_version,
         target_version=LEROBOT_V21,
-        generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
-        elapsed_s=elapsed_s,
-        overall_status=compute_overall_status(findings),
+        elapsed_s=round(time.monotonic() - t0, 3),
+        findings=findings,
         total_episodes=len(episode_records),
         total_frames=total_frames,
         total_tasks=total_tasks,
-        video_mode=cfg.video_mode.value if isinstance(cfg.video_mode, VideoSplitMode) else str(cfg.video_mode),
+        cfg=cfg,
         video_stats=video_stats,
-        findings=findings,
         verification=verification,
+        published=published,
     )

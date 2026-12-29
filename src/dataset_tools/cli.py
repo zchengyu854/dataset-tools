@@ -153,7 +153,7 @@ def audit_cmd(
 
 lerobot_app = typer.Typer(
     name="lerobot",
-    help="LeRobot 数据集格式转换（如 v3.0 -> v2.1）与体检校验工具。",
+    help="LeRobot 数据集格式转换（v2.1 <-> v3.0）与体检校验工具。",
     no_args_is_help=True,
 )
 app.add_typer(lerobot_app, name="lerobot")
@@ -167,21 +167,25 @@ def lerobot_convert_cmd(
     ],
     output: Annotated[
         Path | None,
-        typer.Option("--output", "-o", help="输出目录（单数据集默认同级 <name>_v2.1；批量模式为输出根目录）"),
+        typer.Option(
+            "--output",
+            "-o",
+            help="输出目录（单数据集默认同级 <name>_<to_version>，如 <name>_v3.0；批量模式为输出根目录）",
+        ),
     ] = None,
     from_version: Annotated[
-        Literal["auto", "v3.0"],
+        Literal["auto", "v2.1", "v3.0"],
         typer.Option("--from-version", help="源数据集版本（默认自动识别）"),
     ] = "auto",
     to_version: Annotated[
-        Literal["v2.1"],
-        typer.Option("--to-version", help="目标数据集版本"),
-    ] = "v2.1",
+        Literal["auto", "v2.1", "v3.0"],
+        typer.Option("--to-version", help="目标数据集版本（默认 auto：v3.0→v2.1，v2.1→v3.0）"),
+    ] = "auto",
     video_mode: Annotated[
         Literal["auto", "copy", "reencode"],
         typer.Option(
             "--video-mode",
-            help="视频切分模式：auto（关键帧对齐则无损拷贝，否则帧精确重编码）/ copy / reencode",
+            help="视频模式：auto（可无损则拷贝/拼接，否则帧精确重编码）/ copy / reencode",
         ),
     ] = "auto",
     vcodec: Annotated[
@@ -190,7 +194,7 @@ def lerobot_convert_cmd(
     ] = "libx264",
     workers: Annotated[
         int | None,
-        typer.Option("--workers", "-w", min=1, help="视频切分并行线程数（默认 min(4, CPU核数)）"),
+        typer.Option("--workers", "-w", min=1, help="视频处理并行线程数（默认 min(4, CPU核数)）"),
     ] = None,
     overwrite: Annotated[
         bool,
@@ -202,11 +206,11 @@ def lerobot_convert_cmd(
     ] = False,
     strict: Annotated[
         bool,
-        typer.Option("--strict", help="源数据缺失 stats/* 或校验出现 FAIL 时返回非零退出码 1"),
+        typer.Option("--strict", help="源数据缺失 stats/* 时直接失败；校验 FAIL 默认返回退出码 1"),
     ] = False,
     verify: Annotated[
         bool,
-        typer.Option("--verify/--no-verify", help="转换完成后是否自动执行 v2.1 校验（默认开启）"),
+        typer.Option("--verify/--no-verify", help="转换完成后是否自动执行校验（默认开启）"),
     ] = True,
     sample_episodes: Annotated[
         int,
@@ -217,7 +221,7 @@ def lerobot_convert_cmd(
         typer.Option("--all", help="转换后校验检查全部 episode（覆盖 --sample-episodes）"),
     ] = False,
 ) -> None:
-    """将 LeRobot 数据集转换为目标版本（支持 v3.0 -> v2.1）。"""
+    """将 LeRobot 数据集转换为目标版本（支持 v2.1 <-> v3.0）。"""
     cfg = ConvertConfig(
         from_version=from_version,
         to_version=to_version,
@@ -232,10 +236,14 @@ def lerobot_convert_cmd(
     )
 
     if batch:
-        batch_report = convert_lerobot_batch(path, output_root=output, config=cfg)
+        try:
+            batch_report = convert_lerobot_batch(path, output_root=output, config=cfg)
+        except Exception as exc:
+            console.print(f"[bold red]转换失败:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
         render_batch_convert_report(batch_report, console=console)
         has_convert_error = any(r.error is not None for r in batch_report.rows)
-        if has_convert_error or (strict and batch_report.fail_count > 0):
+        if has_convert_error or batch_report.fail_count > 0:
             raise typer.Exit(code=1)
         return
 
@@ -246,7 +254,7 @@ def lerobot_convert_cmd(
         raise typer.Exit(code=1) from exc
 
     render_convert_report(report, console=console)
-    if strict and report.overall_status == Severity.FAIL:
+    if report.overall_status == Severity.FAIL:
         raise typer.Exit(code=1)
 
 

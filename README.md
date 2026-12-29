@@ -8,7 +8,7 @@
 
 - **第一阶段 · 通用原始数据基础检测（`dtools inspect`）**：面向任意单文件、单目录或嵌套目录，仅读元数据、文件头与首/中/尾抽样，秒级分类列举全部原始数据信息（视频、图像/深度图、Parquet/CSV/Excel、JSON/JSONL/YAML/XML/文本、NumPy、标定、时间戳及其他未解析文件），自动识别数据集形态并推荐下一步专项分析命令。
 - **第二阶段 · 双目视觉数据集体检（`dtools audit`）**：目录清单、相机标定与基线解析、左右视频与黑边检测、时间戳同步分析、原图/校正图肉眼对比与自包含交互式 HTML 报告。
-- **第二阶段 · LeRobot 格式转换与体检（`dtools lerobot`）**：纯原生实现标准 LeRobot **v3.0 → v2.1** 转换（内置 PyAV 智能关键帧流拷贝 / 帧精确重编码，支持 AV1 与 H.264，无需 `lerobot` 或系统 `ffmpeg`）以及 **v2.1 / v3.0** 统一校验（默认抽检 3 条，支持 `--all` 全量校验与 `--batch` 批量模式）。
+- **第二阶段 · LeRobot 格式转换与体检（`dtools lerobot`）**：纯原生实现标准 LeRobot **v2.1 ↔ v3.0** 双向转换（内置 PyAV 智能关键帧流拷贝 / 拼接 / 帧精确重编码，支持 AV1 与 H.264，无需 `lerobot` 或系统 `ffmpeg`）以及 **v2.1 / v3.0** 统一校验（默认抽检 3 条，支持 `--all` 全量校验与 `--batch` 批量模式）。
 
 ## 仓库结构
 
@@ -22,7 +22,7 @@ dataset-tools/
 │   ├── inspect/                   # 第一阶段：通用原始数据集基础内容检测（dtools inspect）
 │   ├── checks/                    # 第二阶段：双目数据集体检模块（清单、标定、视频、时间戳、校正 QA）
 │   ├── reporting/                 # 终端摘要与交互式 HTML / 批量汇总报告
-│   └── lerobot/                   # 第二阶段：LeRobot 格式转换（v3.0 -> v2.1）与 v2.1/v3.0 校验引擎
+│   └── lerobot/                   # 第二阶段：LeRobot 格式转换（v2.1 <-> v3.0）与 v2.1/v3.0 校验引擎
 └── tests/
     ├── test_raw_inspect.py        # 通用基础内容检测端到端测试
     ├── test_stereo_audit.py       # 双目体检端到端测试
@@ -53,8 +53,9 @@ dtools inspect /path/to/any_dataset -v
 # 第二阶段：双目数据集体检
 dtools audit /path/to/stereo_dataset
 
-# 第二阶段：LeRobot v3.0 -> v2.1 转换与校验
+# 第二阶段：LeRobot v2.1 <-> v3.0 转换与校验
 dtools lerobot convert /path/to/dataset_v3
+dtools lerobot convert /path/to/dataset_v21
 dtools lerobot inspect /path/to/dataset_v21
 ```
 
