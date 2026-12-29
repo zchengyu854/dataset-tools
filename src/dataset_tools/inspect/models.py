@@ -77,11 +77,6 @@ class DirectoryNode(BaseModel):
     truncated_children: int = 0
 
 
-# ---------------------------------------------------------------------------
-# Per-Modality File Info Models
-# ---------------------------------------------------------------------------
-
-
 class AudioStreamInfo(BaseModel):
     codec: str = "unknown"
     sample_rate: int | None = None
@@ -269,67 +264,39 @@ class OtherFileGroupInfo(BaseModel):
     sample_paths: list[str] = Field(default_factory=list)
 
 
-# ---------------------------------------------------------------------------
-# Homogeneous File Groups
-# ---------------------------------------------------------------------------
-
-
-class VideoGroupReport(BaseModel):
+class BaseGroupReport(BaseModel):
     directory: str
     extension: str
     file_count: int
     total_bytes: int
+
+
+class CheckedGroupReport(BaseGroupReport):
+    inconsistencies: list[str] = Field(default_factory=list)
+
+
+class VideoGroupReport(CheckedGroupReport):
     sampled: list[VideoFileInfo] = Field(default_factory=list)
-    inconsistencies: list[str] = Field(default_factory=list)
 
 
-class ImageGroupReport(BaseModel):
-    directory: str
-    extension: str
-    file_count: int
-    total_bytes: int
+class ImageGroupReport(CheckedGroupReport):
     sampled: list[ImageFileInfo] = Field(default_factory=list)
-    inconsistencies: list[str] = Field(default_factory=list)
 
 
-class TabularGroupReport(BaseModel):
-    directory: str
-    extension: str
-    file_count: int
-    total_bytes: int
+class TabularGroupReport(CheckedGroupReport):
     sampled: list[TabularFileInfo] = Field(default_factory=list)
-    inconsistencies: list[str] = Field(default_factory=list)
 
 
-class StructuredGroupReport(BaseModel):
-    directory: str
-    extension: str
-    file_count: int
-    total_bytes: int
+class StructuredGroupReport(CheckedGroupReport):
     sampled: list[StructuredFileInfo] = Field(default_factory=list)
-    inconsistencies: list[str] = Field(default_factory=list)
 
 
-class NumpyGroupReport(BaseModel):
-    directory: str
-    extension: str
-    file_count: int
-    total_bytes: int
+class NumpyGroupReport(CheckedGroupReport):
     sampled: list[NumpyFileInfo] = Field(default_factory=list)
-    inconsistencies: list[str] = Field(default_factory=list)
 
 
-class TextGroupReport(BaseModel):
-    directory: str
-    extension: str
-    file_count: int
-    total_bytes: int
+class TextGroupReport(BaseGroupReport):
     sampled: list[TextFileInfo] = Field(default_factory=list)
-
-
-# ---------------------------------------------------------------------------
-# Dataset Shape Classification & Top-Level Report
-# ---------------------------------------------------------------------------
 
 
 class LeRobotFeatureSpec(BaseModel):
