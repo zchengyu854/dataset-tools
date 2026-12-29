@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+from collections import Counter
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -18,11 +21,17 @@ import pyarrow.parquet as pq
 
 from dataset_tools.common.findings import Findings, Severity
 from dataset_tools.common.sampling import select_sample_indices
-from dataset_tools.convert.lerobot.convert_v3_to_v2 import load_v30_episode_records, load_v30_tasks
+from dataset_tools.convert.lerobot.convert_v3_to_v2 import (
+    _episode_length_from_record,
+    load_v30_episode_records,
+    load_v30_raw_tasks,
+)
 from dataset_tools.convert.lerobot.schema import (
     DEFAULT_CHUNK_SIZE,
     LEROBOT_V21,
     LEROBOT_V30,
+    REQUIRED_FIELDS,
+    STAT_KEYS,
     V21_DATA_PATH_TEMPLATE,
     V21_EPISODES_PATH,
     V21_EPISODES_STATS_PATH,
@@ -30,11 +39,24 @@ from dataset_tools.convert.lerobot.schema import (
     V21_TASKS_PATH,
     V21_VIDEO_PATH_TEMPLATE,
     V30_DATA_PATH_TEMPLATE,
+    V30_STATS_PATH,
     V30_VIDEO_PATH_TEMPLATE,
     EpisodeCheckDetail,
     InspectConfig,
     LeRobotInspectReport,
     compute_overall_status,
+    episode_count_problems,
+    episode_tasks_problem,
+    global_count_problem,
+    index_column_problems,
+    is_per_frame_feature,
+    missing_required_fields,
+    parse_stats_count,
+    read_stats_json,
+    report_count_problems,
+    stats_array,
+    task_text_problem,
+    undeclared_required_fields,
     validate_path_within_root,
     validate_video_key,
     video_feature_meta,
@@ -72,24 +94,6 @@ def _declared_shape(feature: dict[str, Any]) -> list[int] | None:
     return dims
 
 
-def _parquet_column_shape(column: Any) -> list[int] | None:
-    typ = column.type
-    if pa.types.is_fixed_size_list(typ):
-        return [int(typ.list_size)]
-    if pa.types.is_list(typ) or pa.types.is_large_list(typ):
-        if len(column) == 0:
-            return None
-        lengths = pc.list_value_length(column)
-        min_len = pc.min(lengths).as_py()
-        max_len = pc.max(lengths).as_py()
-        if min_len is None or max_len is None:
-            return None
-        if int(min_len) != int(max_len):
-            return [-1]
-        return [int(min_len)]
-    return [1]
-
-
 def _expected_hw_from_feature(ft: dict[str, Any]) -> tuple[int, int] | None:
     """Extract expected (height, width) from a LeRobot video feature spec."""
     shape = ft.get("shape")
@@ -109,15 +113,662 @@ def _expected_hw_from_feature(ft: dict[str, Any]) -> tuple[int, int] | None:
     return None
 
 
+def _is_train_feature(name: str, feature: dict[str, Any]) -> bool:
+    if feature.get("dtype") in {"video", "image"}:
+        return False
+    return name == "action" or name.startswith("observation.")
+
+
+def _is_list_type(typ: pa.DataType) -> bool:
+    return pa.types.is_list(typ) or pa.types.is_large_list(typ) or pa.types.is_fixed_size_list(typ)
+
+
+def _arrow_leaf_type(typ: pa.DataType) -> pa.DataType:
+    while True:
+        if isinstance(typ, pa.BaseExtensionType):
+            typ = typ.storage_type
+        elif _is_list_type(typ):
+            typ = typ.value_type
+        else:
+            return typ
+
+
+def _is_numeric_type(typ: pa.DataType) -> bool:
+    return pa.types.is_floating(typ) or pa.types.is_integer(typ) or pa.types.is_boolean(typ)
+
+
+_DTYPE_CHECKS = {
+    "float16": pa.types.is_float16,
+    "float32": pa.types.is_float32,
+    "float64": pa.types.is_float64,
+    "int64": pa.types.is_int64,
+    "int32": pa.types.is_int32,
+    "int16": pa.types.is_int16,
+    "int8": pa.types.is_int8,
+    "uint64": pa.types.is_uint64,
+    "uint32": pa.types.is_uint32,
+    "uint16": pa.types.is_uint16,
+    "uint8": pa.types.is_uint8,
+    "bool": pa.types.is_boolean,
+    "string": lambda t: pa.types.is_string(t) or pa.types.is_large_string(t),
+}
+
+
+def _declared_dtype_matches(declared: Any, typ: pa.DataType) -> bool:
+    if not isinstance(declared, str) or not declared:
+        return True
+    checker = _DTYPE_CHECKS.get(declared)
+    return True if checker is None else bool(checker(_arrow_leaf_type(typ)))
+
+
+def _unwrap_array(column: Any) -> pa.Array:
+    arr = column
+    if isinstance(arr, pa.ChunkedArray):
+        arr = arr.chunk(0) if arr.num_chunks == 1 else arr.combine_chunks()
+    while isinstance(arr.type, pa.BaseExtensionType):
+        arr = arr.storage
+    return arr
+
+
+def _column_layout(column: Any) -> tuple[list[int] | None, int, int, int, pa.Array]:
+    """Walk Arrow nesting once.
+
+    Returns (per-frame shape, irregular entries, row nulls, nested nulls, leaf array).
+    The shape is None when no non-null entry reveals a dimension.
+    """
+    arr = _unwrap_array(column)
+    row_nulls = arr.null_count
+    nested_nulls = 0
+    irregular = 0
+    dims: list[int] = []
+    known = True
+    while _is_list_type(arr.type):
+        typ = arr.type
+        if pa.types.is_fixed_size_list(typ):
+            dims.append(int(typ.list_size))
+        else:
+            lengths = pc.list_value_length(arr)
+            if lengths.null_count:
+                lengths = pc.drop_null(lengths)
+            if len(lengths) == 0:
+                if dims and dims[-1] == 0:
+                    dims.append(0)
+                else:
+                    known = False
+            else:
+                sizes = lengths.to_numpy(zero_copy_only=False)
+                first = int(sizes[0])
+                if sizes.min() != sizes.max():
+                    irregular += int(np.count_nonzero(sizes != first))
+                dims.append(first)
+        arr = _unwrap_array(arr.flatten())
+        nested_nulls += arr.null_count
+    shape = (dims or [1]) if known else None
+    return shape, irregular, row_nulls, nested_nulls, arr
+
+
+@dataclass(slots=True)
+class _FeatureColumn:
+    shape: list[int] | None
+    irregular: int
+    row_nulls: int
+    element_nulls: int
+    nonfinite: int
+    matrix: np.ndarray | None
+    unsupported: str | None = None
+
+
+def _analyze_column(column: Any) -> _FeatureColumn:
+    """Validate one numeric feature column and flatten it to (frames, channels) once."""
+    shape, irregular, row_nulls, element_nulls, leaf = _column_layout(column)
+    if not _is_numeric_type(leaf.type):
+        return _FeatureColumn(
+            shape, irregular, row_nulls, element_nulls, 0, None, unsupported=str(column.type)
+        )
+    if leaf.null_count:
+        leaf = pc.drop_null(leaf)
+    values = np.asarray(leaf.to_numpy(zero_copy_only=False), dtype=np.float64)
+    nonfinite = 0
+    if pa.types.is_floating(leaf.type):
+        nonfinite = int(values.size - np.count_nonzero(np.isfinite(values)))
+    matrix = None
+    if shape is not None and not (irregular or row_nulls or element_nulls or nonfinite):
+        width = math.prod(shape)
+        if width > 0:
+            matrix = values.reshape(len(column), width)
+    return _FeatureColumn(shape, irregular, row_nulls, element_nulls, nonfinite, matrix)
+
+
+def _equal_run_lengths(step: np.ndarray, atol: float = 1e-6) -> list[int]:
+    """Lengths of consecutive near-identical frames given the max channel step."""
+    breaks = np.flatnonzero(step > atol) + 1
+    bounds = np.empty(len(breaks) + 2, dtype=np.int64)
+    bounds[0] = 0
+    bounds[1:-1] = breaks
+    bounds[-1] = len(step) + 1
+    return np.diff(bounds).tolist()
+
+
+def _flatten_numeric(value: Any) -> np.ndarray | None:
+    try:
+        arr = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if arr.size == 0:
+        return None
+    return arr.reshape(-1)
+
+
+def _stats_close(actual: np.ndarray, stored: Any, *, atol: float = 1e-3, rtol: float = 1e-3) -> bool:
+    other = _flatten_numeric(stored)
+    flat = np.asarray(actual, dtype=np.float64).reshape(-1)
+    if other is None or other.shape != flat.shape:
+        return False
+    with np.errstate(invalid="ignore", over="ignore"):
+        diff = np.abs(flat - other)
+        close = ((diff <= atol + rtol * np.abs(other)) & np.isfinite(diff)) | (flat == other)
+    if close.all():
+        return True
+    return bool((close | (np.isnan(flat) & np.isnan(other))).all())
+
+
+def _stats_std_is_zero(stored: Any) -> bool:
+    arr = _flatten_numeric(stored)
+    if arr is None:
+        return False
+    with np.errstate(invalid="ignore"):
+        return bool(np.any(np.abs(arr) <= 1e-12))
+
+
+def _v30_episode_stats(rec: dict[str, Any]) -> dict[str, Any]:
+    stats: dict[str, Any] = {}
+    for key, value in rec.items():
+        if value is None or not key.startswith("stats/"):
+            continue
+        feat, sep, stat = key[6:].rpartition("/")
+        if sep:
+            stats.setdefault(feat, {})[stat] = value
+    return stats
+
+
+def _hash_matrix(digest: Any, name: str, mat: np.ndarray) -> None:
+    digest.update(name.encode("utf-8"))
+    digest.update(repr(mat.shape).encode("ascii"))
+    digest.update(np.ascontiguousarray(mat).data)
+
+
+def _episode_fingerprint(table: Any, feature_names: list[str]) -> str | None:
+    """Hash the numeric action/observation trajectory of one episode."""
+    digest = hashlib.sha256()
+    hashed = False
+    for name in feature_names:
+        if name not in table.column_names or not table.num_rows:
+            continue
+        mat = _analyze_column(table.column(name)).matrix
+        if mat is None:
+            continue
+        _hash_matrix(digest, name, mat)
+        hashed = True
+    return digest.hexdigest() if hashed else None
+
+
+def _matrix_stats(mat: np.ndarray) -> dict[str, Any]:
+    mean = np.mean(mat, axis=0)
+    centered = mat - mean
+    np.square(centered, out=centered)
+    return {
+        "count": len(mat),
+        "mean": mean,
+        "m2": np.sum(centered, axis=0),
+        "min": np.min(mat, axis=0),
+        "max": np.max(mat, axis=0),
+    }
+
+
+def _merge_global_stats(acc: dict[str, Any] | None, part: dict[str, Any]) -> dict[str, Any]:
+    """Merge one episode's statistics into a count-weighted population-stats accumulator."""
+    if acc is None:
+        return dict(part)
+    count = part["count"]
+    total = acc["count"] + count
+    delta = part["mean"] - acc["mean"]
+    return {
+        "count": total,
+        "mean": acc["mean"] + delta * (count / total),
+        "m2": acc["m2"] + part["m2"] + np.square(delta) * (acc["count"] * count / total),
+        "min": np.minimum(acc["min"], part["min"]),
+        "max": np.maximum(acc["max"], part["max"]),
+    }
+
+
+def _stats_view(mat: np.ndarray, shape: list[int], stored: Any) -> np.ndarray:
+    """Return the layout used by stored stats.
+
+    LeRobot v0.4.3 reduces every axis except the last for multidimensional features,
+    while earlier releases reduce only the frame axis.
+    """
+    if len(shape) > 1 and isinstance(stored, dict):
+        sample = next((stored[key] for key in STAT_KEYS[:-1] if key in stored), None)
+        if isinstance(sample, list) and len(sample) == shape[-1] and sample and not isinstance(
+            sample[0], list
+        ):
+            return mat.reshape(-1, shape[-1])
+    return mat
+
+
+def _mismatched_stats(actual: dict[str, Any], stored: dict[str, Any]) -> list[str]:
+    values = {
+        "min": actual["min"],
+        "max": actual["max"],
+        "mean": actual["mean"],
+        "std": np.sqrt(np.maximum(actual["m2"], 0.0) / actual["count"]),
+    }
+    return [
+        key for key, value in values.items() if key in stored and not _stats_close(value, stored[key])
+    ]
+
+
+def _compare_episode_stats(
+    findings: Findings, ep_idx: int, feat_name: str, actual: dict[str, Any], feat_stats: Any
+) -> None:
+    if not isinstance(feat_stats, dict):
+        return
+    mismatched = _mismatched_stats(actual, feat_stats)
+    if mismatched:
+        findings.warn(
+            "stats",
+            "STATS_VALUE_MISMATCH",
+            f"Episode {ep_idx}: {feat_name} stats 与实际数据不一致 ({', '.join(mismatched)})",
+            detail={"episode_index": ep_idx, "feature": feat_name, "fields": mismatched},
+        )
+
+
+def _check_task_table(findings: Findings, tasks_map: dict[int, Any]) -> None:
+    empty: list[int] = []
+    invalid: list[int] = []
+    for idx, text in sorted(tasks_map.items()):
+        problem = task_text_problem(text)
+        if problem == "empty":
+            empty.append(idx)
+        elif problem == "type":
+            invalid.append(idx)
+    if empty:
+        findings.warn(
+            "meta",
+            "EMPTY_TASK_TEXT",
+            f"存在空任务文本（task_index 如 {empty[:5]}）",
+            detail={"task_indices": empty[:20]},
+        )
+    if invalid:
+        findings.fail(
+            "meta",
+            "TASK_FIELD_INVALID",
+            f"任务文本必须是字符串（task_index 如 {invalid[:5]}）",
+            detail={"task_indices": invalid[:20]},
+        )
+
+
+def _check_episode_tasks(
+    findings: Findings,
+    episodes: list[dict[str, Any]],
+    tasks_map: dict[int, Any],
+    source: str,
+    table_name: str,
+) -> None:
+    known = {text for text in tasks_map.values() if isinstance(text, str)}
+    empty: list[int] = []
+    invalid: list[int] = []
+    unknown: set[str] = set()
+    for ep in episodes:
+        ep_idx = int(ep["episode_index"])
+        tasks = ep.get("tasks")
+        problems = episode_tasks_problem(tasks)
+        if "type" in problems:
+            invalid.append(ep_idx)
+        if "empty" in problems:
+            empty.append(ep_idx)
+        if known and isinstance(tasks, list):
+            unknown.update(text for text in tasks if isinstance(text, str) and text not in known)
+    if empty:
+        findings.warn(
+            "meta",
+            "EMPTY_TASK_TEXT",
+            f"{source} 存在空任务文本（如 {empty[:5]}）",
+            detail={"episodes": empty[:20]},
+        )
+    if invalid:
+        findings.fail(
+            "meta",
+            "TASK_FIELD_INVALID",
+            f"{source} 的 tasks 必须是字符串列表（如 {invalid[:5]}）",
+            detail={"episodes": invalid[:20]},
+        )
+    if unknown:
+        findings.warn(
+            "meta", "EPISODE_UNKNOWN_TASK",
+            f"{source} 引用了未在 {table_name} 中出现的任务描述: {sorted(unknown)[:3]}",
+        )
+
+
+def _check_episode_index(
+    findings: Findings, episodes: list[dict[str, Any]], lengths: list[int], source: str
+) -> list[int]:
+    ep_indices = [int(r["episode_index"]) for r in episodes]
+    if ep_indices != list(range(len(episodes))):
+        findings.fail(
+            "meta", "EPISODE_INDEX_DISCONTINUOUS",
+            f"{source} 中的 episode_index 不连续或存在重复",
+        )
+    invalid_lengths = [ep for ep, length in zip(ep_indices, lengths, strict=True) if length <= 0]
+    if invalid_lengths:
+        findings.fail(
+            "meta", "EPISODE_LENGTH_INVALID",
+            f"存在 length <= 0 的 episode（如 {invalid_lengths[:5]}）",
+        )
+    return ep_indices
+
+
+def _check_episode_lengths(
+    findings: Findings,
+    info: dict[str, Any],
+    episodes: list[dict[str, Any]],
+    lengths: list[int],
+    fps: float | None,
+    source: str,
+) -> None:
+    if fps is not None:
+        min_len = max(2, round(fps))
+        short = [
+            int(ep["episode_index"])
+            for ep, length in zip(episodes, lengths, strict=True)
+            if 0 < length < min_len
+        ]
+        if short:
+            findings.warn(
+                "meta",
+                "EPISODE_TOO_SHORT",
+                f"存在短于 1 秒（<{min_len} 帧）的 episode（如 {short[:5]}）",
+            )
+    total_episodes = len(episodes)
+    total_frames = sum(lengths)
+    if info.get("total_episodes") is not None and total_episodes != int(info["total_episodes"]):
+        findings.fail(
+            "meta", "TOTAL_EPISODES_MISMATCH",
+            f"{source} 数量 ({total_episodes}) != info.json total_episodes ({info['total_episodes']})",
+        )
+    if info.get("total_frames") is not None and total_frames != int(info["total_frames"]):
+        findings.fail(
+            "meta", "TOTAL_FRAMES_MISMATCH",
+            f"{source} length 求和 ({total_frames}) != info.json total_frames ({info['total_frames']})",
+        )
+
+
+def _check_episode_stats_metadata(
+    findings: Findings,
+    stats_by_ep: dict[int, dict[str, Any]],
+    features: dict[str, Any],
+    lengths: dict[int, int],
+) -> None:
+    flagged: list[str] = []
+    for ep_idx, stats in stats_by_ep.items():
+        for feat_name, feat_stats in (stats or {}).items():
+            feature = features.get(feat_name) or {}
+            if not _is_train_feature(feat_name, feature):
+                continue
+            if isinstance(feat_stats, dict) and _stats_std_is_zero(feat_stats.get("std")):
+                flagged.append(f"episode {ep_idx}:{feat_name}")
+    if flagged:
+        findings.warn(
+            "stats",
+            "STATS_STD_ZERO",
+            f"动作/观测统计量 std 为 0（如 {flagged[:5]}）",
+        )
+    report_count_problems(findings, episode_count_problems(stats_by_ep, lengths, features))
+
+
+def _check_shape(
+    feat_name: str,
+    declared: list[int] | None,
+    actual: list[int] | None,
+    irregular: int,
+    ep_idx: int,
+    issues: list[str],
+    findings: Findings,
+) -> bool:
+    """Report shape problems and return whether the layout is usable."""
+    if irregular:
+        issues.append(f"{feat_name} 列向量长度不一致")
+        findings.fail(
+            "data",
+            "FEATURE_SHAPE_INVALID",
+            f"Episode {ep_idx}: {feat_name} 嵌套长度不一致 ({irregular} 处)",
+            detail={"episode_index": ep_idx, "feature": feat_name, "count": irregular},
+        )
+        return False
+    if declared is not None and actual is not None and actual != declared:
+        issues.append(f"{feat_name} 实际 shape {actual} != info.json {declared}")
+        findings.fail(
+            "data",
+            "FEATURE_SHAPE_MISMATCH",
+            f"Episode {ep_idx}: {feat_name} 实际 shape {actual} != info.json {declared}",
+            detail={
+                "episode_index": ep_idx, "feature": feat_name, "actual": actual, "declared": declared
+            },
+        )
+        return False
+    return True
+
+
+def _check_action_quality(
+    mat: np.ndarray,
+    stats: dict[str, Any],
+    ep_idx: int,
+    fps: float | None,
+    findings: Findings,
+) -> None:
+    num_rows = len(mat)
+    freeze_run = max(10, round(fps)) if fps is not None else 10
+    idle_run = max(5, round(fps / 2.0)) if fps is not None else 5
+    diff = mat[1:] - mat[:-1]
+    np.abs(diff, out=diff)
+    step = diff.max(axis=1)
+    del diff
+    runs = _equal_run_lengths(step)
+    if runs and max(runs) == num_rows:
+        findings.warn(
+            "data",
+            "ACTION_FROZEN",
+            f"Episode {ep_idx}: action 整段恒定",
+            detail={"episode_index": ep_idx, "kind": "episode"},
+        )
+    else:
+        if len(runs) >= 3 and max(runs[1:-1]) >= freeze_run:
+            findings.warn(
+                "data",
+                "ACTION_FROZEN",
+                f"Episode {ep_idx}: action 在 episode 中段冻结 {max(runs[1:-1])} 帧",
+                detail={"episode_index": ep_idx, "kind": "mid", "run": max(runs[1:-1])},
+            )
+        idle_start = runs[0] if runs else 0
+        idle_end = runs[-1] if runs else 0
+        if idle_start >= idle_run or idle_end >= idle_run:
+            findings.warn(
+                "data",
+                "ACTION_IDLE",
+                f"Episode {ep_idx}: action 起始/结束空闲过长"
+                f"（start={idle_start}, end={idle_end}）",
+                detail={"episode_index": ep_idx, "start": idle_start, "end": idle_end},
+            )
+    low, high = stats["min"], stats["max"]
+    # Same tolerance as np.isclose defaults, applied to every channel at once.
+    at_limit = (mat - low) <= (1e-8 + 1e-5 * np.abs(low))
+    at_limit |= (high - mat) <= (1e-8 + 1e-5 * np.abs(high))
+    frac = np.count_nonzero(at_limit, axis=0) / num_rows
+    del at_limit
+    sat_channels = [
+        int(i)
+        for i in np.flatnonzero((frac >= 0.8) & (high - low > 1e-8))
+        if np.unique(mat[:, i]).size > 2
+    ]
+    if sat_channels:
+        findings.warn(
+            "data",
+            "ACTION_SATURATED",
+            f"Episode {ep_idx}: action 通道长时间饱和 {sat_channels[:5]}",
+            detail={"episode_index": ep_idx, "channels": sat_channels[:8]},
+        )
+    if num_rows > 2:
+        median_step = float(np.median(step))
+        thresh = max(1.0, 25.0 * max(median_step, 1e-6))
+        max_step = float(np.max(step))
+        if max_step > thresh:
+            findings.warn(
+                "data",
+                "ACTION_SPIKE",
+                f"Episode {ep_idx}: action 出现尖峰跳变 ({max_step:.4g} > {thresh:.4g})",
+                detail={"episode_index": ep_idx, "max_step": max_step},
+            )
+
+
+@dataclass(slots=True)
+class _EpisodeFeatures:
+    """Per-episode results reused by duplicate detection and global statistics."""
+
+    digest: Any = None
+    stats: dict[str, dict[str, Any]] = field(default_factory=dict)
+    skipped: dict[str, str] = field(default_factory=dict)
+
+    def fingerprint(self) -> str | None:
+        if self.digest is None or not self.stats:
+            return None
+        if any(reason != "unsupported_type" for reason in self.skipped.values()):
+            return None
+        return self.digest.hexdigest()
+
+
+def _check_train_feature(
+    feat_name: str,
+    feature: dict[str, Any],
+    column: Any,
+    *,
+    ep_idx: int,
+    issues: list[str],
+    findings: Findings,
+    fps: float | None,
+    feat_stats: Any,
+    global_feat_stats: Any,
+    out: _EpisodeFeatures,
+) -> None:
+    declared_dtype = feature.get("dtype")
+    if declared_dtype == "string":
+        shape, irregular, *_ = _column_layout(column)
+        _check_shape(feat_name, _declared_shape(feature), shape, irregular, ep_idx, issues, findings)
+        return
+    col = _analyze_column(column)
+    where = {"episode_index": ep_idx, "feature": feat_name}
+    if col.unsupported is not None:
+        severe = feat_name == "action" or is_per_frame_feature(feature)
+        message = f"{feat_name} 不支持的数值特征类型 {col.unsupported}"
+        if severe:
+            issues.append(message)
+        (findings.fail if severe else findings.warn)(
+            "data",
+            "FEATURE_TYPE_UNSUPPORTED",
+            f"Episode {ep_idx}: {message}",
+            detail={**where, "type": col.unsupported},
+        )
+        out.skipped[feat_name] = "unsupported_type"
+        return
+
+    shape_ok = _check_shape(
+        feat_name, _declared_shape(feature), col.shape, col.irregular, ep_idx, issues, findings
+    )
+    nulls = col.row_nulls + col.element_nulls
+    if nulls:
+        issues.append(f"{feat_name} 含 null ({nulls} 个)")
+        findings.fail(
+            "data",
+            "FEATURE_NULL",
+            f"Episode {ep_idx}: {feat_name} 含 null ({nulls} 个)",
+            detail={
+                **where, "count": nulls, "row_nulls": col.row_nulls,
+                "element_nulls": col.element_nulls,
+            },
+        )
+    if col.nonfinite:
+        n_bad = col.nonfinite
+        issues.append(f"{feat_name} 含 NaN/Inf ({n_bad} 个)")
+        findings.fail(
+            "data",
+            "FEATURE_NONFINITE",
+            f"Episode {ep_idx}: {feat_name} 含 NaN/Inf ({n_bad} 个)",
+            detail={**where, "count": n_bad},
+        )
+    if shape_ok and not nulls and (col.shape is None or math.prod(col.shape) == 0):
+        issues.append(f"{feat_name} 为空向量")
+        findings.fail(
+            "data",
+            "FEATURE_SHAPE_INVALID",
+            f"Episode {ep_idx}: {feat_name} 为空向量",
+            detail={**where, "count": len(column)},
+        )
+        shape_ok = False
+    mat = col.matrix
+    if mat is None or not shape_ok or col.shape is None:
+        if col.nonfinite:
+            reason = "nonfinite"
+        elif nulls:
+            reason = "null"
+        else:
+            reason = "invalid_shape"
+        out.skipped[feat_name] = reason
+        return
+
+    stats = _matrix_stats(mat)
+    num_rows = len(mat)
+    if num_rows > 1:
+        dead = np.flatnonzero(stats["max"] - stats["min"] <= 1e-8).tolist()
+        if dead:
+            findings.warn(
+                "data",
+                "FEATURE_DEAD_CHANNEL",
+                f"Episode {ep_idx}: {feat_name} 存在死通道 {dead[:5]}",
+                detail={**where, "channels": dead[:8]},
+            )
+    if feat_name == "action" and num_rows > 1:
+        _check_action_quality(mat, stats, ep_idx, fps, findings)
+
+    ep_view = _stats_view(mat, col.shape, feat_stats)
+    ep_stats = stats if ep_view is mat else _matrix_stats(ep_view)
+    _compare_episode_stats(findings, ep_idx, feat_name, ep_stats, feat_stats)
+
+    if out.digest is None:
+        return
+    _hash_matrix(out.digest, feat_name, mat)
+    global_view = _stats_view(mat, col.shape, global_feat_stats)
+    if global_view is mat:
+        out.stats[feat_name] = stats
+    elif ep_view is not mat:
+        out.stats[feat_name] = ep_stats
+    else:
+        out.stats[feat_name] = _matrix_stats(global_view)
+
+
 def _check_parquet_episode_table(
     table: Any,
     *,
     ep_idx: int,
     expected_length: int,
+    index_start: int,
     valid_task_indices: set[int],
     non_video_features: list[str],
     features: dict[str, Any],
     issues: list[str],
+    findings: Findings,
+    fps: float | None,
+    episode_stats: dict[str, Any] | None,
+    out: _EpisodeFeatures,
+    global_stats: dict[str, Any] | None = None,
 ) -> tuple[int, bool | None]:
     num_rows = int(table.num_rows)
     if num_rows != expected_length:
@@ -127,49 +778,109 @@ def _check_parquet_episode_table(
     missing_cols = [f for f in non_video_features if f not in cols]
     if missing_cols:
         issues.append(f"parquet 缺失特征列: {', '.join(missing_cols[:5])}")
+    if absent := missing_required_fields(cols):
+        message = f"parquet 缺少必需字段: {', '.join(absent)}"
+        issues.append(message)
+        findings.fail(
+            "data", "REQUIRED_FIELD_MISSING", f"Episode {ep_idx}: {message}",
+            detail={"episode_index": ep_idx, "source": "parquet", "fields": absent},
+        )
 
     for feat_name in non_video_features:
+        feature = features.get(feat_name) or {}
+        is_train = _is_train_feature(feat_name, feature)
         if feat_name not in cols or num_rows <= 0:
+            if is_train and feature.get("dtype") != "string":
+                out.skipped[feat_name] = "missing_column" if feat_name not in cols else "empty"
             continue
-        declared = _declared_shape(features.get(feat_name) or {})
-        if declared is None or len(declared) != 1:
-            continue
-        actual = _parquet_column_shape(table.column(feat_name))
-        if actual is None:
-            continue
-        if actual == [-1]:
-            issues.append(f"{feat_name} 列向量长度不一致")
-        elif actual != declared:
-            issues.append(f"{feat_name} 实际 shape {actual} != info.json {declared}")
+        column = table.column(feat_name)
+        declared_dtype = feature.get("dtype")
+        if declared_dtype and not _declared_dtype_matches(declared_dtype, column.type):
+            issues.append(f"{feat_name} dtype {column.type} != info.json {declared_dtype}")
+            findings.fail(
+                "data",
+                "FEATURE_DTYPE_MISMATCH",
+                f"Episode {ep_idx}: {feat_name} parquet 类型与 info.json dtype ({declared_dtype}) 不一致",
+                detail={"episode_index": ep_idx, "feature": feat_name},
+            )
+        if is_train:
+            _check_train_feature(
+                feat_name,
+                feature,
+                column,
+                ep_idx=ep_idx,
+                issues=issues,
+                findings=findings,
+                fps=fps,
+                feat_stats=(episode_stats or {}).get(feat_name),
+                global_feat_stats=(global_stats or {}).get(feat_name),
+                out=out,
+            )
+        else:
+            declared = _declared_shape(feature)
+            leaf = _arrow_leaf_type(column.type)
+            if declared is None or (
+                len(declared) > 1
+                and not (_is_numeric_type(leaf) or _DTYPE_CHECKS["string"](leaf))
+            ):
+                continue
+            shape, irregular, *_ = _column_layout(column)
+            _check_shape(feat_name, declared, shape, irregular, ep_idx, issues, findings)
 
-    if "episode_index" in cols and num_rows > 0:
-        bad_ep = pc.any(pc.not_equal(table.column("episode_index"), ep_idx)).as_py()
-        if bad_ep:
-            issues.append(f"parquet episode_index 列存在非 {ep_idx} 的值")
+    index_problems = index_column_problems(
+        table, ep_idx, index_start=index_start, valid_tasks=valid_task_indices
+    )
+    for message, detail in index_problems:
+        issues.append(message)
+        findings.fail("data", "INDEX_INVALID", f"Episode {ep_idx}: {message}", detail=detail)
 
+    fi = None
     if "frame_index" in cols and num_rows > 0:
-        fi = table.column("frame_index").to_numpy(zero_copy_only=False)
-        expected_fi = np.arange(num_rows, dtype=fi.dtype)
-        if not np.array_equal(fi, expected_fi):
-            issues.append("frame_index 未从 0 连续递增")
+        frame_col = table.column("frame_index")
+        if pa.types.is_integer(frame_col.type) and not frame_col.null_count:
+            fi = frame_col.to_numpy(zero_copy_only=False)
 
     ts_monotonic: bool | None = None
-    if "timestamp" in cols and num_rows > 1:
-        ts = table.column("timestamp").to_numpy(zero_copy_only=False).astype(np.float64)
+    ts = (
+        table.column("timestamp").to_numpy(zero_copy_only=False).astype(np.float64)
+        if "timestamp" in cols and num_rows > 0
+        else None
+    )
+    if ts is not None and not np.all(np.isfinite(ts)):
+        n_bad = int(np.size(ts) - np.count_nonzero(np.isfinite(ts)))
+        ts_monotonic = False
+        issues.append(f"timestamp 含 NaN/Inf ({n_bad} 个)")
+        findings.fail(
+            "data",
+            "TIMESTAMP_INTERVAL_INVALID",
+            f"Episode {ep_idx}: timestamp 含 NaN/Inf ({n_bad} 个)",
+            detail={"episode_index": ep_idx, "nonfinite": n_bad},
+        )
+    elif ts is not None and num_rows > 1:
         diffs = np.diff(ts)
         ts_monotonic = bool(np.all(diffs >= -1e-9))
         if not ts_monotonic:
             issues.append(f"timestamp 存在倒退 ({int(np.sum(diffs < -1e-9))} 处)")
+        if fps is not None and fi is not None:
+            expected_ts = fi.astype(np.float64) / fps
+            tol = max(1e-3, 0.05 / fps)
+            drift = int(np.sum(np.abs(ts - expected_ts) > tol))
+            bad_dt = int(np.sum(np.abs(diffs - (1.0 / fps)) > tol))
+            dropped = int(np.sum(diffs > (1.5 / fps)))
+            stalled = int(np.sum(diffs <= 1e-9))
+            if drift or bad_dt or dropped or stalled:
+                issues.append(
+                    "timestamp 与 frame_index/fps 不一致"
+                    f"（漂移 {drift}，间隔异常 {bad_dt}，丢帧 {dropped}，停滞 {stalled}）"
+                )
+                findings.fail(
+                    "data",
+                    "TIMESTAMP_INTERVAL_INVALID",
+                    f"Episode {ep_idx}: timestamp 未按 fps 对齐，或存在丢帧/间隔漂移",
+                    detail={"episode_index": ep_idx, "drift": drift, "dropped": dropped},
+                )
     elif "timestamp" in cols:
         ts_monotonic = True
-
-    if "task_index" in cols and valid_task_indices and num_rows > 0:
-        uniq = {
-            int(x) for x in pc.unique(table.column("task_index")).to_pylist() if x is not None
-        }
-        unknown_tasks = sorted(uniq - valid_task_indices)
-        if unknown_tasks:
-            issues.append(f"task_index 引用了未定义任务: {unknown_tasks[:5]}")
 
     return num_rows, ts_monotonic
 
@@ -217,7 +928,7 @@ def _inspect_v21(
 
     # 1. Tasks
     tasks_path = root / V21_TASKS_PATH
-    tasks_map: dict[int, str] = {}
+    tasks_map: dict[int, Any] = {}
     if not tasks_path.is_file():
         findings.fail("meta", "TASKS_FILE_MISSING", f"缺失任务清单文件: {V21_TASKS_PATH}")
     else:
@@ -230,10 +941,11 @@ def _inspect_v21(
                             "meta", "DUPLICATE_TASK_INDEX",
                             f"meta/tasks.jsonl 中存在重复的 task_index={t_idx}",
                         )
-                    tasks_map[t_idx] = str(row.get("task", ""))
+                    tasks_map[t_idx] = row.get("task")
         except (OSError, jsonlines.InvalidLineError, KeyError, TypeError, ValueError) as exc:
             findings.fail("meta", "TASKS_FILE_INVALID", f"解析 {V21_TASKS_PATH} 失败: {exc}")
         else:
+            _check_task_table(findings, tasks_map)
             if info.get("total_tasks") is not None and len(tasks_map) != int(info["total_tasks"]):
                 findings.warn(
                     "meta", "TOTAL_TASKS_MISMATCH",
@@ -255,61 +967,27 @@ def _inspect_v21(
         findings.fail("meta", "EPISODES_FILE_INVALID", f"解析 {V21_EPISODES_PATH} 失败: {exc}")
         return 0, 0, len(tasks_map), 0, [], []
 
-    ep_indices = [int(r["episode_index"]) for r in episodes]
-    if ep_indices != list(range(len(episodes))):
-        findings.fail(
-            "meta", "EPISODE_INDEX_DISCONTINUOUS",
-            "meta/episodes.jsonl 中的 episode_index 不连续或存在重复",
-        )
-
     total_episodes = len(episodes)
     lengths = [int(r.get("length", 0) or 0) for r in episodes]
-    invalid_lengths = [
-        int(ep["episode_index"]) for ep, length in zip(episodes, lengths, strict=True) if length <= 0
-    ]
-    if invalid_lengths:
-        findings.fail(
-            "meta", "EPISODE_LENGTH_INVALID",
-            f"存在 length <= 0 的 episode（如 {invalid_lengths[:5]}）",
-        )
+    ep_indices = _check_episode_index(findings, episodes, lengths, "meta/episodes.jsonl")
     total_frames = sum(lengths)
-
-    if info.get("total_episodes") is not None and total_episodes != int(info["total_episodes"]):
-        findings.fail(
-            "meta", "TOTAL_EPISODES_MISMATCH",
-            f"episodes.jsonl 数量 ({total_episodes}) != info.json total_episodes ({info['total_episodes']})",
-        )
-    if info.get("total_frames") is not None and total_frames != int(info["total_frames"]):
-        findings.fail(
-            "meta", "TOTAL_FRAMES_MISMATCH",
-            f"episodes.jsonl length 求和 ({total_frames}) != info.json total_frames ({info['total_frames']})",
-        )
-
-    # Check task names referenced in episodes.jsonl
-    known_task_texts = set(tasks_map.values())
-    if known_task_texts:
-        unknown_ep_tasks: set[str] = set()
-        for ep in episodes:
-            for t in ep.get("tasks", []) or []:
-                if str(t) not in known_task_texts:
-                    unknown_ep_tasks.add(str(t))
-        if unknown_ep_tasks:
-            findings.warn(
-                "meta", "EPISODE_UNKNOWN_TASK",
-                f"episodes.jsonl 引用了未在 tasks.jsonl 中出现的任务描述: {sorted(unknown_ep_tasks)[:3]}",
-            )
+    _check_episode_lengths(findings, info, episodes, lengths, global_fps, "episodes.jsonl")
+    _check_episode_tasks(findings, episodes, tasks_map, "episodes.jsonl", "tasks.jsonl")
 
     # 3. Episodes Stats
     stats_path = root / V21_EPISODES_STATS_PATH
     stats_coverage = 0
+    stats_by_ep: dict[int, dict[str, Any]] = {}
     if not stats_path.is_file():
         findings.fail("stats", "EPISODES_STATS_MISSING", f"缺失统计量文件: {V21_EPISODES_STATS_PATH}")
     else:
-        stats_by_ep: dict[int, dict[str, Any]] = {}
         try:
             with jsonlines.open(stats_path, mode="r") as reader:
                 for row in reader:
-                    stats_by_ep[int(row["episode_index"])] = row.get("stats") or {}
+                    stats = row.get("stats") or {}
+                    if not isinstance(stats, dict):
+                        raise TypeError(f"episode {row['episode_index']} stats 不是对象")
+                    stats_by_ep[int(row["episode_index"])] = stats
         except (OSError, jsonlines.InvalidLineError, KeyError, TypeError, ValueError) as exc:
             findings.fail(
                 "stats", "EPISODES_STATS_INVALID",
@@ -331,6 +1009,9 @@ def _inspect_v21(
                     "stats", "EPISODES_STATS_EMPTY",
                     f"episodes_stats.jsonl 中有 {len(empty_rows)}/{total_episodes} 条 episode 的 stats 为空",
                 )
+            _check_episode_stats_metadata(
+                findings, stats_by_ep, features, dict(zip(ep_indices, lengths, strict=True))
+            )
 
     # 4. Fast file existence scan across ALL episodes
     missing_data_files: list[str] = []
@@ -365,6 +1046,7 @@ def _inspect_v21(
     sampled, details = _check_samples(
         root, cfg, findings, features, episodes, lengths, set(tasks_map),
         data_tpl, video_tpl, chunks_size=chunks_size, global_fps=global_fps,
+        stats_by_ep=stats_by_ep,
     )
     return total_episodes, total_frames, len(tasks_map), stats_coverage, sampled, details
 
@@ -382,9 +1064,9 @@ def _inspect_v30(
     global_fps = _parse_positive_fps(info.get("fps"))
 
     # 1. Tasks
-    tasks_map: dict[int, str] = {}
+    tasks_map: dict[int, Any] = {}
     try:
-        tasks = load_v30_tasks(root)
+        tasks = load_v30_raw_tasks(root)
         for t_idx, t_str in tasks:
             if t_idx in tasks_map:
                 findings.fail(
@@ -392,7 +1074,8 @@ def _inspect_v30(
                     f"meta/tasks.parquet 中存在重复的 task_index={t_idx}",
                 )
             tasks_map[t_idx] = t_str
-    except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
+        _check_task_table(findings, tasks_map)
+    except (OSError, ValueError, KeyError, TypeError, pa.ArrowException) as exc:
         findings.fail("meta", "TASKS_PARQUET_ERROR", f"读取 meta/tasks.parquet 失败: {exc}")
 
     # 2. Episodes
@@ -402,31 +1085,14 @@ def _inspect_v30(
         findings.fail("meta", "EPISODES_PARQUET_ERROR", f"读取 meta/episodes/*.parquet 失败: {exc}")
         return 0, 0, len(tasks_map), 0, [], []
 
-    ep_indices = [int(r["episode_index"]) for r in episodes]
-    if ep_indices != list(range(len(episodes))):
-        findings.fail(
-            "meta", "EPISODE_INDEX_DISCONTINUOUS",
-            "meta/episodes/*.parquet 中的 episode_index 不连续或存在重复",
-        )
-
     total_episodes = len(episodes)
     lengths: list[int] = []
     for rec in episodes:
         try:
-            if rec.get("length") is not None:
-                lengths.append(int(rec["length"]))
-            else:
-                lengths.append(int(rec["dataset_to_index"]) - int(rec["dataset_from_index"]))
-        except (KeyError, TypeError, ValueError):
+            lengths.append(_episode_length_from_record(rec) or 0)
+        except (TypeError, ValueError):
             lengths.append(0)
-    invalid_lengths = [
-        int(ep["episode_index"]) for ep, length in zip(episodes, lengths, strict=True) if length <= 0
-    ]
-    if invalid_lengths:
-        findings.fail(
-            "meta", "EPISODE_LENGTH_INVALID",
-            f"存在 length <= 0 的 episode（如 {invalid_lengths[:5]}）",
-        )
+    ep_indices = _check_episode_index(findings, episodes, lengths, "meta/episodes/*.parquet")
     range_mismatches: list[int] = []
     discontinuous: list[int] = []
     prev_to = 0
@@ -454,29 +1120,20 @@ def _inspect_v30(
             f"dataset_from_index/dataset_to_index 不连续或存在重叠/空洞（如 episode {discontinuous[:5]}）",
         )
     total_frames = sum(lengths)
-
-    if info.get("total_episodes") is not None and total_episodes != int(info["total_episodes"]):
-        findings.fail(
-            "meta", "TOTAL_EPISODES_MISMATCH",
-            f"episodes 数量 ({total_episodes}) != info.json total_episodes ({info['total_episodes']})",
-        )
-    if info.get("total_frames") is not None and total_frames != int(info["total_frames"]):
-        findings.fail(
-            "meta", "TOTAL_FRAMES_MISMATCH",
-            f"episodes length 求和 ({total_frames}) != info.json total_frames ({info['total_frames']})",
-        )
+    _check_episode_lengths(findings, info, episodes, lengths, global_fps, "episodes")
+    _check_episode_tasks(findings, episodes, tasks_map, "episodes parquet", "tasks.parquet")
 
     # 3. Stats coverage in episodes parquet
-    stats_coverage = sum(
-        1
-        for r in episodes
-        if any(k.startswith("stats/") and r[k] is not None for k in r)
-    )
+    stats_by_ep = {int(r["episode_index"]): _v30_episode_stats(r) for r in episodes}
+    stats_coverage = sum(1 for ep_i in ep_indices if stats_by_ep[ep_i])
     if total_episodes > 0 and stats_coverage < total_episodes:
         findings.warn(
             "stats", "EPISODES_STATS_MISSING",
             f"v3.0 meta/episodes 中有 {total_episodes - stats_coverage}/{total_episodes} 条 episode 缺失 stats/* 字段",
         )
+    _check_episode_stats_metadata(
+        findings, stats_by_ep, features, dict(zip(ep_indices, lengths, strict=True))
+    )
 
     # 4. Fast existence check across referenced data/video chunk files
     for vk in video_keys:
@@ -521,6 +1178,7 @@ def _inspect_v30(
     sampled, details = _check_samples(
         root, cfg, findings, features, episodes, lengths, set(tasks_map),
         data_tpl, video_tpl, offsets=file_min_offset, global_fps=global_fps,
+        stats_by_ep=stats_by_ep,
     )
     return total_episodes, total_frames, len(tasks_map), stats_coverage, sampled, details
 
@@ -539,6 +1197,7 @@ def _check_samples(
     chunks_size: int = DEFAULT_CHUNK_SIZE,
     offsets: dict[tuple[int, int], int] | None = None,
     global_fps: float | None = None,
+    stats_by_ep: dict[int, dict[str, Any]] | None = None,
 ) -> tuple[list[int], list[EpisodeCheckDetail]]:
     """v2.1 stores individual episodes, v3.0 stores slices of shared files."""
     video_keys = [k for k, ft in features.items() if ft.get("dtype") == "video"]
@@ -551,7 +1210,41 @@ def _check_samples(
     )
     sampled_ep_indices: list[int] = []
     details: list[EpisodeCheckDetail] = []
-    read_shard = lru_cache(maxsize=1)(pq.read_table)
+    fingerprints: dict[str, list[int]] = {}
+    train_names = [
+        name
+        for name, ft in features.items()
+        if _is_train_feature(name, ft or {}) and (ft or {}).get("dtype") != "string"
+    ]
+    global_acc: dict[str, dict[str, Any]] = {}
+    coverage: dict[str, dict[str, Any]] = {
+        name: {"episodes": 0, "frames": 0, "skipped": Counter()} for name in train_names
+    }
+    stats_by_ep = stats_by_ep or {}
+    global_stats: dict[str, Any] | None = None
+    stats_error: str | None = None
+    stats_path = root / V30_STATS_PATH
+    if cfg.check_all_episodes and stats_path.is_file():
+        try:
+            global_stats = read_stats_json(stats_path)
+        except ValueError as exc:
+            stats_error = str(exc)
+
+    has_images = any((ft or {}).get("dtype") == "image" for ft in features.values())
+    wanted = set(non_video_features) | set(REQUIRED_FIELDS)
+    index_starts = np.cumsum([0, *lengths]).tolist()
+
+    def read_data(path: Path) -> pa.Table:
+        if not has_images:
+            return pq.read_table(path)
+        # Image blobs are never inspected, so leave them on disk.
+        with pq.ParquetFile(path) as handle:
+            return handle.read(columns=[n for n in handle.schema_arrow.names if n in wanted])
+
+    read_shard = lru_cache(maxsize=1)(read_data)
+    resolve_data = lru_cache(maxsize=1)(
+        lambda rel: validate_path_within_root(root / rel, root, "Data parquet")
+    )
     read_video = lru_cache(maxsize=128)(probe_video)
 
     for pos in sample_positions:
@@ -567,31 +1260,69 @@ def _check_samples(
             c_idx, f_idx = int(rec["data/chunk_index"]), int(rec["data/file_index"])
             location = {"chunk_index": c_idx, "file_index": f_idx}
         rel_data = data_tpl.format(**location)
-        data_path = validate_path_within_root(root / rel_data, root, "Data parquet")
+        data_path = resolve_data(rel_data)
 
         parquet_rows: int | None = None
         ts_monotonic: bool | None = None
+        ep_table = None
         if data_path.is_file():
             try:
                 if offsets is None:
-                    ep_table = pq.read_table(data_path)
+                    ep_table = read_data(data_path)
                 else:
                     start = int(rec["dataset_from_index"]) - offsets[c_idx, f_idx]
                     length = int(rec["dataset_to_index"]) - int(rec["dataset_from_index"])
                     ep_table = read_shard(data_path).slice(start, max(0, length))
-                parquet_rows, ts_monotonic = _check_parquet_episode_table(
-                    ep_table,
-                    ep_idx=ep_idx,
-                    expected_length=expected_len,
-                    valid_task_indices=valid_task_indices,
-                    non_video_features=non_video_features,
-                    features=features,
-                    issues=issues,
-                )
             except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
                 issues.append(f"parquet 读取失败: {exc}")
         else:
             issues.append(f"缺失 parquet: {rel_data}")
+
+        feats = _EpisodeFeatures(digest=hashlib.sha256() if cfg.check_all_episodes else None)
+        if ep_table is None:
+            feats.skipped = dict.fromkeys(train_names, "unreadable")
+        else:
+            try:
+                parquet_rows, ts_monotonic = _check_parquet_episode_table(
+                    ep_table,
+                    ep_idx=ep_idx,
+                    expected_length=expected_len,
+                    index_start=index_starts[pos],
+                    valid_task_indices=valid_task_indices,
+                    non_video_features=non_video_features,
+                    features=features,
+                    issues=issues,
+                    findings=findings,
+                    fps=global_fps,
+                    episode_stats=stats_by_ep.get(ep_idx),
+                    out=feats,
+                    global_stats=global_stats,
+                )
+            except (TypeError, ValueError, KeyError, pa.ArrowException) as exc:
+                issues.append(f"parquet 数据格式错误: {exc}")
+                for name in train_names:
+                    if name not in feats.stats:
+                        feats.skipped.setdefault(name, "format_error")
+
+        if cfg.check_all_episodes:
+            frames = ep_table.num_rows if ep_table is not None else 0
+            fingerprint = feats.fingerprint()
+            if fingerprint is not None:
+                fingerprints.setdefault(fingerprint, []).append(ep_idx)
+            for name in train_names:
+                cov = coverage[name]
+                part = feats.stats.get(name)
+                if part is None:
+                    cov["skipped"][feats.skipped.get(name, "format_error")] += 1
+                    continue
+                acc = global_acc.get(name)
+                if acc is not None and acc["mean"].shape != part["mean"].shape:
+                    cov["skipped"]["invalid_shape"] += 1
+                    continue
+                global_acc[name] = _merge_global_stats(acc, part)
+                cov["episodes"] += 1
+                cov["frames"] += frames
+        del feats, ep_table
 
         video_frames: dict[str, int] = {}
         video_codecs: dict[str, str] = {}
@@ -693,7 +1424,166 @@ def _check_samples(
             )
         )
 
+    read_shard.cache_clear()
+    if not cfg.check_all_episodes:
+        return sampled_ep_indices, details
+
+    dup_groups = [eps for eps in fingerprints.values() if len(eps) > 1]
+    if dup_groups:
+        tasks_of = {int(rec["episode_index"]): repr(rec.get("tasks")) for rec in episodes}
+        tasks_differ = [
+            group for group in dup_groups if len({tasks_of[ep] for ep in group}) > 1
+        ]
+        findings.warn(
+            "data",
+            "DUPLICATE_EPISODE",
+            f"发现数值轨迹重复的 episode 组（如 {dup_groups[0][:5]}），"
+            "仅比较 action/observation 数值，未比较视频内容",
+            detail={
+                "groups": dup_groups[:5],
+                "scope": "numeric_trajectory",
+                "features": train_names,
+                "tasks_differ": tasks_differ[:5],
+                "video_compared": False,
+            },
+        )
+
+    if stats_error is not None:
+        findings.fail(
+            "stats", "STATS_JSON_INVALID", stats_error,
+            detail={"path": V30_STATS_PATH, "reason": "unreadable"},
+        )
+    elif global_stats is None:
+        if offsets is not None:
+            findings.warn(
+                "stats", "STATS_JSON_MISSING",
+                f"v3.0 数据集缺失全局统计文件: {V30_STATS_PATH}",
+                detail={"path": V30_STATS_PATH},
+            )
+    else:
+        length_map = {int(rec["episode_index"]): n for rec, n in zip(episodes, lengths, strict=True)}
+        _check_global_stats(
+            findings, global_stats, features, train_names, global_acc, coverage,
+            stats_by_ep, length_map, lengths,
+        )
+
     return sampled_ep_indices, details
+
+
+def _validate_global_feature_stats(
+    findings: Findings, feat: str, stored: Any, feature: Any
+) -> int | None:
+    """Validate the structure of one meta/stats.json entry and return its count."""
+    def invalid(reason: str, field_name: str | None = None) -> None:
+        detail = {"path": V30_STATS_PATH, "feature": feat, "reason": reason}
+        if field_name is not None:
+            detail["field"] = field_name
+        findings.fail(
+            "stats", "STATS_JSON_INVALID", f"meta/stats.json 中 {feat} 非法: {reason}",
+            detail=detail,
+        )
+
+    if not isinstance(stored, dict):
+        invalid("统计项必须是对象")
+        return None
+    missing = [key for key in STAT_KEYS if key not in stored]
+    if missing:
+        findings.warn(
+            "stats", "STATS_JSON_INCOMPLETE",
+            f"meta/stats.json 中 {feat} 缺少字段 ({', '.join(missing)})",
+            detail={"feature": feat, "fields": missing},
+        )
+    shapes: dict[str, tuple[int, ...]] = {}
+    for key, value in stored.items():
+        if key == "count" or not (key in STAT_KEYS or (key.startswith("q") and key[1:].isdigit())):
+            continue
+        try:
+            shapes[key] = stats_array(value).shape
+        except ValueError as exc:
+            invalid(f"{key} {exc}", key)
+            return None
+    if len(set(shapes.values())) > 1:
+        invalid("各统计字段 shape 不一致")
+        return None
+    if shapes and is_per_frame_feature(feature):
+        declared = _declared_shape(feature)
+        shape = list(next(iter(shapes.values())))
+        if declared is not None and shape != declared and not (
+            len(declared) > 1 and shape == declared[-1:]
+        ):
+            invalid(f"统计 shape {shape} 与特征 shape {declared} 不一致")
+            return None
+    if "count" not in stored:
+        return None
+    try:
+        return parse_stats_count(stored["count"], f"meta/stats.json {feat}.count")
+    except ValueError as exc:
+        invalid(str(exc), "count")
+        return None
+
+
+def _check_global_stats(
+    findings: Findings,
+    global_stats: dict[str, Any],
+    features: dict[str, Any],
+    train_names: list[str],
+    global_acc: dict[str, dict[str, Any]],
+    coverage: dict[str, dict[str, Any]],
+    stats_by_ep: dict[int, dict[str, Any]],
+    lengths: dict[int, int],
+    all_lengths: list[int],
+) -> None:
+    for feat in train_names:
+        if feat not in global_stats and is_per_frame_feature(features.get(feat)):
+            findings.warn(
+                "stats", "STATS_JSON_INCOMPLETE",
+                f"meta/stats.json 缺少特征 {feat}",
+                detail={"feature": feat, "fields": list(STAT_KEYS)},
+            )
+    for feat, stored in global_stats.items():
+        count = _validate_global_feature_stats(findings, feat, stored, features.get(feat))
+        if count is not None:
+            problem = global_count_problem(feat, count, stats_by_ep, lengths, features)
+            if problem is not None:
+                report_count_problems(findings, [problem])
+
+    total_episodes = len(all_lengths)
+    for feat in train_names:
+        stored = global_stats.get(feat)
+        if not isinstance(stored, dict):
+            continue
+        cov = coverage[feat]
+        if cov["episodes"] < total_episodes:
+            skipped = dict(cov["skipped"])
+            findings.warn(
+                "stats", "STATS_COVERAGE_INCOMPLETE",
+                f"{feat} 仅 {cov['episodes']}/{total_episodes} 条 episode 可用于统计，"
+                "跳过与 meta/stats.json 的全局比较",
+                detail={
+                    "feature": feat,
+                    "episodes": cov["episodes"],
+                    "total_episodes": total_episodes,
+                    "frames": cov["frames"],
+                    "total_frames": sum(all_lengths),
+                    "coverage": cov["episodes"] / total_episodes,
+                    "skipped": skipped,
+                },
+            )
+        elif feat in global_acc:
+            mismatched = _mismatched_stats(global_acc[feat], stored)
+            if mismatched:
+                findings.warn(
+                    "stats",
+                    "STATS_VALUE_MISMATCH",
+                    f"meta/stats.json 中 {feat} 与实际数据不一致 ({', '.join(mismatched)})",
+                    detail={"feature": feat, "fields": mismatched},
+                )
+        if _stats_std_is_zero(stored.get("std")):
+            findings.warn(
+                "stats",
+                "STATS_STD_ZERO",
+                f"meta/stats.json 中 {feat} 的 std 为 0",
+            )
 
 
 def inspect_lerobot_dataset(
@@ -741,6 +1631,12 @@ def inspect_lerobot_dataset(
     chunks_size = int(info.get("chunks_size") or DEFAULT_CHUNK_SIZE)
     total_chunks = int(info["total_chunks"]) if info.get("total_chunks") is not None else None
 
+    if version in (LEROBOT_V21, LEROBOT_V30) and (absent := undeclared_required_fields(features)):
+        findings.fail(
+            "meta", "REQUIRED_FIELD_MISSING",
+            f"meta/info.json 未声明必需字段: {', '.join(absent)}",
+            detail={"source": "meta", "fields": absent},
+        )
     if version == LEROBOT_V21:
         tot_ep, tot_fr, tot_tasks, stats_cov, sampled_eps, details = _inspect_v21(
             root, info, cfg, findings

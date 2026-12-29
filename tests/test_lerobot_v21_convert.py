@@ -142,9 +142,11 @@ def create_v21_dataset(
     global_index = 0
     for ep_idx, length in enumerate(lengths):
         task_idx = ep_idx % len(task_list)
+        states = [[float(ep_idx) + float(i) * 0.05, float(i) * 0.1] for i in range(length)]
+        actions = [[float(ep_idx) + 0.5 + float(i) * 0.07, float(i) * 0.2] for i in range(length)]
         rows = {
-            "observation.state": [[float(ep_idx), float(i) * 0.1] for i in range(length)],
-            "action": [[float(ep_idx) + 0.5, float(i) * 0.2] for i in range(length)],
+            "observation.state": states,
+            "action": actions,
             "episode_index": [ep_idx] * length,
             "frame_index": list(range(length)),
             "timestamp": [i / float(fps) for i in range(length)],
@@ -158,7 +160,18 @@ def create_v21_dataset(
         chunk = ep_idx // chunks_size
         data_path = root / "data" / f"chunk-{chunk:03d}" / f"episode_{ep_idx:06d}.parquet"
         data_path.parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(pa.table(rows), data_path)
+        arrays = {
+            "observation.state": pa.array(states, type=pa.list_(pa.float32(), 2)),
+            "action": pa.array(actions, type=pa.list_(pa.float32(), 2)),
+            "episode_index": pa.array(rows["episode_index"], type=pa.int64()),
+            "frame_index": pa.array(rows["frame_index"], type=pa.int64()),
+            "timestamp": pa.array(rows["timestamp"], type=pa.float32()),
+            "index": pa.array(rows["index"], type=pa.int64()),
+            "task_index": pa.array(rows["task_index"], type=pa.int64()),
+        }
+        if image_feature:
+            arrays["observation.image.rgb"] = pa.array(rows["observation.image.rgb"])
+        pq.write_table(pa.table(arrays), data_path)
 
         rec = {"episode_index": ep_idx, "tasks": [task_list[task_idx]], "length": length}
         if custom_episode_fields and ep_idx in custom_episode_fields:
@@ -171,17 +184,17 @@ def create_v21_dataset(
                     "episode_index": ep_idx,
                     "stats": {
                         "action": {
-                            "min": [float(ep_idx) + 0.5, 0.0],
-                            "max": [float(ep_idx) + 0.5, float(length - 1) * 0.2],
-                            "mean": [float(ep_idx) + 0.5, float(length - 1) * 0.1],
-                            "std": [0.0, 0.05],
+                            "min": np.asarray(actions, dtype=np.float64).min(axis=0).tolist(),
+                            "max": np.asarray(actions, dtype=np.float64).max(axis=0).tolist(),
+                            "mean": np.asarray(actions, dtype=np.float64).mean(axis=0).tolist(),
+                            "std": np.asarray(actions, dtype=np.float64).std(axis=0).tolist(),
                             "count": [length],
                         },
                         "observation.state": {
-                            "min": [float(ep_idx), 0.0],
-                            "max": [float(ep_idx), float(length - 1) * 0.1],
-                            "mean": [float(ep_idx), float(length - 1) * 0.05],
-                            "std": [0.0, 0.02],
+                            "min": np.asarray(states, dtype=np.float64).min(axis=0).tolist(),
+                            "max": np.asarray(states, dtype=np.float64).max(axis=0).tolist(),
+                            "mean": np.asarray(states, dtype=np.float64).mean(axis=0).tolist(),
+                            "std": np.asarray(states, dtype=np.float64).std(axis=0).tolist(),
                             "count": [length],
                         },
                         "next.done": {
@@ -285,7 +298,7 @@ def create_v21_dataset(
 def test_independent_v21_numeric_and_video_convert(tmp_path: Path) -> None:
     src = create_v21_dataset(
         tmp_path / "native_v21",
-        episode_lengths=[6, 8, 5],
+        episode_lengths=[12, 14, 16],
         video_keys=["observation.images.top", "observation.images.wrist"],
         include_stats_json=True,
         video_info_key="video_info",
@@ -293,24 +306,24 @@ def test_independent_v21_numeric_and_video_convert(tmp_path: Path) -> None:
     dst = tmp_path / "native_v30"
     report = convert_v21_to_v30(src, dst, ConvertConfig(verify_all=True, workers=2))
     assert report.overall_status == Severity.PASS
-    assert report.total_frames == 19
+    assert report.total_frames == 42
     assert (dst / "meta" / "stats.json").is_file()
     stats = json.loads((dst / "meta" / "stats.json").read_text(encoding="utf-8"))
-    assert stats["action"]["count"] == [19]
+    assert stats["action"]["count"] == [42]
     assert stats["action"]["mean"] != [999.0, 999.0]
     assert (dst / "images" / "note.txt").read_text(encoding="utf-8") == "keep-me"
     assert load_v30_tasks(dst) == [(0, "pick"), (1, "place")]
 
     table = pq.read_table(dst / "data" / "chunk-000" / "file-000.parquet")
-    assert table.num_rows == 19
-    assert table.column("index").to_pylist() == list(range(19))
+    assert table.num_rows == 42
+    assert table.column("index").to_pylist() == list(range(42))
     records = load_v30_episode_records(dst)
-    assert [r["dataset_from_index"] for r in records] == [0, 6, 14]
+    assert [r["dataset_from_index"] for r in records] == [0, 12, 26]
     frames = _decode_frames(dst / "videos" / "observation.images.top" / "chunk-000" / "file-000.mp4")
-    assert len(frames) == 19
+    assert len(frames) == 42
     assert frames[0][1][0] > 150
-    assert frames[6][1][1] > 150
-    assert abs(frames[6][0] - 0.6) < 0.06
+    assert frames[12][1][1] > 150
+    assert abs(frames[12][0] - 1.2) < 0.06
 
 
 def test_stats_aggregation_weighted_and_bool_image() -> None:
@@ -530,8 +543,8 @@ def _create_native_v30_numeric(root: Path, lengths: list[int]) -> Path:
         for fi in range(length):
             rows.append(
                 {
-                    "observation.state": [float(ep), float(fi)],
-                    "action": [float(ep) + 0.1, float(fi) * 0.2],
+                    "observation.state": [float(ep) + float(fi) * 0.05, float(fi) * 0.1],
+                    "action": [float(ep) + 0.1 + float(fi) * 0.07, float(fi) * 0.2],
                     "episode_index": ep,
                     "frame_index": fi,
                     "timestamp": fi / 10.0,
@@ -551,7 +564,24 @@ def _create_native_v30_numeric(root: Path, lengths: list[int]) -> Path:
                 "dataset_to_index": index,
             }
         )
-    pq.write_table(pa.Table.from_pylist(rows), root / "data" / "chunk-000" / "file-000.parquet")
+    pq.write_table(
+        pa.table(
+            {
+                "observation.state": pa.array(
+                    [row["observation.state"] for row in rows], type=pa.list_(pa.float32(), 2)
+                ),
+                "action": pa.array(
+                    [row["action"] for row in rows], type=pa.list_(pa.float32(), 2)
+                ),
+                "episode_index": pa.array([row["episode_index"] for row in rows], type=pa.int64()),
+                "frame_index": pa.array([row["frame_index"] for row in rows], type=pa.int64()),
+                "timestamp": pa.array([row["timestamp"] for row in rows], type=pa.float32()),
+                "index": pa.array([row["index"] for row in rows], type=pa.int64()),
+                "task_index": pa.array([row["task_index"] for row in rows], type=pa.int64()),
+            }
+        ),
+        root / "data" / "chunk-000" / "file-000.parquet",
+    )
     pq.write_table(
         pa.Table.from_pylist(records),
         root / "meta" / "episodes" / "chunk-000" / "file-000.parquet",
@@ -1096,7 +1126,7 @@ def test_av1_v21_concat_when_supported(tmp_path: Path) -> None:
 
 
 def test_roundtrip_v30_to_v21_to_v30_native(tmp_path: Path) -> None:
-    src = _create_native_v30_numeric(tmp_path / "native_v30", [4, 5])
+    src = _create_native_v30_numeric(tmp_path / "native_v30", [12, 14])
     mid = tmp_path / "native_v21"
     convert_lerobot_dataset(src, mid, ConvertConfig(to_version="v2.1", verify_all=True))
     back = tmp_path / "native_v30_back"
@@ -1219,7 +1249,7 @@ def test_duplicate_task_text_fails_v21_to_v30(tmp_path: Path) -> None:
 
 
 def test_load_and_inspect_accept_official_and_legacy_tasks_parquet(tmp_path: Path) -> None:
-    src = create_v21_dataset(tmp_path / "legacy_src", episode_lengths=[4, 4], video_keys=[])
+    src = create_v21_dataset(tmp_path / "legacy_src", episode_lengths=[12, 12], video_keys=[])
     official = tmp_path / "legacy_v30"
     convert_v21_to_v30(src, official, ConvertConfig(verify_all=True))
     assert inspect_lerobot_dataset(official, InspectConfig(check_all_episodes=True)).overall_status == (

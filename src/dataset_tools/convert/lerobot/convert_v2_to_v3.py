@@ -15,7 +15,6 @@ from typing import Any
 import jsonlines
 import numpy as np
 import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from dataset_tools.common.findings import Findings
@@ -36,6 +35,7 @@ from dataset_tools.convert.lerobot.schema import (
     DEFAULT_VIDEO_FILES_SIZE_IN_MB,
     LEROBOT_V21,
     LEROBOT_V30,
+    STAT_KEYS,
     V21_DATA_PATH_TEMPLATE,
     V21_EPISODES_PATH,
     V21_EPISODES_STATS_PATH,
@@ -49,8 +49,17 @@ from dataset_tools.convert.lerobot.schema import (
     ConvertConfig,
     ConvertReport,
     VideoConversionStats,
+    check_convert_episode_tasks,
+    episode_count_problems,
     flatten_dict,
+    missing_required_fields,
+    parse_stats_count,
+    report_count_problems,
+    require_fields,
+    require_task_text,
+    require_valid_indices,
     to_serializable,
+    undeclared_required_fields,
     validate_path_within_root,
     validate_video_key,
     video_feature_meta,
@@ -62,7 +71,6 @@ from dataset_tools.convert.lerobot.video import (
     probe_video,
 )
 
-_STAT_KEYS = ("min", "max", "mean", "std", "count")
 _ROW_GROUP_ROWS = 65536
 
 
@@ -100,7 +108,7 @@ def load_v21_tasks(root: Path) -> list[tuple[int, str]]:
             if task_index in seen:
                 raise ValueError(f"Duplicate task_index={task_index} in {tasks_path}")
             seen.add(task_index)
-            task_text = str(row.get("task", ""))
+            task_text = require_task_text(row.get("task"), task_index)
             if task_text in seen_text:
                 raise ValueError(f"Duplicate task text {task_text!r} in {tasks_path}")
             seen_text.add(task_text)
@@ -241,16 +249,6 @@ def _finite_or_raise(arr: np.ndarray, label: str) -> None:
         raise ValueError(f"Non-finite values in {label}")
 
 
-def _count_value(raw: Any, label: str) -> int:
-    arr = np.asarray(raw).reshape(-1)
-    if arr.size == 0:
-        raise ValueError(f"Empty count in {label}")
-    count = int(arr[0])
-    if count <= 0:
-        raise ValueError(f"Illegal count {count} in {label}")
-    return count
-
-
 def aggregate_episode_stats(
     stats_by_ep: dict[int, dict[str, Any]],
     episode_indices: list[int],
@@ -262,23 +260,24 @@ def aggregate_episode_stats(
         for feature, feat_stats in stats.items():
             if not isinstance(feat_stats, dict):
                 raise TypeError(f"Episode {ep_idx} stats for '{feature}' is not an object")
-            missing = [key for key in _STAT_KEYS if key not in feat_stats]
+            missing = [key for key in STAT_KEYS if key not in feat_stats]
             if missing:
                 raise ValueError(
                     f"Episode {ep_idx} stats for '{feature}' missing fields {missing}"
                 )
-            count = _count_value(feat_stats["count"], f"episode {ep_idx} {feature}.count")
+            count = parse_stats_count(feat_stats["count"], f"episode {ep_idx} {feature}.count")
             mean = _as_float_array(feat_stats["mean"])
             std = _as_float_array(feat_stats["std"])
             min_v = np.asarray(feat_stats["min"])
             max_v = np.asarray(feat_stats["max"])
             _finite_or_raise(mean, f"episode {ep_idx} {feature}.mean")
             _finite_or_raise(std, f"episode {ep_idx} {feature}.std")
-            if min_v.dtype != np.bool_ and not (
+            min_is_bool = min_v.dtype == np.bool_ or (
                 min_v.dtype == object
                 and min_v.size > 0
                 and isinstance(min_v.reshape(-1)[0], (bool, np.bool_))
-            ):
+            )
+            if not min_is_bool:
                 _finite_or_raise(np.asarray(min_v, dtype=np.float64), f"episode {ep_idx} {feature}.min")
                 _finite_or_raise(np.asarray(max_v, dtype=np.float64), f"episode {ep_idx} {feature}.max")
             if mean.shape != std.shape:
@@ -294,9 +293,7 @@ def aggregate_episode_stats(
                     "var": np.square(std),
                     "min": min_v.copy(),
                     "max": max_v.copy(),
-                    "min_is_bool": min_v.dtype == np.bool_ or (
-                        min_v.dtype == object and min_v.size > 0 and isinstance(min_v.reshape(-1)[0], (bool, np.bool_))
-                    ),
+                    "min_is_bool": min_is_bool,
                     "quantiles": {
                         key: _as_float_array(val)
                         for key, val in feat_stats.items()
@@ -317,8 +314,8 @@ def aggregate_episode_stats(
                 + count * (np.square(std) + np.square(mean - new_mean))
             ) / total
             acc["mean"] = new_mean
+            prev_count = acc["count"]
             acc["count"] = total
-            prev_count = acc["count"] - count
             if acc["min_is_bool"]:
                 acc["min"] = np.logical_and(np.asarray(acc["min"], dtype=bool), np.asarray(min_v, dtype=bool))
                 acc["max"] = np.logical_or(np.asarray(acc["max"], dtype=bool), np.asarray(max_v, dtype=bool))
@@ -362,6 +359,7 @@ def aggregate_episode_stats(
 def _stats_findings(
     episodes: list[dict[str, Any]],
     stats_by_ep: dict[int, dict[str, Any]] | None,
+    features: dict[str, Any],
     *,
     strict: bool,
 ) -> tuple[dict[int, dict[str, Any]], list[int], Findings]:
@@ -394,6 +392,10 @@ def _stats_findings(
             f"{msg}，已按空 stats 写入 meta/episodes parquet",
             detail={"missing_episodes": missing[:20]},
         )
+    lengths = {int(rec["episode_index"]): int(rec["length"]) for rec in episodes}
+    report_count_problems(
+        findings, episode_count_problems(resolved, lengths, features), strict=strict
+    )
     return resolved, missing, findings
 
 
@@ -430,7 +432,7 @@ def _write_stats_json(
         )
     try:
         aggregated = aggregate_episode_stats(stats_by_ep, usable)
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         if strict:
             raise ValueError(f"全局 stats 聚合失败: {exc}（已启用 --strict，中止转换）") from exc
         findings.warn("stats", "GLOBAL_STATS_AGGREGATION_FAILED", str(exc))
@@ -447,28 +449,6 @@ def _write_stats_json(
     out_path.write_text(json.dumps(aggregated, indent=4, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def _column_matches_range(column: pa.Array, start: int) -> bool:
-    n = len(column)
-    if n == 0:
-        return True
-    if column.null_count:
-        return False
-    if column.type != pa.int64():
-        try:
-            column = pc.cast(column, pa.int64())
-        except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
-            return False
-    first = column[0].as_py()
-    last = column[n - 1].as_py()
-    if first != start or last != start + n - 1:
-        return False
-    if n == 1:
-        return True
-    steps = pc.subtract(column.slice(1, n - 1), column.slice(0, n - 1))
-    matched = pc.all(pc.equal(steps, 1)).as_py()
-    return matched is True
-
-
 class _EpisodeRowValidator:
     """Validate one episode's parquet rows without materializing Python lists."""
 
@@ -481,42 +461,25 @@ class _EpisodeRowValidator:
         expected_index_start: int,
         valid_tasks: set[int],
     ) -> None:
-        self.cols = set(schema.names)
+        self.ts_pos = schema.get_field_index("timestamp")
         self.episode_index = episode_index
         self.length = length
         self.expected_index_start = expected_index_start
         self.valid_tasks = valid_tasks
         self.seen = 0
         self.prev_ts: float | None = None
-        self.unknown_tasks: set[int] = set()
 
     def feed(self, batch: pa.RecordBatch) -> None:
-        if "episode_index" in self.cols and batch.num_rows:
-            col = batch.column(batch.schema.get_field_index("episode_index"))
-            matched = pc.all(pc.equal(col, self.episode_index)).as_py()
-            if matched is not True:
-                raise ValueError(
-                    f"Episode {self.episode_index}: parquet episode_index column does not match"
-                )
-        if "frame_index" in self.cols and batch.num_rows:
-            col = batch.column(batch.schema.get_field_index("frame_index"))
-            if not _column_matches_range(col, self.seen):
-                raise ValueError(
-                    f"Episode {self.episode_index}: frame_index is not contiguous from 0"
-                )
-        if "index" in self.cols and batch.num_rows:
-            col = batch.column(batch.schema.get_field_index("index"))
-            start = self.expected_index_start + self.seen
-            if not _column_matches_range(col, start):
-                raise ValueError(
-                    f"Episode {self.episode_index}: global index is not contiguous "
-                    f"(expected {start}..{start + batch.num_rows - 1})"
-                )
-        if "timestamp" in self.cols and batch.num_rows:
+        require_valid_indices(
+            batch,
+            self.episode_index,
+            index_start=self.expected_index_start,
+            valid_tasks=self.valid_tasks,
+            offset=self.seen,
+        )
+        if self.ts_pos >= 0 and batch.num_rows:
             ts = np.asarray(
-                batch.column(batch.schema.get_field_index("timestamp")).to_numpy(
-                    zero_copy_only=False
-                ),
+                batch.column(self.ts_pos).to_numpy(zero_copy_only=False),
                 dtype=np.float64,
             )
             if not np.isfinite(ts).all():
@@ -526,9 +489,6 @@ class _EpisodeRowValidator:
             if np.any(np.diff(ts) < -1e-12):
                 raise ValueError(f"Episode {self.episode_index}: timestamp is not monotonic")
             self.prev_ts = float(ts[-1])
-        if "task_index" in self.cols and self.valid_tasks and batch.num_rows:
-            unique = pc.unique(batch.column(batch.schema.get_field_index("task_index")))
-            self.unknown_tasks.update(int(v) for v in unique.to_pylist() if v is not None)
         self.seen += batch.num_rows
 
     def finish(self) -> None:
@@ -537,12 +497,6 @@ class _EpisodeRowValidator:
                 f"Episode {self.episode_index}: parquet row count ({self.seen}) "
                 f"!= episode length ({self.length})"
             )
-        unknown = sorted(self.unknown_tasks - self.valid_tasks) if self.valid_tasks else []
-        if unknown:
-            raise ValueError(
-                f"Episode {self.episode_index}: task_index references undefined tasks {unknown[:5]}"
-            )
-
 
 def _unify_schema(schema: pa.Schema, other: pa.Schema, path: Path) -> pa.Schema:
     if schema.equals(other, check_metadata=False):
@@ -668,6 +622,10 @@ def _convert_data(
                         f"Episode {episode_index}: parquet row count ({num_rows}) "
                         f"!= episode length ({length})"
                     )
+                require_fields(
+                    missing_required_fields(parquet_file.schema_arrow.names),
+                    f"Episode {episode_index}: parquet",
+                )
                 schema = (
                     parquet_file.schema_arrow
                     if schema is None
@@ -705,15 +663,16 @@ def _convert_data(
             with pq.ParquetWriter(dest_path, schema) as writer:
                 for episode_index, parquet_file, length, expected_index_start in opened:
                     validator = _EpisodeRowValidator(
-                        parquet_file.schema_arrow,
+                        schema,
                         episode_index=episode_index,
                         length=length,
                         expected_index_start=expected_index_start,
                         valid_tasks=valid_tasks,
                     )
                     for batch in parquet_file.iter_batches(batch_size=_ROW_GROUP_ROWS):
+                        batch = _align_batch(batch, schema)
                         validator.feed(batch)
-                        pending_batches.append(_align_batch(batch, schema))
+                        pending_batches.append(batch)
                         pending_rows += batch.num_rows
                         if pending_rows >= _ROW_GROUP_ROWS:
                             _flush_row_group(writer)
@@ -1139,6 +1098,7 @@ def convert_v21_to_v30(
     data_size_mb = float(info.get("data_files_size_in_mb") or DEFAULT_DATA_FILES_SIZE_IN_MB)
     video_size_mb = float(info.get("video_files_size_in_mb") or DEFAULT_VIDEO_FILES_SIZE_IN_MB)
     _validate_convert_limits(info, chunks_size, data_size_mb, video_size_mb)
+    require_fields(undeclared_required_fields(info.get("features")), "meta/info.json")
 
     declared_frames = info.get("total_frames")
     actual_frames = sum(int(rec["length"]) for rec in episodes)
@@ -1156,9 +1116,10 @@ def convert_v21_to_v30(
     video_stats: list[VideoConversionStats] = []
     try:
         stats_by_ep, missing_stats, f_stats = _stats_findings(
-            episodes, load_v21_episode_stats(src), strict=cfg.strict
+            episodes, load_v21_episode_stats(src), info.get("features") or {}, strict=cfg.strict
         )
         findings.extend(f_stats)
+        check_convert_episode_tasks(findings, episodes, strict=cfg.strict)
         total_tasks = _convert_tasks(tasks, tmp_dir)
         total_frames, data_placements = _convert_data(
             src, tmp_dir, episodes, chunks_size, data_template, data_size_mb, valid_tasks

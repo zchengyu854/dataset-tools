@@ -109,7 +109,7 @@ def _create_synthetic_v30_dataset(
     """Create a realistic synthetic LeRobot v3.0 dataset on disk."""
     from dataset_tools.convert.lerobot.video import canonical_codec_name
 
-    lengths = episode_lengths or [10, 12, 8, 10, 10]
+    lengths = episode_lengths or [10, 12, 10, 10, 10]
     vkeys = video_keys if video_keys is not None else ["observation.images.top", "observation.images.wrist"]
     width, height = 64, 48
     tasks_list = ["pick up cube", "place cube in bin"]
@@ -144,11 +144,17 @@ def _create_synthetic_v30_dataset(
         task_idx = ep_idx % len(tasks_list)
         from_idx = global_idx
         to_idx = global_idx + ep_len
+        ep_states: list[list[float]] = []
+        ep_actions: list[list[float]] = []
         for fi in range(ep_len):
+            state = [float(ep_idx) + float(fi) * 0.05, float(fi) * 0.1]
+            action = [float(ep_idx) + 0.5 + float(fi) * 0.07, float(fi) * 0.2]
+            ep_states.append(state)
+            ep_actions.append(action)
             data_rows.append(
                 {
-                    "observation.state": [float(ep_idx), float(fi) * 0.1],
-                    "action": [float(ep_idx) + 0.5, float(fi) * 0.2],
+                    "observation.state": state,
+                    "action": action,
                     "episode_index": ep_idx,
                     "frame_index": fi,
                     "timestamp": float(fi) / float(fps),
@@ -176,16 +182,46 @@ def _create_synthetic_v30_dataset(
             ep_rec[f"videos/{vk}/to_timestamp"] = to_ts
 
         if include_stats:
-            ep_rec["stats/action/min"] = [float(ep_idx), 0.0]
-            ep_rec["stats/action/max"] = [float(ep_idx) + 1.0, float(ep_len) * 0.2]
-            ep_rec["stats/action/mean"] = [float(ep_idx) + 0.5, float(ep_len) * 0.1]
-            ep_rec["stats/action/std"] = [0.1, 0.1]
+            action_arr = np.asarray(ep_actions, dtype=np.float64)
+            state_arr = np.asarray(ep_states, dtype=np.float64)
+            ep_rec["stats/action/min"] = action_arr.min(axis=0).tolist()
+            ep_rec["stats/action/max"] = action_arr.max(axis=0).tolist()
+            ep_rec["stats/action/mean"] = action_arr.mean(axis=0).tolist()
+            ep_rec["stats/action/std"] = action_arr.std(axis=0).tolist()
             ep_rec["stats/action/count"] = [ep_len]
+            ep_rec["stats/observation.state/min"] = state_arr.min(axis=0).tolist()
+            ep_rec["stats/observation.state/max"] = state_arr.max(axis=0).tolist()
+            ep_rec["stats/observation.state/mean"] = state_arr.mean(axis=0).tolist()
+            ep_rec["stats/observation.state/std"] = state_arr.std(axis=0).tolist()
+            ep_rec["stats/observation.state/count"] = [ep_len]
 
         episode_rows.append(ep_rec)
 
     pq.write_table(
-        pa.Table.from_pylist(data_rows),
+        pa.table(
+            {
+                "observation.state": pa.array(
+                    [row["observation.state"] for row in data_rows],
+                    type=pa.list_(pa.float32(), 2),
+                ),
+                "action": pa.array(
+                    [row["action"] for row in data_rows], type=pa.list_(pa.float32(), 2)
+                ),
+                "episode_index": pa.array(
+                    [row["episode_index"] for row in data_rows], type=pa.int64()
+                ),
+                "frame_index": pa.array(
+                    [row["frame_index"] for row in data_rows], type=pa.int64()
+                ),
+                "timestamp": pa.array(
+                    [row["timestamp"] for row in data_rows], type=pa.float32()
+                ),
+                "index": pa.array([row["index"] for row in data_rows], type=pa.int64()),
+                "task_index": pa.array(
+                    [row["task_index"] for row in data_rows], type=pa.int64()
+                ),
+            }
+        ),
         root / "data" / "chunk-000" / "file-000.parquet",
     )
     pq.write_table(
@@ -208,9 +244,28 @@ def _create_synthetic_v30_dataset(
         )
 
     # 4. meta/stats.json
-    (root / "meta" / "stats.json").write_text(
-        json.dumps({"action": {"mean": [1.0, 0.5]}}, indent=2), encoding="utf-8"
-    )
+    if data_rows:
+        all_actions = np.asarray([row["action"] for row in data_rows], dtype=np.float64)
+        all_states = np.asarray([row["observation.state"] for row in data_rows], dtype=np.float64)
+        stats_json = {
+            "action": {
+                "min": all_actions.min(axis=0).tolist(),
+                "max": all_actions.max(axis=0).tolist(),
+                "mean": all_actions.mean(axis=0).tolist(),
+                "std": all_actions.std(axis=0).tolist(),
+                "count": [len(data_rows)],
+            },
+            "observation.state": {
+                "min": all_states.min(axis=0).tolist(),
+                "max": all_states.max(axis=0).tolist(),
+                "mean": all_states.mean(axis=0).tolist(),
+                "std": all_states.std(axis=0).tolist(),
+                "count": [len(data_rows)],
+            },
+        }
+    else:
+        stats_json = {}
+    (root / "meta" / "stats.json").write_text(json.dumps(stats_json, indent=2), encoding="utf-8")
 
     # 5. meta/info.json
     features: dict = {
@@ -271,7 +326,7 @@ def test_convert_v30_to_v21_keyframe_aligned_auto_copy(tmp_path: Path) -> None:
     assert report.source_version == "v3.0"
     assert report.target_version == "v2.1"
     assert report.total_episodes == 5
-    assert report.total_frames == 50
+    assert report.total_frames == 52
     assert report.total_tasks == 2
 
     # Source remains untouched (non-destructive)
@@ -308,11 +363,11 @@ def test_convert_v30_to_v21_keyframe_aligned_auto_copy(tmp_path: Path) -> None:
     ]
     with jsonlines.open(dst / "meta" / "episodes.jsonl") as r:
         eps = list(r)
-    assert [e["length"] for e in eps] == [10, 12, 8, 10, 10]
+    assert [e["length"] for e in eps] == [10, 12, 10, 10, 10]
     with jsonlines.open(dst / "meta" / "episodes_stats.jsonl") as r:
         ep_stats = list(r)
     assert len(ep_stats) == 5
-    assert ep_stats[2]["stats"]["action"]["count"] == [8]
+    assert ep_stats[2]["stats"]["action"]["count"] == [10]
     assert (dst / "meta" / "stats.json").is_file()
     assert (dst / "images" / "readme.txt").read_text(encoding="utf-8") == "ancillary"
 
@@ -330,7 +385,7 @@ def test_convert_v30_to_v21_keyframe_aligned_auto_copy(tmp_path: Path) -> None:
 
 def test_convert_v30_to_v21_non_keyframe_gop_auto_reencode_exact_frames(tmp_path: Path) -> None:
     """Reproduces NVIDIA issue #828 (GOP=250): auto mode re-encodes with exact frame accuracy."""
-    lengths = [10, 12, 8, 10]
+    lengths = [10, 12, 10, 10]
     src = _create_synthetic_v30_dataset(
         tmp_path / "gop250_ds",
         episode_lengths=lengths,
@@ -397,7 +452,7 @@ def test_missing_stats_warn_and_strict_fail(tmp_path: Path) -> None:
 
 def test_overwrite_guard(tmp_path: Path) -> None:
     src = _create_synthetic_v30_dataset(
-        tmp_path / "guard_ds", episode_lengths=[5, 5], video_keys=[]
+        tmp_path / "guard_ds", episode_lengths=[12, 12], video_keys=[]
     )
     dst = tmp_path / "guard_out"
     convert_lerobot_dataset(src, dst)
@@ -412,7 +467,7 @@ def test_overwrite_guard(tmp_path: Path) -> None:
 def test_inspect_v30_and_corrupted_v21(tmp_path: Path) -> None:
     """Inspect supports both v3.0 and v2.1, and catches corrupted/missing files."""
     src = _create_synthetic_v30_dataset(
-        tmp_path / "v3_ds", episode_lengths=[6, 6, 6, 6, 6], video_keys=["observation.images.top"]
+        tmp_path / "v3_ds", episode_lengths=[12, 12, 12, 12, 12], video_keys=["observation.images.top"]
     )
     v3_report = inspect_lerobot_dataset(src)
     assert v3_report.codebase_version == "v3.0"
@@ -437,7 +492,7 @@ def test_batch_convert_and_sampled_vs_all_inspect(tmp_path: Path) -> None:
     for i in range(5):
         _create_synthetic_v30_dataset(
             parent / f"ds_{i:02d}",
-            episode_lengths=[5, 5, 5, 5],
+            episode_lengths=[12, 12, 12, 12],
             video_keys=["observation.images.top"],
         )
 
@@ -472,7 +527,7 @@ def test_batch_convert_and_sampled_vs_all_inspect(tmp_path: Path) -> None:
 def test_cli_lerobot_convert_and_inspect(tmp_path: Path) -> None:
     runner = CliRunner()
     src = _create_synthetic_v30_dataset(
-        tmp_path / "cli_v3", episode_lengths=[6, 6, 6, 6], video_keys=["observation.images.top"]
+        tmp_path / "cli_v3", episode_lengths=[12, 12, 12, 12], video_keys=["observation.images.top"]
     )
     dst = tmp_path / "cli_v21"
     out_json = tmp_path / "inspect.json"
@@ -496,7 +551,7 @@ def test_av1_libdav1d_lossless_remux_and_codec_normalization(tmp_path: Path) -> 
     """AV1 videos (decoded by libdav1d) remux losslessly with opaque=True and canonicalize to av1."""
     src = _create_synthetic_v30_dataset(
         tmp_path / "av1_v3",
-        episode_lengths=[6, 6, 6],
+        episode_lengths=[12, 12, 12],
         gop_size=1,
         vcodec="libsvtav1",
         video_keys=["observation.images.top"],
@@ -531,7 +586,7 @@ def test_v30_omitted_video_path_populates_v21_template(tmp_path: Path) -> None:
     """If v3.0 info.json omits video_path but has video features, v2.1 info.json sets template."""
     src = _create_synthetic_v30_dataset(
         tmp_path / "no_vpath_v3",
-        episode_lengths=[5, 5],
+        episode_lengths=[12, 12],
         video_keys=["observation.images.top"],
     )
     info_path = src / "meta" / "info.json"
@@ -588,7 +643,7 @@ def test_roundtrip_v30_to_v21_to_v30(tmp_path: Path) -> None:
     src_v3, dst_v21 = _v21_from_synthetic_v30(
         tmp_path,
         "roundtrip",
-        episode_lengths=[6, 8, 5],
+        episode_lengths=[12, 14, 16],
         video_keys=["observation.images.top"],
         gop_size=1,
     )
@@ -600,13 +655,13 @@ def test_roundtrip_v30_to_v21_to_v30(tmp_path: Path) -> None:
     assert report.source_version == "v2.1"
     assert report.target_version == "v3.0"
     assert report.total_episodes == 3
-    assert report.total_frames == 19
+    assert report.total_frames == 42
 
     inspect = inspect_lerobot_dataset(dst_v3, InspectConfig(check_all_episodes=True))
     assert inspect.overall_status == Severity.PASS
     assert inspect.codebase_version == "v3.0"
     assert inspect.total_episodes == 3
-    assert inspect.total_frames == 19
+    assert inspect.total_frames == 42
     assert inspect.total_tasks == 2
 
     info = json.loads((dst_v3 / "meta" / "info.json").read_text(encoding="utf-8"))
@@ -625,7 +680,7 @@ def test_roundtrip_v30_to_v21_to_v30(tmp_path: Path) -> None:
     assert int(tasks_df.loc["pick up cube", "task_index"]) == 0
     assert int(tasks_df.loc["place cube in bin", "task_index"]) == 1
     records = load_v30_episode_records(dst_v3)
-    assert [r["length"] for r in records] == [6, 8, 5]
+    assert [r["length"] for r in records] == [12, 14, 16]
     running = 0
     fps = 10.0
     frames_before = 0
@@ -641,7 +696,7 @@ def test_roundtrip_v30_to_v21_to_v30(tmp_path: Path) -> None:
 
     vid = dst_v3 / "videos" / "observation.images.top" / "chunk-000" / "file-000.mp4"
     assert vid.is_file()
-    assert probe_video(vid).frame_count == 19
+    assert probe_video(vid).frame_count == 42
     assert (dst_v3 / "data" / "chunk-000" / "file-000.parquet").is_file()
     assert (dst_v3 / "meta" / "stats.json").is_file()
     src_info = json.loads((src_v3 / "meta" / "info.json").read_text(encoding="utf-8"))
@@ -652,7 +707,7 @@ def test_convert_v21_to_v30_explicit_and_auto(tmp_path: Path) -> None:
     _, dst_v21 = _v21_from_synthetic_v30(
         tmp_path,
         "direct",
-        episode_lengths=[5, 5],
+        episode_lengths=[12, 12],
         video_keys=["observation.images.top"],
     )
 
@@ -749,7 +804,7 @@ def test_v21_to_v30_shard_rollover_keeps_boundary_episode_on_new_file(tmp_path: 
     _, dst_v21 = _v21_from_synthetic_v30(
         tmp_path,
         "shard",
-        episode_lengths=[6, 8, 5, 7],
+        episode_lengths=[12, 14, 16, 18],
         video_keys=["observation.images.top"],
         gop_size=1,
     )
@@ -1102,7 +1157,7 @@ def test_inspect_full_scan_catches_unsampled_length_errors(tmp_path: Path) -> No
 def test_inspect_fps_shape_and_video_info_checks(tmp_path: Path) -> None:
     src = _create_synthetic_v30_dataset(
         tmp_path / "meta_v3",
-        episode_lengths=[5, 5, 5, 5, 5],
+        episode_lengths=[12, 12, 12, 12, 12],
         video_keys=["observation.images.top"],
     )
     info_path = src / "meta" / "info.json"
@@ -1171,3 +1226,319 @@ def test_inspect_fps_shape_and_video_info_checks(tmp_path: Path) -> None:
     assert inspect_lerobot_dataset(dst).overall_status == Severity.PASS
 
 
+def _v30_data_path(root: Path) -> Path:
+    return root / "data" / "chunk-000" / "file-000.parquet"
+
+
+def _rewrite_v30_column(root: Path, column: str, values: list) -> None:
+    path = _v30_data_path(root)
+    table = pq.read_table(path)
+    idx = table.schema.get_field_index(column)
+    field = table.schema.field(column)
+    table = table.set_column(idx, field, pa.array(values, type=field.type))
+    pq.write_table(table, path)
+
+
+def _episode_row_slice(table: pa.Table, episode_index: int) -> tuple[int, int]:
+    ep = table.column("episode_index").to_pylist()
+    start = ep.index(episode_index)
+    end = start
+    while end < len(ep) and ep[end] == episode_index:
+        end += 1
+    return start, end
+
+
+def test_inspect_flags_nonfinite_action_and_observation(tmp_path: Path) -> None:
+    src = _create_synthetic_v30_dataset(
+        tmp_path / "nan_v3", episode_lengths=[12, 12, 12], video_keys=[]
+    )
+    table = pq.read_table(_v30_data_path(src))
+    actions = table.column("action").to_pylist()
+    states = table.column("observation.state").to_pylist()
+    actions[0] = [float("nan"), actions[0][1]]
+    states[1] = [float("inf"), states[1][1]]
+    _rewrite_v30_column(src, "action", actions)
+    _rewrite_v30_column(src, "observation.state", states)
+
+    report = inspect_lerobot_dataset(src, InspectConfig(check_all_episodes=True))
+    assert report.overall_status == Severity.FAIL
+    assert "FEATURE_NONFINITE" in _finding_codes(report)
+
+
+def test_inspect_flags_feature_dtype_mismatch(tmp_path: Path) -> None:
+    src = _create_synthetic_v30_dataset(
+        tmp_path / "dtype_v3", episode_lengths=[12, 12, 12], video_keys=[]
+    )
+    info_path = src / "meta" / "info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    info["features"]["action"]["dtype"] = "int64"
+    info_path.write_text(json.dumps(info), encoding="utf-8")
+
+    report = inspect_lerobot_dataset(src, InspectConfig(check_all_episodes=True))
+    assert report.overall_status == Severity.FAIL
+    assert "FEATURE_DTYPE_MISMATCH" in _finding_codes(report)
+
+
+def test_inspect_flags_timestamp_fps_drop_and_drift(tmp_path: Path) -> None:
+    src = _create_synthetic_v30_dataset(
+        tmp_path / "ts_v3", episode_lengths=[12, 12, 12], video_keys=[]
+    )
+    table = pq.read_table(_v30_data_path(src))
+    timestamps = table.column("timestamp").to_pylist()
+    start, _ = _episode_row_slice(table, 0)
+    timestamps[start + 3] = timestamps[start + 2]  # dropped interval / zero dt
+    timestamps[start + 8] = float(timestamps[start + 8]) + 0.25  # drift vs 1/fps
+    _rewrite_v30_column(src, "timestamp", timestamps)
+
+    report = inspect_lerobot_dataset(src, InspectConfig(check_all_episodes=True))
+    assert report.overall_status == Severity.FAIL
+    assert "TIMESTAMP_INTERVAL_INVALID" in _finding_codes(report)
+
+
+def test_inspect_flags_frozen_idle_dead_saturated_and_spiky_actions(tmp_path: Path) -> None:
+    frozen = _create_synthetic_v30_dataset(
+        tmp_path / "frozen_v3", episode_lengths=[24, 24, 24], video_keys=[]
+    )
+    table = pq.read_table(_v30_data_path(frozen))
+    actions = table.column("action").to_pylist()
+    start, end = _episode_row_slice(table, 0)
+    frozen_value = list(actions[start])
+    for i in range(start, end):
+        actions[i] = list(frozen_value)
+    _rewrite_v30_column(frozen, "action", actions)
+    frozen_report = inspect_lerobot_dataset(frozen, InspectConfig(check_all_episodes=True))
+    assert "ACTION_FROZEN" in _finding_codes(frozen_report)
+
+    idle = _create_synthetic_v30_dataset(
+        tmp_path / "idle_v3", episode_lengths=[40, 40, 40], video_keys=[]
+    )
+    table = pq.read_table(_v30_data_path(idle))
+    actions = table.column("action").to_pylist()
+    start, end = _episode_row_slice(table, 0)
+    idle_value = list(actions[start])
+    for i in range(start, start + 8):
+        actions[i] = list(idle_value)
+    end_value = list(actions[end - 1])
+    for i in range(end - 8, end):
+        actions[i] = list(end_value)
+    mid = start + 16
+    mid_value = list(actions[mid])
+    for i in range(mid, mid + 12):
+        actions[i] = list(mid_value)
+    _rewrite_v30_column(idle, "action", actions)
+    idle_report = inspect_lerobot_dataset(idle, InspectConfig(check_all_episodes=True))
+    idle_codes = _finding_codes(idle_report)
+    assert "ACTION_IDLE" in idle_codes
+    assert "ACTION_FROZEN" in idle_codes
+
+    dead = _create_synthetic_v30_dataset(
+        tmp_path / "dead_v3", episode_lengths=[24, 24, 24], video_keys=[]
+    )
+    table = pq.read_table(_v30_data_path(dead))
+    actions = table.column("action").to_pylist()
+    start, end = _episode_row_slice(table, 0)
+    for i in range(start, end):
+        actions[i] = [1.25, actions[i][1]]
+    _rewrite_v30_column(dead, "action", actions)
+    dead_report = inspect_lerobot_dataset(dead, InspectConfig(check_all_episodes=True))
+    assert "FEATURE_DEAD_CHANNEL" in _finding_codes(dead_report)
+
+    sat = _create_synthetic_v30_dataset(
+        tmp_path / "sat_v3", episode_lengths=[24, 24, 24], video_keys=[]
+    )
+    table = pq.read_table(_v30_data_path(sat))
+    actions = table.column("action").to_pylist()
+    start, end = _episode_row_slice(table, 0)
+    for i in range(start, end):
+        #  channel 0 sits on the clip limit for most frames, channel 1 still moves
+        actions[i] = [10.0 if i < end - 2 else 10.0 + 0.1 * (i - start), float(i - start)]
+    _rewrite_v30_column(sat, "action", actions)
+    sat_report = inspect_lerobot_dataset(sat, InspectConfig(check_all_episodes=True))
+    assert "ACTION_SATURATED" in _finding_codes(sat_report)
+
+    spike = _create_synthetic_v30_dataset(
+        tmp_path / "spike_v3", episode_lengths=[24, 24, 24], video_keys=[]
+    )
+    table = pq.read_table(_v30_data_path(spike))
+    actions = table.column("action").to_pylist()
+    start, _ = _episode_row_slice(table, 0)
+    actions[start + 10] = [actions[start + 10][0] + 80.0, actions[start + 10][1]]
+    _rewrite_v30_column(spike, "action", actions)
+    spike_report = inspect_lerobot_dataset(spike, InspectConfig(check_all_episodes=True))
+    assert "ACTION_SPIKE" in _finding_codes(spike_report)
+
+
+def test_inspect_flags_stats_mismatch_and_zero_std(tmp_path: Path) -> None:
+    mismatch = _create_synthetic_v30_dataset(
+        tmp_path / "stats_mismatch_v3", episode_lengths=[12, 12, 12], video_keys=[]
+    )
+    ep_path = next((mismatch / "meta" / "episodes").glob("chunk-*/file-*.parquet"))
+    table = pq.read_table(ep_path)
+    means = table.column("stats/action/mean").to_pylist()
+    means[0] = [999.0, 999.0]
+    table = table.set_column(
+        table.schema.get_field_index("stats/action/mean"),
+        "stats/action/mean",
+        pa.array(means),
+    )
+    pq.write_table(table, ep_path)
+    mismatch_report = inspect_lerobot_dataset(mismatch, InspectConfig(check_all_episodes=True))
+    assert "STATS_VALUE_MISMATCH" in _finding_codes(mismatch_report)
+
+    zero_std = _create_synthetic_v30_dataset(
+        tmp_path / "stats_zero_v3", episode_lengths=[12, 12, 12], video_keys=[]
+    )
+    ep_path = next((zero_std / "meta" / "episodes").glob("chunk-*/file-*.parquet"))
+    table = pq.read_table(ep_path)
+    stds = table.column("stats/action/std").to_pylist()
+    stds[0] = [0.0, 0.0]
+    table = table.set_column(
+        table.schema.get_field_index("stats/action/std"),
+        "stats/action/std",
+        pa.array(stds),
+    )
+    pq.write_table(table, ep_path)
+    zero_report = inspect_lerobot_dataset(zero_std, InspectConfig(check_all_episodes=True))
+    assert "STATS_STD_ZERO" in _finding_codes(zero_report)
+
+
+def test_inspect_flags_short_duplicate_episodes_and_empty_task(tmp_path: Path) -> None:
+    short = _create_synthetic_v30_dataset(
+        tmp_path / "short_v3", episode_lengths=[5, 12, 12], video_keys=[]
+    )
+    short_report = inspect_lerobot_dataset(short)
+    assert "EPISODE_TOO_SHORT" in _finding_codes(short_report)
+
+    dup = _create_synthetic_v30_dataset(
+        tmp_path / "dup_v3", episode_lengths=[12, 12, 12], video_keys=[]
+    )
+    table = pq.read_table(_v30_data_path(dup))
+    actions = table.column("action").to_pylist()
+    states = table.column("observation.state").to_pylist()
+    start0, end0 = _episode_row_slice(table, 0)
+    start1, end1 = _episode_row_slice(table, 1)
+    assert end0 - start0 == end1 - start1
+    actions[start1:end1] = [list(row) for row in actions[start0:end0]]
+    states[start1:end1] = [list(row) for row in states[start0:end0]]
+    _rewrite_v30_column(dup, "action", actions)
+    _rewrite_v30_column(dup, "observation.state", states)
+    dup_report = inspect_lerobot_dataset(dup, InspectConfig(check_all_episodes=True))
+    assert "DUPLICATE_EPISODE" in _finding_codes(dup_report)
+
+    empty_task = _create_synthetic_v30_dataset(
+        tmp_path / "empty_task_v3", episode_lengths=[12, 12, 12], video_keys=[]
+    )
+    tasks_df = pd.DataFrame({"task_index": [0, 1]}, index=pd.Index(["", "place cube in bin"]))
+    tasks_df.to_parquet(empty_task / "meta" / "tasks.parquet")
+    empty_report = inspect_lerobot_dataset(empty_task)
+    assert "EMPTY_TASK_TEXT" in _finding_codes(empty_report)
+
+    dst = tmp_path / "empty_task_v21"
+    convert_lerobot_dataset(empty_task, dst, ConvertConfig(verify=False))
+    with jsonlines.open(dst / "meta" / "tasks.jsonl", mode="w") as writer:
+        writer.write({"task_index": 0, "task": "   "})
+        writer.write({"task_index": 1, "task": "place cube in bin"})
+    v21_report = inspect_lerobot_dataset(dst)
+    assert "EMPTY_TASK_TEXT" in _finding_codes(v21_report)
+
+
+def test_inspect_clean_synthetic_training_checks_pass(tmp_path: Path) -> None:
+    src = _create_synthetic_v30_dataset(
+        tmp_path / "clean_v3", episode_lengths=[12, 14, 16], video_keys=[]
+    )
+    report = inspect_lerobot_dataset(src, InspectConfig(check_all_episodes=True))
+    assert report.overall_status == Severity.PASS
+    assert report.findings == []
+
+
+
+
+
+def test_inspect_binary_gripper_is_not_saturated(tmp_path: Path) -> None:
+    src = _create_synthetic_v30_dataset(
+        tmp_path / "gripper_v3", episode_lengths=[24, 24, 24], video_keys=[]
+    )
+    table = pq.read_table(_v30_data_path(src))
+    actions = table.column("action").to_pylist()
+    start, end = _episode_row_slice(table, 0)
+    for i in range(start, end):
+        actions[i] = [0.0 if i < start + 12 else 1.0, actions[i][1]]
+    _rewrite_v30_column(src, "action", actions)
+
+    report = inspect_lerobot_dataset(src, InspectConfig(check_all_episodes=True))
+    assert "ACTION_SATURATED" not in _finding_codes(report)
+
+
+def test_inspect_skips_duplicate_check_without_numeric_features(tmp_path: Path) -> None:
+    from dataset_tools.analysis.lerobot.inspect import _episode_fingerprint
+
+    src = _create_synthetic_v30_dataset(
+        tmp_path / "video_only_v3",
+        episode_lengths=[12, 12, 12],
+        video_keys=["observation.images.top"],
+        include_stats=False,
+    )
+    path = _v30_data_path(src)
+    pq.write_table(pq.read_table(path).drop(["action", "observation.state"]), path)
+    info_path = src / "meta" / "info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    info["features"].pop("action")
+    info["features"].pop("observation.state")
+    info_path.write_text(json.dumps(info), encoding="utf-8")
+
+    report = inspect_lerobot_dataset(src, InspectConfig(check_all_episodes=True))
+    assert "DUPLICATE_EPISODE" not in _finding_codes(report)
+
+    wide = pa.table({"action": [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]})
+    tall = pa.table({"action": [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]]})
+    assert _episode_fingerprint(wide, ["action"]) != _episode_fingerprint(tall, ["action"])
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf")])
+def test_inspect_flags_nonfinite_timestamp(tmp_path: Path, bad_value: float) -> None:
+    src = _create_synthetic_v30_dataset(
+        tmp_path / "nan_ts_v3", episode_lengths=[12, 12, 12], video_keys=[]
+    )
+    table = pq.read_table(_v30_data_path(src))
+    timestamps = table.column("timestamp").to_pylist()
+    timestamps[4] = bad_value
+    _rewrite_v30_column(src, "timestamp", timestamps)
+
+    report = inspect_lerobot_dataset(src, InspectConfig(check_all_episodes=True))
+    assert report.overall_status == Severity.FAIL
+    assert "TIMESTAMP_INTERVAL_INVALID" in _finding_codes(report)
+    issues = report.episode_details[0].issues
+    assert any("NaN/Inf" in issue for issue in issues)
+    assert not any("倒退" in issue for issue in issues)
+
+
+def test_inspect_global_stats_merge_incrementally(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = _create_synthetic_v30_dataset(
+        tmp_path / "global_stats_v3", episode_lengths=[12, 20, 30], video_keys=[]
+    )
+
+    def _no_concat(*_args, **_kwargs):
+        raise AssertionError("global stats should be merged incrementally")
+
+    monkeypatch.setattr(np, "concatenate", _no_concat)
+    report = inspect_lerobot_dataset(src, InspectConfig(check_all_episodes=True))
+    assert report.findings == []
+
+    stats_path = src / "meta" / "stats.json"
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    stats["action"]["std"] = [value * 2 for value in stats["action"]["std"]]
+    stats_path.write_text(json.dumps(stats), encoding="utf-8")
+    bad = inspect_lerobot_dataset(src, InspectConfig(check_all_episodes=True))
+    assert [f.detail for f in bad.findings if f.code == "STATS_VALUE_MISMATCH"] == [
+        {"feature": "action", "fields": ["std"]}
+    ]
+
+
+@pytest.mark.parametrize("dtype", ["int8", "uint16", "uint32", "uint64"])
+def test_inspect_declared_integer_dtype_matches(dtype: str) -> None:
+    from dataset_tools.analysis.lerobot.inspect import _declared_dtype_matches
+
+    assert _declared_dtype_matches(dtype, pa.from_numpy_dtype(dtype))
+    assert not _declared_dtype_matches(dtype, pa.float32())

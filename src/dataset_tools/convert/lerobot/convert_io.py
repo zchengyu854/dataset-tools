@@ -24,9 +24,11 @@ def resolve_path(path: str | Path) -> Path:
 
 
 def assert_non_destructive_paths(src: Path, dst: Path) -> None:
-    src_r = src.resolve()
-    dst_r = dst.resolve()
-    if dst_r == src_r or dst_r.is_relative_to(src_r) or src_r.is_relative_to(dst_r):
+    _assert_disjoint(src.resolve(), dst.resolve())
+
+
+def _assert_disjoint(src_r: Path, dst_r: Path) -> None:
+    if dst_r == src_r or src_r in dst_r.parents or dst_r in src_r.parents:
         raise ValueError(
             f"Output directory ({dst_r}) cannot equal, contain, or be inside "
             f"source directory ({src_r}) in non-destructive mode"
@@ -35,6 +37,30 @@ def assert_non_destructive_paths(src: Path, dst: Path) -> None:
 
 def default_output_dir(src: Path, to_version: str) -> Path:
     return (src.parent / f"{src.name}_{to_version}").resolve()
+
+
+def _path_index(paths: list[Path]) -> tuple[dict[Path, int], dict[Path, list[Path]]]:
+    """Index paths by themselves and by each ancestor for prefix lookups."""
+    order: dict[Path, int] = {}
+    below: dict[Path, list[Path]] = {}
+    for i, path in enumerate(paths):
+        if path in order:
+            continue
+        order[path] = i
+        for parent in path.parents:
+            below.setdefault(parent, []).append(path)
+    return order, below
+
+
+def _related(path: Path, order: dict[Path, int], below: dict[Path, list[Path]]) -> list[Path]:
+    """Return indexed paths equal to, above, or below `path` in their original order."""
+    found = [parent for parent in path.parents if parent in order]
+    if path in order:
+        found.append(path)
+    found.extend(below.get(path, ()))
+    if len(found) > 1:
+        found.sort(key=order.__getitem__)
+    return found
 
 
 def assert_batch_path_plan(pairs: list[tuple[Path, Path]]) -> None:
@@ -46,7 +72,7 @@ def assert_batch_path_plan(pairs: list[tuple[Path, Path]]) -> None:
     seen_out: dict[Path, Path] = {}
     for src, dst in zip(sources, outputs, strict=True):
         try:
-            assert_non_destructive_paths(src, dst)
+            _assert_disjoint(src, dst)
         except ValueError as exc:
             errors.append(str(exc))
         if dst in seen_out:
@@ -57,35 +83,27 @@ def assert_batch_path_plan(pairs: list[tuple[Path, Path]]) -> None:
         else:
             seen_out[dst] = src
 
+    src_order, src_below = _path_index(sources)
+    out_order, out_below = _path_index(outputs)
     for src, dst in zip(sources, outputs, strict=True):
-        for other in sources:
+        for other in _related(dst, src_order, src_below):
             if other == src:
                 continue
             if dst == other:
-                errors.append(
-                    f"Batch output '{dst}' from '{src}' equals another source dataset '{other}'"
-                )
-            elif dst.is_relative_to(other):
-                errors.append(
-                    f"Batch output '{dst}' from '{src}' is inside another source dataset '{other}'"
-                )
-            elif other.is_relative_to(dst):
-                errors.append(
-                    f"Batch output '{dst}' from '{src}' contains another source dataset '{other}'"
-                )
-        for other_dst in outputs:
-            if other_dst == dst:
-                continue
-            if dst.is_relative_to(other_dst) or other_dst.is_relative_to(dst):
-                errors.append(
-                    f"Batch output paths overlap: '{dst}' and '{other_dst}'"
-                )
+                relation = "equals"
+            elif other in dst.parents:
+                relation = "is inside"
+            else:
+                relation = "contains"
+            errors.append(
+                f"Batch output '{dst}' from '{src}' {relation} another source dataset '{other}'"
+            )
+        for other_dst in _related(dst, out_order, out_below):
+            if other_dst != dst:
+                errors.append(f"Batch output paths overlap: '{dst}' and '{other_dst}'")
 
     # Deduplicate while preserving order
-    uniq: list[str] = []
-    for msg in errors:
-        if msg not in uniq:
-            uniq.append(msg)
+    uniq = list(dict.fromkeys(errors))
     if uniq:
         raise ValueError(
             "Batch conversion path conflict; no dataset was modified:\n- "

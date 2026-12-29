@@ -33,6 +33,7 @@ from dataset_tools.convert.lerobot.schema import (
     DEFAULT_CHUNK_SIZE,
     LEROBOT_V21,
     LEROBOT_V30,
+    STAT_KEYS,
     V21_DATA_PATH_TEMPLATE,
     V21_EPISODES_PATH,
     V21_EPISODES_STATS_PATH,
@@ -42,13 +43,27 @@ from dataset_tools.convert.lerobot.schema import (
     V30_DATA_PATH_TEMPLATE,
     V30_EPISODES_DIR,
     V30_INFO_PATH,
+    V30_STATS_PATH,
     V30_TASKS_PATH,
     V30_VIDEO_PATH_TEMPLATE,
     VALID_VIDEO_EXTENSIONS,
     ConvertConfig,
     ConvertReport,
     VideoConversionStats,
+    check_convert_episode_tasks,
+    episode_count_problems,
+    global_count_problem,
+    index_column_problems,
+    missing_required_fields,
+    parse_stats_count,
+    read_stats_json,
+    report_count_problems,
+    require_fields,
+    require_task_text,
+    require_valid_indices,
+    stats_array,
     to_serializable,
+    undeclared_required_fields,
     unflatten_dict,
     validate_path_within_root,
     validate_video_key,
@@ -92,6 +107,11 @@ def load_v30_episode_records(root: Path) -> list[dict[str, Any]]:
 
 def load_v30_tasks(root: Path) -> list[tuple[int, str]]:
     """Load `meta/tasks.parquet` supporting both pandas-index and explicit `task` column schemas."""
+    return [(idx, str(to_serializable(text))) for idx, text in load_v30_raw_tasks(root)]
+
+
+def load_v30_raw_tasks(root: Path) -> list[tuple[int, Any]]:
+    """Load `meta/tasks.parquet` rows without coercing task values to strings."""
     tasks_path = root / V30_TASKS_PATH
     if not tasks_path.is_file():
         raise FileNotFoundError(f"v3.0 tasks parquet not found: {tasks_path}")
@@ -114,18 +134,25 @@ def load_v30_tasks(root: Path) -> list[tuple[int, str]]:
         else:
             # Fallback to pandas metadata if present
             df = table.to_pandas()
-            rows = [(int(row["task_index"]), str(idx)) for idx, row in df.iterrows()]
+            rows = [
+                (int(row["task_index"]), None if isinstance(idx, float) and math.isnan(idx) else idx)
+                for idx, row in df.iterrows()
+            ]
             rows.sort(key=lambda pair: pair[0])
             return rows
 
-    rows_raw = table.to_pylist()
-    rows = [(int(r["task_index"]), str(to_serializable(r[task_col]))) for r in rows_raw]
+    rows = [
+        (int(idx), text)
+        for idx, text in zip(
+            table.column("task_index").to_pylist(), table.column(task_col).to_pylist(), strict=True
+        )
+    ]
     rows.sort(key=lambda pair: pair[0])
     return rows
 
 
-def _convert_tasks(root: Path, new_root: Path) -> int:
-    tasks = load_v30_tasks(root)
+def _convert_tasks(root: Path, new_root: Path) -> list[int]:
+    tasks = [(idx, require_task_text(text, idx)) for idx, text in load_v30_raw_tasks(root)]
     if not tasks:
         raise ValueError(f"v3.0 tasks parquet is empty: {root / V30_TASKS_PATH}")
     out_path = new_root / V21_TASKS_PATH
@@ -133,7 +160,7 @@ def _convert_tasks(root: Path, new_root: Path) -> int:
     with jsonlines.open(out_path, mode="w") as writer:
         for task_index, task_text in tasks:
             writer.write({"task_index": task_index, "task": task_text})
-    return len(tasks)
+    return [task_index for task_index, _ in tasks]
 
 
 def _group_episodes_by_data_file(
@@ -152,10 +179,25 @@ def _convert_data(
     episode_records: list[dict[str, Any]],
     chunks_size: int,
     data_path_template: str,
+    valid_tasks: set[int] | None = None,
+    *,
+    enforce_required: bool = False,
 ) -> tuple[int, list[Finding]]:
     findings = Findings()
     grouped = _group_episodes_by_data_file(episode_records)
     total_frames = 0
+    valid_tasks = valid_tasks or set()
+    index_starts: dict[int, int] = {}
+    running = 0
+    for rec in sorted(episode_records, key=lambda r: int(r["episode_index"])):
+        index_starts[int(rec["episode_index"])] = running
+        running += _episode_length_from_record(rec) or 0
+
+    def check_indices(rows: pa.Table | pa.RecordBatch, episode_index: int, offset: int = 0) -> None:
+        require_valid_indices(
+            rows, episode_index, index_start=index_starts[episode_index],
+            valid_tasks=valid_tasks, offset=offset,
+        )
 
     for (chunk_idx, file_idx), records in sorted(grouped.items()):
         rel_src = data_path_template.format(chunk_index=chunk_idx, file_index=file_idx)
@@ -168,6 +210,8 @@ def _convert_data(
             records_sorted = sorted(records, key=lambda rec: int(rec["dataset_from_index"]))
             file_offset = int(records_sorted[0]["dataset_from_index"])
             num_rows = parquet_file.metadata.num_rows if parquet_file.metadata is not None else 0
+            if enforce_required:
+                require_fields(missing_required_fields(parquet_file.schema_arrow.names), rel_src)
             has_ep_col = "episode_index" in parquet_file.schema_arrow.names
             slices: list[tuple[int, int, int, Path]] = []
             aligned = True
@@ -176,6 +220,16 @@ def _convert_data(
                 if has_ep_col
                 else None
             )
+            if episode_index_col is not None and (
+                episode_index_col.null_count or not pa.types.is_integer(episode_index_col.type)
+            ):
+                # Null or non-integer ids cannot be sliced or grouped reliably.
+                problems = index_column_problems(
+                    pa.table({"episode_index": episode_index_col}), 0,
+                    index_start=0, valid_tasks=valid_tasks,
+                )
+                if problems:
+                    raise ValueError(f"{rel_src}: {problems[0][0]}")
 
             prev_stop = 0
             for rec in records_sorted:
@@ -215,7 +269,7 @@ def _convert_data(
                     for batch in parquet_file.iter_batches():
                         batch_stop = row + batch.num_rows
                         while cursor < len(slices):
-                            _episode_index, start, stop, dest_path = slices[cursor]
+                            episode_index, start, stop, dest_path = slices[cursor]
                             if stop <= row:
                                 if writer is not None:
                                     writer.close()
@@ -230,9 +284,11 @@ def _convert_data(
                                 if writer is None:
                                     dest_path.parent.mkdir(parents=True, exist_ok=True)
                                     writer = pq.ParquetWriter(dest_path, schema)
-                                writer.write_batch(
-                                    batch.slice(overlap_start - row, overlap_stop - overlap_start)
+                                part = batch.slice(
+                                    overlap_start - row, overlap_stop - overlap_start
                                 )
+                                check_indices(part, episode_index, overlap_start - start)
+                                writer.write_batch(part)
                             if stop <= batch_stop:
                                 if writer is not None:
                                     writer.close()
@@ -282,6 +338,11 @@ def _convert_data(
                     rows = rows_by_episode.get(episode_index)
                     episode_table = table.take(rows) if rows is not None else table.slice(0, 0)
                     if episode_table.num_rows != length:
+                        if enforce_required:
+                            raise ValueError(
+                                f"Episode {episode_index}: episode_index 匹配 "
+                                f"{episode_table.num_rows} 行，与 length={length} 不一致"
+                            )
                         findings.warn(
                             "data", "DATA_SLICE_FALLBACK_LENGTH_MISMATCH",
                             f"Episode {episode_index}: 按 episode_index 过滤得到 "
@@ -299,6 +360,7 @@ def _convert_data(
                     episode_chunk=dest_chunk,
                     episode_index=episode_index,
                 )
+                check_indices(episode_table, episode_index)
                 dest_path.parent.mkdir(parents=True, exist_ok=True)
                 pq.write_table(episode_table, dest_path)
                 total_frames += episode_table.num_rows
@@ -480,8 +542,10 @@ def _convert_videos(
 
 
 def _convert_episodes_metadata(
+    root: Path,
     new_root: Path,
     episode_records: list[dict[str, Any]],
+    features: dict[str, Any],
     *,
     strict: bool,
 ) -> list[Finding]:
@@ -492,6 +556,8 @@ def _convert_episodes_metadata(
     episodes_path.parent.mkdir(parents=True, exist_ok=True)
 
     missing_stats_episodes: list[int] = []
+    stats_by_ep: dict[int, dict[str, Any]] = {}
+    lengths: dict[int, int] = {}
 
     with (
         jsonlines.open(episodes_path, mode="w") as episodes_writer,
@@ -526,6 +592,8 @@ def _convert_episodes_metadata(
             stats_nested = unflatten_dict(stats_flat).get("stats", {}) if stats_flat else {}
             if not stats_nested:
                 missing_stats_episodes.append(ep_idx)
+            stats_by_ep[ep_idx] = stats_nested
+            lengths[ep_idx] = int(legacy_episode.get("length") or 0)
 
             stats_writer.write(
                 {
@@ -546,6 +614,41 @@ def _convert_episodes_metadata(
             f"{msg}，已按空 stats 写入 meta/episodes_stats.jsonl", detail={"missing_episodes": missing_stats_episodes[:20]},
         )
 
+    problems = episode_count_problems(stats_by_ep, lengths, features)
+    stats_json = root / V30_STATS_PATH
+    if stats_json.is_file():
+        try:
+            global_stats = read_stats_json(stats_json)
+        except ValueError as exc:
+            if strict:
+                raise ValueError(f"{exc}（已启用 --strict，中止转换）") from exc
+            findings.warn("stats", "STATS_JSON_INVALID", f"{exc}，已原样保留")
+            global_stats = {}
+        for feat, feat_stats in global_stats.items():
+            raw = feat_stats.get("count") if isinstance(feat_stats, dict) else None
+            try:
+                count = parse_stats_count(raw, f"meta/stats.json {feat}.count")
+            except ValueError as exc:
+                problems.append((
+                    "STATS_COUNT_INVALID",
+                    f"meta/stats.json 中 {feat} 的 count 非法 ({exc})",
+                    {"feature": feat, "count": repr(raw)},
+                ))
+                continue
+            problem = global_count_problem(feat, count, stats_by_ep, lengths, features)
+            if problem is not None:
+                problems.append(problem)
+    report_count_problems(findings, problems, strict=strict)
+    if strict:
+        for ep_idx, stats in stats_by_ep.items():
+            for feat, feat_stats in stats.items():
+                for key in STAT_KEYS[:-1]:
+                    try:
+                        stats_array(feat_stats.get(key) if isinstance(feat_stats, dict) else None)
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"Episode {ep_idx}: {feat}.{key} {exc}（已启用 --strict，中止转换）"
+                        ) from exc
     return findings
 
 
@@ -626,6 +729,7 @@ def convert_v30_to_v21(
     ]
     for vk in video_keys:
         validate_video_key(vk)
+    require_fields(undeclared_required_fields(info.get("features")), "meta/info.json")
 
     chunks_size = int(info.get("chunks_size") or DEFAULT_CHUNK_SIZE)
     data_template = info.get("data_path") or V30_DATA_PATH_TEMPLATE
@@ -639,9 +743,12 @@ def convert_v30_to_v21(
     total_tasks = 0
     video_stats: list[VideoConversionStats] = []
     try:
-        total_tasks = _convert_tasks(src, tmp_dir)
+        check_convert_episode_tasks(findings, episode_records, strict=cfg.strict)
+        task_indices = _convert_tasks(src, tmp_dir)
+        total_tasks = len(task_indices)
         total_frames, f_data = _convert_data(
-            src, tmp_dir, episode_records, chunks_size, data_template
+            src, tmp_dir, episode_records, chunks_size, data_template, set(task_indices),
+            enforce_required=True,
         )
         findings.extend(f_data)
 
@@ -650,7 +757,9 @@ def convert_v30_to_v21(
         )
         findings.extend(f_video)
 
-        f_meta = _convert_episodes_metadata(tmp_dir, episode_records, strict=cfg.strict)
+        f_meta = _convert_episodes_metadata(
+            src, tmp_dir, episode_records, info.get("features") or {}, strict=cfg.strict
+        )
         findings.extend(f_meta)
 
         v21_info = _build_v21_info(info, episode_records, video_keys, codec_updates)
