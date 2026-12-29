@@ -1,13 +1,14 @@
 # Dataset_Tools
 
-面向具身智能与多模态数据的轻量化工具仓库，提供**双目视觉数据集体检**与 **LeRobot 数据集格式转换/校验**能力，使用 [`uv`](https://docs.astral.sh/uv/) 管理 Python 3.12 环境与依赖。
+面向具身智能与多模态数据的轻量化工具仓库，按“**先基础内容检测，再专项深度分析**”的两阶段思路，提供**通用原始数据基础检测（`dtools inspect`）**、**双目视觉数据集体检（`dtools audit`）**与 **LeRobot 数据集格式转换/校验（`dtools lerobot`）**能力，使用 [`uv`](https://docs.astral.sh/uv/) 管理 Python 3.12 环境与依赖。
 
 > **`dtools` 完整命令参数、用法示例与 Python API 请查阅：[dtools 使用手册 (`src/dataset_tools/README.md`)](src/dataset_tools/README.md)**
 
 ## 核心模块
 
-- **双目视觉数据集体检（`dtools audit`）**：目录清单、相机标定与基线解析、左右视频与黑边检测、时间戳同步分析、原图/校正图肉眼对比与自包含交互式 HTML 报告。
-- **LeRobot 格式转换与体检（`dtools lerobot`）**：纯原生实现标准 LeRobot **v3.0 → v2.1** 转换（内置 PyAV 智能关键帧流拷贝 / 帧精确重编码，支持 AV1 与 H.264，无需 `lerobot` 或系统 `ffmpeg`）以及 **v2.1 / v3.0** 统一校验（默认抽检 3 条，支持 `--all` 全量校验与 `--batch` 批量模式）。
+- **第一阶段 · 通用原始数据基础检测（`dtools inspect`）**：面向任意单文件、单目录或嵌套目录，仅读元数据、文件头与首/中/尾抽样，秒级分类列举全部原始数据信息（视频、图像/深度图、Parquet/CSV/Excel、JSON/JSONL/YAML/XML/文本、NumPy、标定、时间戳及其他未解析文件），自动识别数据集形态并推荐下一步专项分析命令。
+- **第二阶段 · 双目视觉数据集体检（`dtools audit`）**：目录清单、相机标定与基线解析、左右视频与黑边检测、时间戳同步分析、原图/校正图肉眼对比与自包含交互式 HTML 报告。
+- **第二阶段 · LeRobot 格式转换与体检（`dtools lerobot`）**：纯原生实现标准 LeRobot **v3.0 → v2.1** 转换（内置 PyAV 智能关键帧流拷贝 / 帧精确重编码，支持 AV1 与 H.264，无需 `lerobot` 或系统 `ffmpeg`）以及 **v2.1 / v3.0** 统一校验（默认抽检 3 条，支持 `--all` 全量校验与 `--batch` 批量模式）。
 
 ## 仓库结构
 
@@ -18,12 +19,15 @@ dataset-tools/
 ├── src/dataset_tools/
 │   ├── README.md                  # dtools CLI & Python API 详细使用手册
 │   ├── cli.py                     # Typer CLI 入口（dtools）
-│   ├── checks/                    # 双目数据集体检模块（清单、标定、视频、时间戳、校正 QA）
+│   ├── inspect/                   # 第一阶段：通用原始数据集基础内容检测（dtools inspect）
+│   ├── checks/                    # 第二阶段：双目数据集体检模块（清单、标定、视频、时间戳、校正 QA）
 │   ├── reporting/                 # 终端摘要与交互式 HTML / 批量汇总报告
-│   └── lerobot/                   # LeRobot 格式转换（v3.0 -> v2.1）与 v2.1/v3.0 校验引擎
+│   └── lerobot/                   # 第二阶段：LeRobot 格式转换（v3.0 -> v2.1）与 v2.1/v3.0 校验引擎
 └── tests/
+    ├── test_raw_inspect.py        # 通用基础内容检测端到端测试
     ├── test_stereo_audit.py       # 双目体检端到端测试
-    └── test_lerobot.py            # LeRobot 转换与校验端到端测试
+    ├── test_lerobot.py            # LeRobot 转换与校验端到端测试
+    └── test_performance.py        # 性能与操作次数回归测试
 ```
 
 ## 快速开始
@@ -42,10 +46,14 @@ uv sync --frozen
 # 查看 dtools 帮助
 dtools --help
 
-# 双目数据集体检
+# 第一阶段：快速扫描任意原始数据集或单文件，列举全部内容与参数（-v 展开完整明细与样例）
+dtools inspect /path/to/any_dataset
+dtools inspect /path/to/any_dataset -v
+
+# 第二阶段：双目数据集体检
 dtools audit /path/to/stereo_dataset
 
-# LeRobot v3.0 -> v2.1 转换与校验
+# 第二阶段：LeRobot v3.0 -> v2.1 转换与校验
 dtools lerobot convert /path/to/dataset_v3
 dtools lerobot inspect /path/to/dataset_v21
 ```

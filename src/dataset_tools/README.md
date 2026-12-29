@@ -1,21 +1,97 @@
 # `dtools` 使用手册
 
-`dtools` 是 [`Dataset_Tools`](../../README.md) 提供的命令行与 Python API 工具集，覆盖**双目视觉数据集体检**与 **LeRobot 数据集格式转换 / 校验**。
+`dtools` 是 [`Dataset_Tools`](../../README.md) 提供的命令行与 Python API 工具集，按“**第一阶段：基础内容检测 → 第二阶段：专项分析/转换**”分层设计，覆盖**通用原始数据基础检测（`dtools inspect`）**、**双目视觉数据集体检（`dtools audit`）**与 **LeRobot 数据集格式转换 / 校验（`dtools lerobot`）**。
 
 ## 命令总览
 
-| 命令 | 用途 |
-| --- | --- |
-| `dtools audit` | 双目视觉数据集 5 维体检（清单、标定/基线、视频/黑边、时间戳同步、原图 vs 校正图交互式 HTML 报告） |
-| `dtools lerobot convert` | LeRobot 格式转换（支持标准 **v3.0 → v2.1**，内置 PyAV 智能视频切分，非破坏性输出与批量转换） |
-| `dtools lerobot inspect` | LeRobot **v2.1 / v3.0** 统一体检与校验（默认抽检首/中/尾 3 条，`--all` 支持全量校验） |
-| `dtools version` | 查看当前工具版本 |
+| 命令 | 阶段 | 用途 |
+| --- | --- | --- |
+| `dtools inspect` | 第一阶段 · 基础检测 | 秒级扫描任意文件/目录，仅读文件头与少量抽样，分类列举全部原始数据信息与参数，识别形态并推荐下一步命令 |
+| `dtools audit` | 第二阶段 · 专项分析 | 双目视觉数据集 5 维体检（清单、标定/基线、视频/黑边、时间戳同步、原图 vs 校正图交互式 HTML 报告） |
+| `dtools lerobot convert` | 第二阶段 · 专项转换 | LeRobot 格式转换（支持标准 **v3.0 → v2.1**，内置 PyAV 智能视频切分，非破坏性输出与批量转换） |
+| `dtools lerobot inspect` | 第二阶段 · 专项分析 | LeRobot **v2.1 / v3.0** 统一体检与校验（默认抽检首/中/尾 3 条，`--all` 支持全量校验） |
+| `dtools version` | 工具信息 | 查看当前工具版本 |
 
 安装完项目依赖（`uv sync --frozen`）后，可通过 `dtools --help` 或 `uv run dtools --help` 查看完整帮助。
 
 ---
 
-## 1. 双目数据集体检：`dtools audit`
+## 1. 第一阶段 · 通用原始数据基础检测：`dtools inspect`
+
+面向任意未知原始文件、单数据集目录或多层嵌套目录，先客观清点并分类“**数据里到底有什么**”，再按提示进入第二阶段专项分析：
+
+- **秒级探测**：基于 `os.scandir` 遍历，所有模态仅读取容器/文件头、Parquet Footer、NumPy Header 与同构分组首/中/尾抽样（默认 3 个），无需逐文件全量解码。
+- **客观边界**：只提示硬性读取/结构异常（`EMPTY_FILE` 0 字节空文件、`UNREADABLE_FILE` 文件头损坏、`GROUP_INCONSISTENT` 同组分辨率/编码/Schema/Shape 不一致），不做阈值化质检打分。
+- **全量可见**：未深度解析的扩展名（如 `.h5`、`.bag`、`.mcap`、`.pcd`、`.wav`、`.zip` 等）同样按扩展名列出数量、总大小、格式提示与路径示例，绝不静默遗漏。
+
+### 支持模态与提取参数一览
+
+| 类别 | 识别扩展名 | 默认视图列举信息 | 追加 `-v` 额外展开 |
+| --- | --- | --- | --- |
+| **视频** | `.mp4 .mkv .avi .mov .webm .m4v .ts` | 容器/分辨率/编码/像素格式/FPS/帧数（头或估算）/时长/码率/音轨/一致性 | 容器格式、色域/色彩范围、各流明细 |
+| **图像 / 深度图** | `.png .jpg .jpeg .bmp .webp .tif .tiff .pgm .ppm .gif` | 格式/尺寸/色彩模式/通道/位深、16-bit 或浮点深度图值域与非零比例、一致性 | EXIF/PNG info 键、抽样文件逐条参数 |
+| **表格 / 列式** | `.parquet .pq .csv .tsv .xlsx .xlsm` | 行数（大 CSV 估算标注）/列数/压缩/Sheet 数/列 Schema 摘要/一致性 | 完整 `(列名, 类型)` 清单、Parquet 元数据键、Sheet 表头、前 3 行样本 |
+| **结构化配置/数据** | `.json .jsonl .ndjson .yaml .yml .xml` | 根类型/条目数/顶层键或 XML 子标签统计/一致性；LeRobot `meta/info.json` 完整列出全部 `features`（`dtype`/`shape`/`names`） | 嵌套键路径与值类型（最多 4 层）、XML 根属性、前 2 条样本预览 |
+| **NumPy 数组** | `.npy .npz` | 纯头信息列出全部数组名、`shape`、`dtype`、一致性 | 小数组（≤10MB）`min/max/mean/nan_count` 与 Fortran 序标记 |
+| **相机标定** | 命中标定规则的 `.yaml/.yml/.json/.xml/.txt` | 标定格式、相机/畸变模型、分辨率、参数个数、基线（米）、外参约定、OpenCV 可校正性 | 左右目 `fx/fy/cx/cy`、畸变向量 `D`、外参矩阵 `R` 与平移向量 `t` |
+| **时间戳** | 命中时间戳规则的 `.csv/.tsv/.txt/.json/.jsonl` | 流名称、条数、推断单位与置信度、时长、等效帧率 | 起止原始值与表头字段 |
+| **纯文本 / 其他** | `.txt .md .ini .toml ...` 及任意其余扩展名 | 文本行数与首行预览；其他文件按扩展名汇总数量/体积/格式提示/示例路径 | 更多预览行与路径示例 |
+
+### 常用命令与参数速查
+
+```bash
+# 快速扫描任意目录或单文件（默认汇总视图）
+dtools inspect /path/to/raw_dataset
+dtools inspect /path/to/single_file.parquet
+
+# 展开完整列 Schema、嵌套键、标定矩阵 K/D/R/t 与样本预览
+dtools inspect /path/to/raw_dataset -v
+
+# 控制目录树展开层级与同构文件组抽样数
+dtools inspect /path/to/nested_root --depth 4 --samples 5 --include-hidden
+```
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `-v, --verbose` | `False` | 展开完整列 Schema、嵌套键明细、标定矩阵数值（K/D/R/t）与样例行预览 |
+| `-d, --depth` | `3` | 目录树展开最大层级（`1..10`） |
+| `--samples` | `3` | 同构文件组抽样探测数量（首/中/尾，`1..20`） |
+| `--include-hidden` | `False` | 包含以 `.` 开头的隐藏文件与目录（默认跳过并统计数量） |
+
+### 终端输出示例（片段）
+
+```text
+╭───────────────────────────── Raw Dataset Basic Inspection (Stage 1) ─────────────────────────────╮
+│ so100_pick_cube_v3  |  形态: LeRobot v3.0 数据集                                                 │
+│ 路径 (目录): /path/to/so100_pick_cube_v3                                                         │
+│ 规模: 3 文件 · 6 子目录 · 5.69 KB  |  耗时: 0.002s                                               │
+│ 识别依据: 检测到 meta/info.json (codebase_version=v3.0)；共声明 5 个特征字段                     │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+so100_pick_cube_v3/  直属 0 / 总计 3 文件 · 5.69 KB  (.parquet×1, .json×1, .mp4×1)
+├── data/  1 文件 · 1.13 KB  (.parquet×1)
+├── meta/  1 文件 · 1.11 KB  (.json×1)
+└── videos/  1 文件 · 3.45 KB  (.mp4×1)
+...
+╭─────────────────────────────────────────── 下一步建议 ───────────────────────────────────────────╮
+│ 展开完整列 Schema / 嵌套键 / 标定矩阵数值 / 样例行: 追加 -v 参数                                 │
+│ 可继续执行第二阶段专项分析:                                                                      │
+│   dtools lerobot inspect /path/to/so100_pick_cube_v3                                             │
+│   dtools lerobot convert /path/to/so100_pick_cube_v3                                             │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+### Python API（基础内容检测）
+
+```python
+from dataset_tools import RawInspectConfig, inspect_raw_dataset
+
+report = inspect_raw_dataset("/path/to/raw_dataset", RawInspectConfig(max_depth=3))
+print(report.dataset_shape.dataset_type, report.total_files, report.elapsed_s)
+```
+
+---
+
+## 2. 第二阶段 · 双目数据集体检：`dtools audit`
 
 一键检查 5 项核心指标并生成终端摘要、JSON 与自包含交互式 HTML 报告（内嵌原图/校正图水平辅助线对比）：
 
@@ -65,7 +141,7 @@ print(report.overall_status, report.calibration.baseline_m)
 
 ---
 
-## 2. LeRobot 格式转换与体检：`dtools lerobot`
+## 3. 第二阶段 · LeRobot 格式转换与体检：`dtools lerobot`
 
 基于 NVIDIA Isaac-GR00T `convert_v3_to_v2.py` 的核心转换逻辑，使用 `pyarrow` + 内置 `PyAV` 纯原生实现（**无需安装 `lerobot` 或系统 `ffmpeg`，兼容 Python 3.12**，并原生支持 AV1 / `libdav1d`、H.264、HEVC、VP9 等编码）。
 

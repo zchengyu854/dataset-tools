@@ -9,6 +9,11 @@ import typer
 from rich.console import Console
 
 from dataset_tools.config import AuditConfig, DatasetProfile
+from dataset_tools.inspect import (
+    RawInspectConfig,
+    inspect_raw_dataset,
+    render_raw_inspect_report,
+)
 from dataset_tools.lerobot.inspect import inspect_lerobot_dataset
 from dataset_tools.lerobot.pipeline import (
     convert_lerobot_batch,
@@ -28,10 +33,44 @@ from dataset_tools.reporting.terminal import render_batch_terminal, render_termi
 
 app = typer.Typer(
     name="dtools",
-    help="Dataset_Tools CLI — 双目视频与多模态数据集体检和清洗工具集。",
+    help="Dataset_Tools CLI — 原始数据集基础内容检测、双目视觉体检与 LeRobot 格式转换/校验工具集。",
     no_args_is_help=True,
 )
 console = Console()
+
+
+@app.command("inspect")
+def inspect_cmd(
+    path: Annotated[
+        Path,
+        typer.Argument(exists=True, help="原始数据集目录或单个文件路径"),
+    ],
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", "-v", help="展开完整列 Schema、嵌套键、标定矩阵数值与样本预览"),
+    ] = False,
+    depth: Annotated[
+        int,
+        typer.Option("--depth", "-d", min=1, max=10, help="目录树展开最大层级（默认 3）"),
+    ] = 3,
+    samples: Annotated[
+        int,
+        typer.Option("--samples", min=1, max=20, help="同构文件组抽样探测数量（默认 3：首/中/尾）"),
+    ] = 3,
+    include_hidden: Annotated[
+        bool,
+        typer.Option("--include-hidden", help="包含隐藏文件与目录（如 .git）"),
+    ] = False,
+) -> None:
+    """第一阶段基础检测：快速扫描任意文件或目录，分类列举全部原始数据信息与参数。"""
+    cfg = RawInspectConfig(
+        max_depth=depth,
+        samples_per_group=samples,
+        verbose=verbose,
+        include_hidden=include_hidden,
+    )
+    report = inspect_raw_dataset(path, config=cfg)
+    render_raw_inspect_report(report, console=console, verbose=verbose)
 
 
 @app.command("audit")
