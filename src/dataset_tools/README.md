@@ -1,22 +1,36 @@
 # `dtools` 使用手册
 
-`dtools` 是 [`Dataset_Tools`](../../README.md) 提供的命令行与 Python API 工具集，按“**第一阶段：基础内容检测 → 第二阶段：专项分析/转换**”分层设计，覆盖**通用原始数据基础检测（`dtools inspect`）**、**双目视觉数据集体检（`dtools audit`）**与 **LeRobot 数据集格式转换 / 校验（`dtools lerobot`）**。
+`dtools` 是 [`Dataset_Tools`](../../README.md) 提供的命令行与 Python API 工具集。代码按三类放置：**基础功能**、**后续数据分析**、**非数据分析**。命令仍覆盖**通用原始数据基础检测（`dtools inspect`）**、**双目视觉数据集体检（`dtools audit`）**与 **LeRobot 数据集格式转换 / 校验（`dtools lerobot`）**。
+
+## 代码分类
+
+| 分类 | 目录 | 对应命令 |
+| --- | --- | --- |
+| 基础功能 | `basic/` | `dtools inspect` |
+| 后续数据分析 | `analysis/stereo/` | `dtools audit` |
+| 后续数据分析 | `analysis/lerobot/` | `dtools lerobot inspect` |
+| 非数据分析 · 转换 | `convert/lerobot/` | `dtools lerobot convert` |
+| 非数据分析 · 报告 | `report/` | 各命令的终端 / HTML / JSON 输出 |
+| 非数据分析 · 公共 | `common/` | 时间戳解析、发现规则、告警模型、抽样辅助 |
+| 命令入口 | `cli.py` | `dtools` |
+
+`dataset_tools.lerobot` 仍作为对外兼容入口，内部转发到 `analysis/lerobot` 与 `convert/lerobot`。
 
 ## 命令总览
 
-| 命令 | 阶段 | 用途 |
+| 命令 | 分类 | 用途 |
 | --- | --- | --- |
-| `dtools inspect` | 第一阶段 · 基础检测 | 秒级扫描任意文件/目录，仅读文件头与少量抽样，分类列举全部原始数据信息与参数，识别形态并推荐下一步命令 |
-| `dtools audit` | 第二阶段 · 专项分析 | 双目视觉数据集 5 维体检（清单、标定/基线、视频/黑边、时间戳同步、原图 vs 校正图交互式 HTML 报告） |
-| `dtools lerobot convert` | 第二阶段 · 专项转换 | LeRobot 格式转换（支持标准 **v2.1 ↔ v3.0**，内置 PyAV 智能视频切分/拼接，非破坏性输出与批量转换） |
-| `dtools lerobot inspect` | 第二阶段 · 专项分析 | LeRobot **v2.1 / v3.0** 统一体检与校验（默认抽检首/中/尾 3 条，`--all` 支持全量校验） |
+| `dtools inspect` | 基础功能 | 秒级扫描任意文件/目录，仅读文件头与少量抽样，分类列举全部原始数据信息与参数，识别形态并推荐下一步命令 |
+| `dtools audit` | 后续数据分析 | 双目视觉数据集 5 维体检（清单、标定/基线、视频/黑边、时间戳同步、原图 vs 校正图交互式 HTML 报告） |
+| `dtools lerobot inspect` | 后续数据分析 | LeRobot **v2.1 / v3.0** 统一体检与校验（默认抽检首/中/尾 3 条，`--all` 支持全量校验） |
+| `dtools lerobot convert` | 非数据分析 · 转换 | LeRobot 格式转换（支持标准 **v2.1 ↔ v3.0**，内置 PyAV 智能视频切分/拼接，非破坏性输出与批量转换） |
 | `dtools version` | 工具信息 | 查看当前工具版本 |
 
 安装完项目依赖（`uv sync --frozen`）后，可通过 `dtools --help` 或 `uv run dtools --help` 查看完整帮助。
 
 ---
 
-## 1. 第一阶段 · 通用原始数据基础检测：`dtools inspect`
+## 1. 基础功能 · 通用原始数据基础检测：`dtools inspect`
 
 面向任意未知原始文件、单数据集目录或多层嵌套目录，先客观清点并分类“**数据里到底有什么**”，再按提示进入第二阶段专项分析：
 
@@ -91,7 +105,7 @@ print(report.dataset_shape.dataset_type, report.total_files, report.elapsed_s)
 
 ---
 
-## 2. 第二阶段 · 双目数据集体检：`dtools audit`
+## 2. 后续数据分析 · 双目数据集体检：`dtools audit`
 
 一键检查 5 项核心指标并生成终端摘要、JSON 与自包含交互式 HTML 报告（内嵌原图/校正图水平辅助线对比）：
 
@@ -141,13 +155,13 @@ print(report.overall_status, report.calibration.baseline_m)
 
 ---
 
-## 3. 第二阶段 · LeRobot 格式转换与体检：`dtools lerobot`
+## 3. LeRobot：后续校验与格式转换（`dtools lerobot`）
 
 基于 NVIDIA Isaac-GR00T `convert_v3_to_v2.py` 的核心转换逻辑，使用 `pyarrow` + 内置 `PyAV` 纯原生实现（**无需安装 `lerobot` 或系统 `ffmpeg`，兼容 Python 3.12**，并原生支持 AV1 / `libdav1d`、H.264、HEVC、VP9 等编码）。
 
 ### 核心特性
 
-1. **标准 LeRobot v2.1 ↔ v3.0 双向转换**（`dtools lerobot convert`）：
+1. **非数据分析 · 标准 LeRobot v2.1 ↔ v3.0 双向转换**（`dtools lerobot convert`）：
    - **版本选择**：`--from-version` 默认 `auto`（读取 `meta/info.json`）；`--to-version` 默认 `auto`（v3.0 → v2.1，v2.1 → v3.0）。同版本转换会直接报错。
    - **非破坏性 & 原子落盘**：默认输出至同级 `<name>_<to_version>`（如 `<name>_v2.1` / `<name>_v3.0`，或 `-o` 指定目录），先写入临时目录完成后再原子移动，不修改源目录；拒绝目标目录与源目录相同或相互嵌套；目标已存在时需显式传 `--overwrite`。
    - **智能视频处理（`--video-mode auto`）**：
@@ -168,7 +182,7 @@ print(report.overall_status, report.calibration.baseline_m)
      - 按 episode 顺序拼接视频为 `videos/{video_key}/chunk-*/file-*.mp4`（支持 `--workers` 并行处理独立分片）。
      - 根据 `episodes_stats.jsonl` 按 count 加权聚合生成 `meta/stats.json`，不直接复制可能过期的全局统计；并保留 `images/` 以及数据集根目录附属文件。
    - **转换后自动校验**：默认转换完成后自动调用 `inspect` 抽检 3 条（首/中/尾）验证结果，可传 `--all` 全量校验或 `--no-verify` 跳过。校验 `FAIL` 时不发布输出，报告标记未发布，CLI 默认返回退出码 1。
-2. **v2.1 / v3.0 统一校验**（`dtools lerobot inspect`）：
+2. **后续数据分析 · v2.1 / v3.0 统一校验**（`dtools lerobot inspect`）：
    - **全量快检**：自动识别 `v2.1` / `v3.0`，全量校验 `meta/info.json`、任务索引、episode 连续性与 `total_frames` 对齐、stats 覆盖率以及所有数据/视频文件存在性。
    - **深度内容抽检**：对 parquet 行数/必需列/时间戳单调性、视频可解码性/分辨率/编码/精确帧数，默认**抽检首/中/尾 3 条 episode**（批量模式默认抽检 **3 个数据集**），可传 `--sample-episodes N` / `--sample-datasets N` 自定义数量，或传 `--all` 执行全量检查。
 

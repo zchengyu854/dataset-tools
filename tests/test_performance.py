@@ -10,10 +10,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from test_stereo_audit import _write_mp4
 
-from dataset_tools.config import AuditConfig
-from dataset_tools.lerobot import convert_v3_to_v2 as convert
-from dataset_tools.lerobot import video
-from dataset_tools.pipeline import audit_dataset
+from dataset_tools.analysis.stereo.config import AuditConfig
+from dataset_tools.analysis.stereo.pipeline import audit_dataset
+from dataset_tools.convert.lerobot import convert_v3_to_v2 as convert
+from dataset_tools.convert.lerobot import video
 
 
 def test_packet_planning_single_pass(monkeypatch):

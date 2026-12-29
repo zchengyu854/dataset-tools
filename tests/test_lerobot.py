@@ -16,6 +16,17 @@ import pytest
 from typer.testing import CliRunner
 
 from dataset_tools.cli import app
+from dataset_tools.common.findings import Severity
+from dataset_tools.convert.lerobot import convert_v3_to_v2 as convert_v3_mod
+from dataset_tools.convert.lerobot.convert_v3_to_v2 import load_v30_episode_records, load_v30_tasks
+from dataset_tools.convert.lerobot.video import (
+    EpisodeVideoSpec,
+    PacketMeta,
+    _index_packets,
+    _is_remux_safe,
+    _remux_segments_linear,
+    probe_video,
+)
 from dataset_tools.lerobot import (
     ConvertConfig,
     InspectConfig,
@@ -25,17 +36,6 @@ from dataset_tools.lerobot import (
     inspect_lerobot_batch,
     inspect_lerobot_dataset,
 )
-from dataset_tools.lerobot import convert_v3_to_v2 as convert_v3_mod
-from dataset_tools.lerobot.convert_v3_to_v2 import load_v30_episode_records, load_v30_tasks
-from dataset_tools.lerobot.video import (
-    EpisodeVideoSpec,
-    PacketMeta,
-    _index_packets,
-    _is_remux_safe,
-    _remux_segments_linear,
-    probe_video,
-)
-from dataset_tools.models import Severity
 
 
 def _write_colored_mp4(
@@ -107,7 +107,7 @@ def _create_synthetic_v30_dataset(
     chunks_size: int = 1000,
 ) -> Path:
     """Create a realistic synthetic LeRobot v3.0 dataset on disk."""
-    from dataset_tools.lerobot.video import canonical_codec_name
+    from dataset_tools.convert.lerobot.video import canonical_codec_name
 
     lengths = episode_lengths or [10, 12, 8, 10, 10]
     vkeys = video_keys if video_keys is not None else ["observation.images.top", "observation.images.wrist"]

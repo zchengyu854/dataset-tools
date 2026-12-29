@@ -8,28 +8,28 @@ from typing import Annotated, Literal
 import typer
 from rich.console import Console
 
-from dataset_tools.config import AuditConfig, DatasetProfile
-from dataset_tools.inspect import (
+from dataset_tools.analysis.lerobot.inspect import inspect_lerobot_dataset
+from dataset_tools.analysis.lerobot.pipeline import inspect_lerobot_batch
+from dataset_tools.analysis.stereo.config import AuditConfig, DatasetProfile
+from dataset_tools.analysis.stereo.pipeline import audit_batch, audit_dataset
+from dataset_tools.basic import (
     RawInspectConfig,
     inspect_raw_dataset,
     render_raw_inspect_report,
 )
-from dataset_tools.lerobot.inspect import inspect_lerobot_dataset
-from dataset_tools.lerobot.pipeline import (
+from dataset_tools.common.findings import Severity
+from dataset_tools.convert.lerobot.pipeline import (
     convert_lerobot_batch,
     convert_lerobot_dataset,
-    inspect_lerobot_batch,
 )
-from dataset_tools.lerobot.reporting import (
+from dataset_tools.convert.lerobot.schema import ConvertConfig, InspectConfig, VideoSplitMode
+from dataset_tools.report.lerobot import (
     render_batch_convert_report,
     render_batch_inspect_report,
     render_convert_report,
     render_inspect_report,
 )
-from dataset_tools.lerobot.schema import ConvertConfig, InspectConfig, VideoSplitMode
-from dataset_tools.models import Severity
-from dataset_tools.pipeline import audit_batch, audit_dataset
-from dataset_tools.reporting.terminal import render_batch_terminal, render_terminal_report
+from dataset_tools.report.stereo.terminal import render_batch_terminal, render_terminal_report
 
 app = typer.Typer(
     name="dtools",

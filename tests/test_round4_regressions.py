@@ -15,12 +15,12 @@ from test_stereo_audit import _write_mp4
 from typer.testing import CliRunner
 
 from dataset_tools import RawInspectConfig, inspect_raw_dataset
-from dataset_tools.checks.timestamps import inspect_timestamps
+from dataset_tools.analysis.stereo.config import AuditConfig
+from dataset_tools.analysis.stereo.timestamps import inspect_timestamps
+from dataset_tools.basic.models import ModalityCategory
+from dataset_tools.basic.probes import probe_timestamp_bounded
 from dataset_tools.cli import app
-from dataset_tools.config import AuditConfig
-from dataset_tools.discovery import DiscoveredAssets
-from dataset_tools.inspect.models import ModalityCategory
-from dataset_tools.inspect.probes import probe_timestamp_bounded
+from dataset_tools.common.discovery import DiscoveredAssets
 
 # ---------------------------------------------------------------------------
 # P1-1: Exception isolation per file
@@ -69,7 +69,7 @@ def test_p1_1_file_deleted_after_scan_isolated(tmp_path: Path, monkeypatch):
     good = ds / "notes.txt"
     good.write_text("hello world\n", encoding="utf-8")
 
-    from dataset_tools.inspect import pipeline as pipe_mod
+    from dataset_tools.basic import pipeline as pipe_mod
 
     orig_scan = pipe_mod.scan_target
 
@@ -529,7 +529,7 @@ def test_p2_1_multibyte_utf8_budget_counted_in_bytes(tmp_path: Path, monkeypatch
 
 @pytest.mark.parametrize("k", [1, 2, 3, 5, 10, 20])
 def test_p2_2_exact_sampling_after_timestamp_fallback(tmp_path: Path, k: int):
-    from dataset_tools.lerobot.schema import select_sample_indices
+    from dataset_tools.common.sampling import select_sample_indices
 
     d = tmp_path / f"sample_k_{k}"
     d.mkdir()

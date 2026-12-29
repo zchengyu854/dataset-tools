@@ -12,10 +12,10 @@ import numpy as np
 import yaml
 from typer.testing import CliRunner
 
+from dataset_tools.analysis.stereo.config import AuditConfig, DatasetProfile
+from dataset_tools.analysis.stereo.pipeline import audit_batch, audit_dataset
 from dataset_tools.cli import app
-from dataset_tools.config import AuditConfig, DatasetProfile
-from dataset_tools.models import Severity
-from dataset_tools.pipeline import audit_batch, audit_dataset
+from dataset_tools.common.findings import Severity
 
 
 def _make_textured_stereo_pair(

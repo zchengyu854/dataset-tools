@@ -1,6 +1,7 @@
 """Dataset_Tools: Stereo video & multimodal dataset audit and cleaning utilities."""
 
-from dataset_tools.inspect import (
+from dataset_tools.analysis.stereo.pipeline import audit_batch, audit_dataset
+from dataset_tools.basic import (
     RawDatasetInspectReport,
     RawInspectConfig,
     inspect_raw_dataset,
@@ -13,7 +14,6 @@ from dataset_tools.lerobot import (
     inspect_lerobot_batch,
     inspect_lerobot_dataset,
 )
-from dataset_tools.pipeline import audit_batch, audit_dataset
 
 __all__ = [
     "RawDatasetInspectReport",

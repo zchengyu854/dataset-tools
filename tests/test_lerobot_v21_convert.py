@@ -18,19 +18,22 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from dataset_tools.lerobot import convert_v2_to_v3 as convert_v2_mod
-from dataset_tools.lerobot.convert_v2_to_v3 import aggregate_episode_stats, convert_v21_to_v30
-from dataset_tools.lerobot.convert_v3_to_v2 import load_v30_episode_records, load_v30_tasks
-from dataset_tools.lerobot.inspect import inspect_lerobot_dataset
-from dataset_tools.lerobot.pipeline import convert_lerobot_batch, convert_lerobot_dataset
-from dataset_tools.lerobot.schema import (
+from dataset_tools.analysis.lerobot.inspect import inspect_lerobot_dataset
+from dataset_tools.common.findings import Finding, Severity
+from dataset_tools.convert.lerobot import convert_v2_to_v3 as convert_v2_mod
+from dataset_tools.convert.lerobot.convert_v2_to_v3 import (
+    aggregate_episode_stats,
+    convert_v21_to_v30,
+)
+from dataset_tools.convert.lerobot.convert_v3_to_v2 import load_v30_episode_records, load_v30_tasks
+from dataset_tools.convert.lerobot.pipeline import convert_lerobot_batch, convert_lerobot_dataset
+from dataset_tools.convert.lerobot.schema import (
     ConvertConfig,
     InspectConfig,
     LeRobotInspectReport,
     VideoSplitMode,
 )
-from dataset_tools.lerobot.video import concat_video_files, probe_video
-from dataset_tools.models import Finding, Severity
+from dataset_tools.convert.lerobot.video import concat_video_files, probe_video
 
 PALETTE = [
     (220, 30, 30),
@@ -597,7 +600,7 @@ def test_transactional_verify_fail_keeps_existing_output(tmp_path: Path, monkeyp
     convert_v21_to_v30(src, dst, ConvertConfig(verify=False))
     before = _sha256_tree(dst)
 
-    from dataset_tools.lerobot import inspect as inspect_mod
+    from dataset_tools.analysis.lerobot import inspect as inspect_mod
 
     def boom(*_args, **_kwargs):
         raise RuntimeError("injected verify crash")
@@ -1005,7 +1008,7 @@ def test_verify_fail_and_write_errors_keep_existing_output(
     convert_v21_to_v30(src, dst, ConvertConfig(verify=False))
     before = _sha256_tree(dst)
 
-    from dataset_tools.lerobot import inspect as inspect_mod
+    from dataset_tools.analysis.lerobot import inspect as inspect_mod
 
     def fail_inspect(*_args, **_kwargs):
         return LeRobotInspectReport(
@@ -1028,7 +1031,7 @@ def test_verify_fail_and_write_errors_keep_existing_output(
     assert list(tmp_path.glob(".fail_dst_*")) == []
 
     monkeypatch.undo()
-    from dataset_tools.lerobot import convert_v2_to_v3 as conv
+    from dataset_tools.convert.lerobot import convert_v2_to_v3 as conv
 
     def boom_video(*_args, **_kwargs):
         raise RuntimeError("injected video failure")
@@ -1111,7 +1114,7 @@ def test_verify_fail_first_conversion_reports_unpublished(
     src = create_v21_dataset(tmp_path / "first_fail_src", episode_lengths=[4, 4], video_keys=[])
     dst = tmp_path / "first_fail_dst"
 
-    from dataset_tools.lerobot import inspect as inspect_mod
+    from dataset_tools.analysis.lerobot import inspect as inspect_mod
 
     def fail_inspect(*_args, **_kwargs):
         return LeRobotInspectReport(
@@ -1266,7 +1269,7 @@ def test_v21_to_v30_no_verify_does_not_decode_output_shards(
     def _boom(path: Path) -> tuple[float, ...]:
         raise AssertionError(f"decode_display_timestamps called for {path}")
 
-    monkeypatch.setattr("dataset_tools.lerobot.video.decode_display_timestamps", _boom)
+    monkeypatch.setattr("dataset_tools.convert.lerobot.video.decode_display_timestamps", _boom)
     dst = tmp_path / "nodecode_v30"
     report = convert_v21_to_v30(src, dst, ConvertConfig(verify=False, workers=1))
     assert report.video_stats[0].episodes_copied == 2

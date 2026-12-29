@@ -4,11 +4,18 @@
 
 > **`dtools` 完整命令参数、用法示例与 Python API 请查阅：[dtools 使用手册 (`src/dataset_tools/README.md`)](src/dataset_tools/README.md)**
 
-## 核心模块
+## 功能分类
 
-- **第一阶段 · 通用原始数据基础检测（`dtools inspect`）**：面向任意单文件、单目录或嵌套目录，仅读元数据、文件头与首/中/尾抽样，秒级分类列举全部原始数据信息（视频、图像/深度图、Parquet/CSV/Excel、JSON/JSONL/YAML/XML/文本、NumPy、标定、时间戳及其他未解析文件），自动识别数据集形态并推荐下一步专项分析命令。
-- **第二阶段 · 双目视觉数据集体检（`dtools audit`）**：目录清单、相机标定与基线解析、左右视频与黑边检测、时间戳同步分析、原图/校正图肉眼对比与自包含交互式 HTML 报告。
-- **第二阶段 · LeRobot 格式转换与体检（`dtools lerobot`）**：纯原生实现标准 LeRobot **v2.1 ↔ v3.0** 双向转换（内置 PyAV 智能关键帧流拷贝 / 拼接 / 帧精确重编码，支持 AV1 与 H.264，无需 `lerobot` 或系统 `ffmpeg`）以及 **v2.1 / v3.0** 统一校验（默认抽检 3 条，支持 `--all` 全量校验与 `--batch` 批量模式）。
+代码按三类放置：
+
+1. **基础功能**：先看数据里有什么，对应 `dtools inspect`。
+2. **后续数据分析**：在基础结果上做专项检查，对应 `dtools audit` 与 `dtools lerobot inspect`。
+3. **非数据分析**：格式转换、报告输出、命令入口和公共工具，各自独立成目录。
+
+- **基础功能 · 通用原始数据基础检测（`dtools inspect`）**：面向任意单文件、单目录或嵌套目录，仅读元数据、文件头与首/中/尾抽样，秒级分类列举全部原始数据信息（视频、图像/深度图、Parquet/CSV/Excel、JSON/JSONL/YAML/XML/文本、NumPy、标定、时间戳及其他未解析文件），自动识别数据集形态并推荐下一步专项分析命令。
+- **后续分析 · 双目视觉数据集体检（`dtools audit`）**：目录清单、相机标定与基线解析、左右视频与黑边检测、时间戳同步分析、原图/校正图肉眼对比与自包含交互式 HTML 报告。
+- **后续分析 · LeRobot 校验（`dtools lerobot inspect`）**：对 **v2.1 / v3.0** 做统一校验（默认抽检 3 条，支持 `--all` 全量校验与 `--batch` 批量模式）。
+- **非数据分析 · LeRobot 转换（`dtools lerobot convert`）**：纯原生实现标准 LeRobot **v2.1 ↔ v3.0** 双向转换（内置 PyAV 智能关键帧流拷贝 / 拼接 / 帧精确重编码，支持 AV1 与 H.264，无需 `lerobot` 或系统 `ffmpeg`）。
 
 ## 仓库结构
 
@@ -19,10 +26,15 @@ dataset-tools/
 ├── src/dataset_tools/
 │   ├── README.md                  # dtools CLI & Python API 详细使用手册
 │   ├── cli.py                     # Typer CLI 入口（dtools）
-│   ├── inspect/                   # 第一阶段：通用原始数据集基础内容检测（dtools inspect）
-│   ├── checks/                    # 第二阶段：双目数据集体检模块（清单、标定、视频、时间戳、校正 QA）
-│   ├── reporting/                 # 终端摘要与交互式 HTML / 批量汇总报告
-│   └── lerobot/                   # 第二阶段：LeRobot 格式转换（v2.1 <-> v3.0）与 v2.1/v3.0 校验引擎
+│   ├── basic/                     # 基础功能：通用原始数据集基础内容检测（dtools inspect）
+│   ├── analysis/
+│   │   ├── stereo/                # 后续数据分析：双目体检（清单、标定、视频、时间戳、校正 QA）
+│   │   └── lerobot/               # 后续数据分析：LeRobot v2.1 / v3.0 校验
+│   ├── convert/
+│   │   └── lerobot/               # 非数据分析：LeRobot v2.1 <-> v3.0 格式转换
+│   ├── report/                    # 非数据分析：终端摘要、HTML / JSON / 批量汇总报告
+│   ├── common/                    # 非数据分析：时间戳解析、发现规则、告警模型、抽样辅助
+│   └── lerobot/                   # 对外兼容入口，转发到 analysis/lerobot 与 convert/lerobot
 └── tests/
     ├── test_raw_inspect.py        # 通用基础内容检测端到端测试
     ├── test_stereo_audit.py       # 双目体检端到端测试
@@ -46,17 +58,19 @@ uv sync --frozen
 # 查看 dtools 帮助
 dtools --help
 
-# 第一阶段：快速扫描任意原始数据集或单文件，列举全部内容与参数（-v 展开完整明细与样例）
+# 基础功能：快速扫描任意原始数据集或单文件，列举全部内容与参数（-v 展开完整明细与样例）
 dtools inspect /path/to/any_dataset
 dtools inspect /path/to/any_dataset -v
 
-# 第二阶段：双目数据集体检
+# 后续数据分析：双目数据集体检
 dtools audit /path/to/stereo_dataset
 
-# 第二阶段：LeRobot v2.1 <-> v3.0 转换与校验
+# 后续数据分析：LeRobot v2.1 / v3.0 校验
+dtools lerobot inspect /path/to/dataset_v21
+
+# 非数据分析：LeRobot v2.1 <-> v3.0 转换
 dtools lerobot convert /path/to/dataset_v3
 dtools lerobot convert /path/to/dataset_v21
-dtools lerobot inspect /path/to/dataset_v21
 ```
 
 更多参数、批量模式、`profile.yaml` 配置与 Python API 示例，详见 **[`src/dataset_tools/README.md`](src/dataset_tools/README.md)**。

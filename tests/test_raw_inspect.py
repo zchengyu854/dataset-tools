@@ -16,9 +16,9 @@ from test_stereo_audit import _write_mp4
 from typer.testing import CliRunner
 
 from dataset_tools import RawInspectConfig, inspect_raw_dataset
+from dataset_tools.basic.models import ModalityCategory
+from dataset_tools.basic.probes import probe_video_fast
 from dataset_tools.cli import app
-from dataset_tools.inspect.models import ModalityCategory
-from dataset_tools.inspect.probes import probe_video_fast
 
 
 def _write_kalibr_yaml(path: Path, width: int = 320, height: int = 240, baseline: float = 0.12) -> None:
@@ -1119,7 +1119,7 @@ def test_r3_deterministic_candidate_selection_and_conservation(tmp_path: Path):
     assert sum(c.file_count for c in rep.categories) == 50
     assert sum(c.total_bytes for c in rep.categories) == rep.total_bytes
     # Lexicographically smallest 20 timestamp files selected deterministically as ts_candidates
-    from dataset_tools.inspect.scanner import scan_target
+    from dataset_tools.basic.scanner import scan_target
 
     scan = scan_target(d, RawInspectConfig())
     assert [f.relative_path for f in scan.ts_candidates] == [f"timestamps_{i:03d}.csv" for i in range(20)]

@@ -1,0 +1,1 @@
+"""Stereo audit report renderers."""
