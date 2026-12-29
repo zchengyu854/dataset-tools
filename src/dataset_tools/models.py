@@ -22,6 +22,20 @@ class Finding(BaseModel):
     detail: dict[str, Any] = Field(default_factory=dict)
 
 
+class Findings(list[Finding]):
+    """Collect structured audit messages in their original reporting order."""
+
+    def warn(self, category: str, code: str, message: str, *, detail: dict | None = None) -> None:
+        self.append(Finding(
+            category=category, code=code, severity=Severity.WARN, message=message, detail=detail or {},
+        ))
+
+    def fail(self, category: str, code: str, message: str, *, detail: dict | None = None) -> None:
+        self.append(Finding(
+            category=category, code=code, severity=Severity.FAIL, message=message, detail=detail or {},
+        ))
+
+
 # ---------------------------------------------------------------------------
 # 1. Directory Inventory
 # ---------------------------------------------------------------------------

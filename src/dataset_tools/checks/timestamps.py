@@ -13,6 +13,7 @@ from dataset_tools.config import AuditConfig
 from dataset_tools.discovery import DiscoveredAssets
 from dataset_tools.models import (
     Finding,
+    Findings,
     Severity,
     StereoSyncReport,
     TimestampReport,
@@ -250,7 +251,7 @@ def _analyze_stream(
     jump_multiplier: float,
     video_frame_count: int | None,
 ) -> tuple[TimestampStreamReport, np.ndarray, list[Finding]]:
-    findings: list[Finding] = []
+    findings = Findings()
     arr = np.asarray(values, dtype=np.float64)
 
     if unit_hint in _UNIT_SCALE_TO_SECONDS:
@@ -267,13 +268,9 @@ def _analyze_stream(
     sec = arr * scale
 
     if len(sec) < 2:
-        findings.append(
-            Finding(
-                code=f"TS_{label.upper()}_TOO_FEW",
-                severity=Severity.WARN,
-                category="timestamps",
-                message=f"{label} 时间戳条目过少（{len(sec)} 条），无法计算间隔统计。",
-            )
+        findings.warn(
+            "timestamps", f"TS_{label.upper()}_TOO_FEW",
+            f"{label} 时间戳条目过少（{len(sec)} 条），无法计算间隔统计。",
         )
         rep = TimestampStreamReport(
             label=label,
@@ -309,29 +306,17 @@ def _analyze_stream(
     v_diff = (len(sec) - video_frame_count) if video_frame_count is not None else None
 
     if reg_idx:
-        findings.append(
-            Finding(
-                code=f"TS_{label.upper()}_REGRESSION",
-                severity=Severity.FAIL,
-                category="timestamps",
-                message=(
-                    f"{label} 时间戳存在 {len(reg_idx)} 处倒退或重复（dt <= 0），"
-                    f"最早出现在第 {reg_idx[0]}->{reg_idx[0] + 1} 帧（最小间隔 {min_ms:.3f} ms）。"
-                ),
-            )
+        findings.fail(
+            "timestamps", f"TS_{label.upper()}_REGRESSION",
+            f"{label} 时间戳存在 {len(reg_idx)} 处倒退或重复（dt <= 0），"
+            f"最早出现在第 {reg_idx[0]}->{reg_idx[0] + 1} 帧（最小间隔 {min_ms:.3f} ms）。",
         )
 
     if jump_idx and jump_threshold_ms is not None and max_jump_ms is not None:
-        findings.append(
-            Finding(
-                code=f"TS_{label.upper()}_JUMP",
-                severity=Severity.WARN,
-                category="timestamps",
-                message=(
-                    f"{label} 检测到 {len(jump_idx)} 处跳帧/大间隔（>{jump_threshold_ms:.2f} ms），"
-                    f"最大间隔 {max_jump_ms:.2f} ms（位置示例：{jump_idx[:5]}）。"
-                ),
-            )
+        findings.warn(
+            "timestamps", f"TS_{label.upper()}_JUMP",
+            f"{label} 检测到 {len(jump_idx)} 处跳帧/大间隔（>{jump_threshold_ms:.2f} ms），"
+            f"最大间隔 {max_jump_ms:.2f} ms（位置示例：{jump_idx[:5]}）。",
         )
 
     if v_diff is not None and abs(v_diff) > 0:
@@ -377,7 +362,7 @@ def _analyze_stream(
 def _compute_stereo_sync(
     left_sec: np.ndarray, right_sec: np.ndarray, sync_warn_ms: float
 ) -> tuple[StereoSyncReport | None, list[Finding]]:
-    findings: list[Finding] = []
+    findings = Findings()
     if len(left_sec) == 0 or len(right_sec) == 0:
         return None, findings
 
@@ -422,26 +407,16 @@ def _compute_stereo_sync(
     )
 
     if sync.p95_offset_ms > sync_warn_ms:
-        findings.append(
-            Finding(
-                code="TS_STEREO_SYNC_OFFSET",
-                severity=Severity.WARN,
-                category="timestamps",
-                message=(
-                    f"左右时间戳同步偏差偏大：median={sync.median_offset_ms:.3f} ms，"
-                    f"p95={sync.p95_offset_ms:.3f} ms，max={sync.max_offset_ms:.3f} ms"
-                    f"（告警阈值 {sync_warn_ms:.1f} ms，首尾漂移 {sync.drift_ms:+.3f} ms）。"
-                ),
-            )
+        findings.warn(
+            "timestamps", "TS_STEREO_SYNC_OFFSET",
+            f"左右时间戳同步偏差偏大：median={sync.median_offset_ms:.3f} ms，"
+            f"p95={sync.p95_offset_ms:.3f} ms，max={sync.max_offset_ms:.3f} ms"
+            f"（告警阈值 {sync_warn_ms:.1f} ms，首尾漂移 {sync.drift_ms:+.3f} ms）。",
         )
     if unmatched_l > 0 or unmatched_r > 0:
-        findings.append(
-            Finding(
-                code="TS_STEREO_UNMATCHED",
-                severity=Severity.WARN,
-                category="timestamps",
-                message=f"存在未配对时间戳帧：左未匹配 {unmatched_l} 帧，右未匹配 {unmatched_r} 帧。",
-            )
+        findings.warn(
+            "timestamps", "TS_STEREO_UNMATCHED",
+            f"存在未配对时间戳帧：左未匹配 {unmatched_l} 帧，右未匹配 {unmatched_r} 帧。",
         )
     return sync, findings
 
@@ -454,7 +429,7 @@ def inspect_timestamps(
     config: AuditConfig,
 ) -> tuple[TimestampReport, list[Finding]]:
     """Inspect external or container PTS timestamps for left/right cameras and sync drift."""
-    findings: list[Finding] = []
+    findings = Findings()
     th = config.thresholds
 
     l_vcount = video_report.left.frame_count if (video_report and video_report.left) else None
@@ -484,13 +459,9 @@ def inspect_timestamps(
                 )
                 findings.extend(f_l)
             except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-                findings.append(
-                    Finding(
-                        code="TS_LEFT_PARSE_ERROR",
-                        severity=Severity.FAIL,
-                        category="timestamps",
-                        message=f"解析左目时间戳文件失败 ({assets.left_timestamps.name}): {exc}",
-                    )
+                findings.fail(
+                    "timestamps", "TS_LEFT_PARSE_ERROR",
+                    f"解析左目时间戳文件失败 ({assets.left_timestamps.name}): {exc}",
                 )
         if assets.right_timestamps:
             try:
@@ -509,13 +480,9 @@ def inspect_timestamps(
                 )
                 findings.extend(f_r)
             except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-                findings.append(
-                    Finding(
-                        code="TS_RIGHT_PARSE_ERROR",
-                        severity=Severity.FAIL,
-                        category="timestamps",
-                        message=f"解析右目时间戳文件失败 ({assets.right_timestamps.name}): {exc}",
-                    )
+                findings.fail(
+                    "timestamps", "TS_RIGHT_PARSE_ERROR",
+                    f"解析右目时间戳文件失败 ({assets.right_timestamps.name}): {exc}",
                 )
     # Case 2: Shared external timestamp file (may have 1 shared column or 2 L/R columns)
     elif assets.shared_timestamps:
@@ -557,13 +524,9 @@ def inspect_timestamps(
                 )
                 findings.extend(f_s)
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-            findings.append(
-                Finding(
-                    code="TS_PARSE_ERROR",
-                    severity=Severity.FAIL,
-                    category="timestamps",
-                    message=f"解析时间戳文件失败 ({assets.shared_timestamps.name}): {exc}",
-                )
+            findings.fail(
+                "timestamps", "TS_PARSE_ERROR",
+                f"解析时间戳文件失败 ({assets.shared_timestamps.name}): {exc}",
             )
     # Case 3: Fallback to video container PTS
     else:
@@ -599,14 +562,7 @@ def inspect_timestamps(
             findings.extend(f_r)
 
     if left_rep is None and right_rep is None:
-        findings.append(
-            Finding(
-                code="TS_MISSING",
-                severity=Severity.WARN,
-                category="timestamps",
-                message="未找到外置时间戳文件且视频流未提供有效 PTS。",
-            )
-        )
+        findings.warn("timestamps", "TS_MISSING", "未找到外置时间戳文件且视频流未提供有效 PTS。")
 
     sync_rep: StereoSyncReport | None = None
     if len(left_sec) > 0 and len(right_sec) > 0:

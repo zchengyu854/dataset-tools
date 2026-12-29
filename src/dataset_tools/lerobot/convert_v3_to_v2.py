@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 import jsonlines
+import numpy as np
+import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
@@ -52,7 +54,7 @@ from dataset_tools.lerobot.video import (
     SegmentSplitResult,
     split_video_file,
 )
-from dataset_tools.models import Finding, Severity
+from dataset_tools.models import Finding, Findings, Severity
 
 
 def load_info(root: Path) -> dict[str, Any]:
@@ -145,7 +147,7 @@ def _convert_data(
     chunks_size: int,
     data_path_template: str,
 ) -> tuple[int, list[Finding]]:
-    findings: list[Finding] = []
+    findings = Findings()
     grouped = _group_episodes_by_data_file(episode_records)
     total_frames = 0
 
@@ -158,6 +160,7 @@ def _convert_data(
         table = pq.read_table(source_path)
         records_sorted = sorted(records, key=lambda rec: int(rec["dataset_from_index"]))
         file_offset = int(records_sorted[0]["dataset_from_index"])
+        rows_by_episode = None
         has_ep_col = "episode_index" in table.column_names
 
         for rec in records_sorted:
@@ -188,30 +191,27 @@ def _convert_data(
                         f"Data slice out of bounds for episode {episode_index} "
                         f"([{start}, {stop}) vs {table.num_rows} rows) and no episode_index column"
                     )
-                episode_table = table.filter(pc.equal(table.column("episode_index"), episode_index))
+                # Build only for misaligned files. Preserve input order within each episode.
+                if rows_by_episode is None:
+                    index = pa.table({"id": table["episode_index"], "row": np.arange(table.num_rows)})
+                    groups = index.group_by("id", use_threads=False).aggregate([("row", "list")])
+                    rows_by_episode = {
+                        key.as_py(): rows.values
+                        for key, rows in zip(groups["id"], groups["row_list"], strict=True)
+                    }
+                rows = rows_by_episode.get(episode_index)
+                episode_table = table.take(rows) if rows is not None else table.slice(0, 0)
                 if episode_table.num_rows != length:
-                    findings.append(
-                        Finding(
-                            code="DATA_SLICE_FALLBACK_LENGTH_MISMATCH",
-                            severity=Severity.WARN,
-                            category="data",
-                            message=(
-                                f"Episode {episode_index}: 按 episode_index 过滤得到 "
-                                f"{episode_table.num_rows} 行，与元信息 length={length} 不一致"
-                            ),
-                        )
+                    findings.warn(
+                        "data", "DATA_SLICE_FALLBACK_LENGTH_MISMATCH",
+                        f"Episode {episode_index}: 按 episode_index 过滤得到 "
+                        f"{episode_table.num_rows} 行，与元信息 length={length} 不一致",
                     )
                 else:
-                    findings.append(
-                        Finding(
-                            code="DATA_SLICE_FALLBACK_FILTER",
-                            severity=Severity.WARN,
-                            category="data",
-                            message=(
-                                f"Episode {episode_index}: dataset_from/to_index 在源 parquet "
-                                "中存在偏移，已自动回退为按 episode_index 精确过滤"
-                            ),
-                        )
+                    findings.warn(
+                        "data", "DATA_SLICE_FALLBACK_FILTER",
+                        f"Episode {episode_index}: dataset_from/to_index 在源 parquet "
+                        "中存在偏移，已自动回退为按 episode_index 精确过滤",
                     )
 
             dest_chunk = episode_index // chunks_size
@@ -269,7 +269,7 @@ def _convert_videos(
     for vk in video_keys:
         validate_video_key(vk)
 
-    findings: list[Finding] = []
+    findings = Findings()
     # Build per-file jobs across all video_keys
     jobs: list[tuple[str, Path, list[EpisodeVideoSpec], float | None]] = []
     global_fps = float(info["fps"]) if info.get("fps") else None
@@ -277,13 +277,9 @@ def _convert_videos(
     for vk in video_keys:
         grouped = _group_episodes_by_video_file(episode_records, vk)
         if not grouped:
-            findings.append(
-                Finding(
-                    code="VIDEO_METADATA_MISSING",
-                    severity=Severity.WARN,
-                    category="video",
-                    message=f"视频特征 '{vk}' 在 meta/episodes 中无分片元数据，已跳过视频切分",
-                )
+            findings.warn(
+                "video", "VIDEO_METADATA_MISSING",
+                f"视频特征 '{vk}' 在 meta/episodes 中无分片元数据，已跳过视频切分",
             )
             continue
 
@@ -377,26 +373,13 @@ def _convert_videos(
 
         for r in res_list:
             if r.warning:
-                findings.append(
-                    Finding(
-                        code="VIDEO_SPLIT_WARNING",
-                        severity=Severity.WARN,
-                        category="video",
-                        message=f"[{vk}] {r.warning}",
-                    )
-                )
+                findings.warn("video", "VIDEO_SPLIT_WARNING", f"[{vk}] {r.warning}")
 
         if len(codecs) > 1:
-            findings.append(
-                Finding(
-                    code="VIDEO_MIXED_CODECS",
-                    severity=Severity.WARN,
-                    category="video",
-                    message=(
-                        f"视频特征 '{vk}' 存在混合输出编码 ({', '.join(codecs)})，"
-                        "建议使用 --video-mode reencode 保持所有 episode 编码一致"
-                    ),
-                )
+            findings.warn(
+                "video", "VIDEO_MIXED_CODECS",
+                f"视频特征 '{vk}' 存在混合输出编码 ({', '.join(codecs)})，"
+                "建议使用 --video-mode reencode 保持所有 episode 编码一致",
             )
         elif reencoded > 0 and len(codecs) == 1:
             codec_updates[vk] = (codecs[0], pix_fmts[0] if pix_fmts else cfg.pix_fmt)
@@ -421,7 +404,7 @@ def _convert_episodes_metadata(
     strict: bool,
 ) -> list[Finding]:
     """Reconstruct `meta/episodes.jsonl` and `meta/episodes_stats.jsonl` (NVIDIA logic)."""
-    findings: list[Finding] = []
+    findings = Findings()
     episodes_path = new_root / V21_EPISODES_PATH
     stats_path = new_root / V21_EPISODES_STATS_PATH
     episodes_path.parent.mkdir(parents=True, exist_ok=True)
@@ -476,14 +459,9 @@ def _convert_episodes_metadata(
         )
         if strict:
             raise ValueError(f"{msg}（已启用 --strict，中止转换）")
-        findings.append(
-            Finding(
-                code="EPISODE_STATS_MISSING",
-                severity=Severity.WARN,
-                category="stats",
-                message=f"{msg}，已按空 stats 写入 meta/episodes_stats.jsonl",
-                detail={"missing_episodes": missing_stats_episodes[:20]},
-            )
+        findings.warn(
+            "stats", "EPISODE_STATS_MISSING",
+            f"{msg}，已按空 stats 写入 meta/episodes_stats.jsonl", detail={"missing_episodes": missing_stats_episodes[:20]},
         )
 
     return findings
@@ -589,7 +567,7 @@ def convert_v30_to_v21(
     # Stage into a sibling temporary directory so partial failures never corrupt target
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix=f".{dst.name}_tmp_", dir=dst.parent))
-    findings: list[Finding] = []
+    findings = Findings()
     try:
         total_tasks = _convert_tasks(src, tmp_dir)
         total_frames, f_data = _convert_data(

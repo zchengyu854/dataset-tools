@@ -16,7 +16,7 @@ from dataset_tools.models import (
     BlackBorderMetrics,
     CalibrationReport,
     Finding,
-    Severity,
+    Findings,
     VideoReport,
     VideoStreamReport,
 )
@@ -142,9 +142,24 @@ def _aggregate_black_borders(
     )
 
 
+FrameCache = dict[Path, dict[int, np.ndarray]]
+
+
+def candidate_indices(total: int, config: AuditConfig) -> set[int]:
+    if total <= 0:
+        return set()
+    if config.frame_index is not None:
+        return {max(0, min(config.frame_index, total - 1))}
+    count = min(max(12, config.sample_count * 6), total)
+    lo, hi = (int(total * 0.05), int(total * 0.95)) if total >= 20 else (0, total - 1)
+    return set(np.linspace(lo, hi, num=count, dtype=int).tolist())
+
+
 def _scan_video_file(
     video_path: Path,
     sample_count: int,
+    config: AuditConfig,
+    cache: FrameCache | None,
 ) -> tuple[dict[str, object], list[float], list[np.ndarray]]:
     """Scan packet count + PTS and decode N evenly-spaced frames via PyAV."""
     pts_list: list[float] = []
@@ -205,22 +220,13 @@ def _scan_video_file(
             "is_vfr": is_vfr,
         }
 
-    # Decode N uniformly sampled frames in a single sequential pass (accurate for all codecs)
-    sampled_bgr: list[np.ndarray] = []
-    total = int(meta["frame_count"])
-    if total > 0 and sample_count > 0:
-        n_pick = min(sample_count, total)
-        target_indices = set(np.linspace(0, total - 1, num=n_pick, dtype=int).tolist())
-        max_idx = max(target_indices)
-        with av.open(str(video_path)) as container:
-            stream = container.streams.video[0]
-            for idx, frame in enumerate(container.decode(stream)):
-                if idx in target_indices:
-                    sampled_bgr.append(frame.to_ndarray(format="bgr24"))
-                if idx >= max_idx:
-                    break
-
-    return meta, pts_list, sampled_bgr
+    count = max(0, min(sample_count, frame_count))
+    borders = set(np.linspace(0, frame_count - 1, num=count, dtype=int).tolist())
+    candidates = candidate_indices(frame_count, config) if cache is not None else set()
+    frames = decode_frames_by_indices(video_path, borders | candidates)
+    if cache is not None:
+        cache[video_path] = {i: frames[i] for i in candidates if i in frames}
+    return meta, pts_list, [frames[i] for i in sorted(borders) if i in frames]
 
 
 def decode_frames_by_indices(
@@ -245,21 +251,15 @@ def inspect_videos(
     assets: DiscoveredAssets,
     calib: CalibrationReport | None,
     config: AuditConfig,
+    cache: FrameCache | None = None,
 ) -> VideoInspectionOutput:
     """Inspect left/right (or SBS/TB stereo) video streams, codec, pixel format, and black borders."""
-    findings: list[Finding] = []
+    findings = Findings()
     th = config.thresholds
     layout = assets.layout
 
     if layout == "missing" or (assets.left_video is None and assets.right_video is None):
-        findings.append(
-            Finding(
-                code="VIDEO_MISSING",
-                severity=Severity.FAIL,
-                category="video",
-                message="未发现视频文件（可用 --left/--right 或 --stereo 手动指定）。",
-            )
-        )
+        findings.fail("video", "VIDEO_MISSING", "未发现视频文件（可用 --left/--right 或 --stereo 手动指定）。")
         return VideoInspectionOutput(
             report=VideoReport(layout="missing"),
             findings=findings,
@@ -268,186 +268,84 @@ def inspect_videos(
             resolved_layout="missing",
         )
 
-    left_rep: VideoStreamReport | None = None
-    right_rep: VideoStreamReport | None = None
-    left_pts: list[float] = []
-    right_pts: list[float] = []
+    reports = {}
+    timestamps = {}
+    combined = layout in ("sbs", "tb") and assets.stereo_video is not None
+    if combined:
+        sources = [("stereo", assets.stereo_video)]
+    else:
+        layout = "separate"
+        sources = [("left", assets.left_video), ("right", assets.right_video)]
 
-    if layout in ("sbs", "tb") and assets.stereo_video is not None:
+    for name, path in sources:
+        if path is None:
+            findings.fail("video", f"VIDEO_{name.upper()}_MISSING", f"缺少{name}目视频文件。")
+            continue
         try:
-            meta, pts, frames_bgr = _scan_video_file(assets.stereo_video, th.black_border_samples)
-        except (av.AVError, OSError, ValueError, RuntimeError) as exc:
-            findings.append(
-                Finding(
-                    code="VIDEO_READ_ERROR",
-                    severity=Severity.FAIL,
-                    category="video",
-                    message=f"读取双目视频失败 ({assets.stereo_video.name}): {exc}",
-                )
-            )
-            return VideoInspectionOutput(
-                report=VideoReport(layout=layout),
-                findings=findings,
-                left_pts_s=[],
-                right_pts_s=[],
-                resolved_layout=layout,
-            )
+            meta, pts, frames = _scan_video_file(path, th.black_border_samples, config, cache)
+        except (av.error.FFmpegError, OSError, ValueError, RuntimeError) as exc:
+            prefix = "VIDEO" if combined else f"VIDEO_{name.upper()}"
+            label = "双目" if combined else f"{name}目"
+            findings.fail("video", f"{prefix}_READ_ERROR", f"读取{label}视频失败 ({path.name}): {exc}")
+            continue
 
-        cw, ch = int(meta["width"]), int(meta["height"])
-        # Refine auto-detected SBS vs TB using aspect ratio or calibration resolution
-        if config.effective_layout() == "auto":
+        cw, ch = int(meta.pop("width")), int(meta.pop("height"))
+        if combined and config.effective_layout() == "auto":
             if calib and calib.left:
-                if cw == calib.left.width * 2 and ch == calib.left.height:
+                if (cw, ch) == (calib.left.width * 2, calib.left.height):
                     layout = "sbs"
-                elif cw == calib.left.width and ch == calib.left.height * 2:
+                elif (cw, ch) == (calib.left.width, calib.left.height * 2):
                     layout = "tb"
             elif ch / max(cw, 1) >= 1.35 and ch % 2 == 0:
                 layout = "tb"
 
-        ew = cw // 2 if layout == "sbs" else cw
-        eh = ch // 2 if layout == "tb" else ch
-
-        left_grays, right_grays = [], []
-        for bgr in frames_bgr:
-            l_bgr, r_bgr = split_stereo_frame(bgr, layout)
-            left_grays.append(cv2.cvtColor(l_bgr, cv2.COLOR_BGR2GRAY))
-            right_grays.append(cv2.cvtColor(r_bgr, cv2.COLOR_BGR2GRAY))
-
-        l_bb = _aggregate_black_borders(
-            left_grays, th.black_pixel_threshold, th.black_border_row_ratio, th.black_border_warn_px
-        )
-        r_bb = _aggregate_black_borders(
-            right_grays, th.black_pixel_threshold, th.black_border_row_ratio, th.black_border_warn_px
-        )
-        left_rep = VideoStreamReport(
-            path=str(assets.stereo_video),
-            eye="left",
-            layout=layout,
-            frame_count=int(meta["frame_count"]),
-            frame_count_source=str(meta["frame_count_source"]),
-            codec=str(meta["codec"]),
-            pixel_format=str(meta["pixel_format"]),
-            container_width=cw,
-            container_height=ch,
-            eye_width=ew,
-            eye_height=eh,
-            avg_fps=meta["avg_fps"],  # type: ignore[arg-type]
-            duration_s=meta["duration_s"],  # type: ignore[arg-type]
-            is_vfr=bool(meta["is_vfr"]),
-            black_borders=l_bb,
-        )
-        right_rep = VideoStreamReport(
-            path=str(assets.stereo_video),
-            eye="right",
-            layout=layout,
-            frame_count=int(meta["frame_count"]),
-            frame_count_source=str(meta["frame_count_source"]),
-            codec=str(meta["codec"]),
-            pixel_format=str(meta["pixel_format"]),
-            container_width=cw,
-            container_height=ch,
-            eye_width=ew,
-            eye_height=eh,
-            avg_fps=meta["avg_fps"],  # type: ignore[arg-type]
-            duration_s=meta["duration_s"],  # type: ignore[arg-type]
-            is_vfr=bool(meta["is_vfr"]),
-            black_borders=r_bb,
-        )
-        left_pts = pts
-        right_pts = list(pts)
-    else:
-        layout = "separate"
-        for eye_name, vpath in (("left", assets.left_video), ("right", assets.right_video)):
-            if vpath is None:
-                findings.append(
-                    Finding(
-                        code=f"VIDEO_{eye_name.upper()}_MISSING",
-                        severity=Severity.FAIL,
-                        category="video",
-                        message=f"缺少{eye_name}目视频文件。",
-                    )
-                )
-                continue
-            try:
-                meta, pts, frames_bgr = _scan_video_file(vpath, th.black_border_samples)
-            except (av.AVError, OSError, ValueError, RuntimeError) as exc:
-                findings.append(
-                    Finding(
-                        code=f"VIDEO_{eye_name.upper()}_READ_ERROR",
-                        severity=Severity.FAIL,
-                        category="video",
-                        message=f"读取{eye_name}目视频失败 ({vpath.name}): {exc}",
-                    )
-                )
-                continue
-
-            grays = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames_bgr]
-            bb = _aggregate_black_borders(
-                grays, th.black_pixel_threshold, th.black_border_row_ratio, th.black_border_warn_px
+        eyes = ("left", "right") if combined else (name,)
+        grays = {eye: [] for eye in eyes}
+        for frame in frames:
+            views = split_stereo_frame(frame, layout) if combined else (frame,)
+            for eye, view in zip(eyes, views, strict=True):
+                grays[eye].append(cv2.cvtColor(view, cv2.COLOR_BGR2GRAY))
+        for eye in eyes:
+            timestamps[eye] = pts
+            reports[eye] = VideoStreamReport(
+                path=str(path), eye=eye, layout=layout, **meta,
+                container_width=cw, container_height=ch,
+                eye_width=cw // 2 if layout == "sbs" else cw,
+                eye_height=ch // 2 if layout == "tb" else ch,
+                black_borders=_aggregate_black_borders(
+                    grays[eye], th.black_pixel_threshold, th.black_border_row_ratio,
+                    th.black_border_warn_px,
+                ),
             )
-            rep = VideoStreamReport(
-                path=str(vpath),
-                eye=eye_name,
-                layout="separate",
-                frame_count=int(meta["frame_count"]),
-                frame_count_source=str(meta["frame_count_source"]),
-                codec=str(meta["codec"]),
-                pixel_format=str(meta["pixel_format"]),
-                container_width=int(meta["width"]),
-                container_height=int(meta["height"]),
-                eye_width=int(meta["width"]),
-                eye_height=int(meta["height"]),
-                avg_fps=meta["avg_fps"],  # type: ignore[arg-type]
-                duration_s=meta["duration_s"],  # type: ignore[arg-type]
-                is_vfr=bool(meta["is_vfr"]),
-                black_borders=bb,
-            )
-            if eye_name == "left":
-                left_rep = rep
-                left_pts = pts
-            else:
-                right_rep = rep
-                right_pts = pts
+
+        del frames, grays
+
+    left_rep, right_rep = reports.get("left"), reports.get("right")
+    left_pts, right_pts = timestamps.get("left", []), timestamps.get("right", [])
+    if combined:
+        right_pts = list(right_pts)
 
     # Cross-stream checks
     frame_diff: int | None = None
     if left_rep and right_rep:
         frame_diff = abs(left_rep.frame_count - right_rep.frame_count)
         if frame_diff > th.frame_diff_fail:
-            findings.append(
-                Finding(
-                    code="VIDEO_FRAME_COUNT_MISMATCH",
-                    severity=Severity.FAIL,
-                    category="video",
-                    message=(
-                        f"左右视频帧数严重不一致：左={left_rep.frame_count}，右={right_rep.frame_count}"
-                        f"（差 {frame_diff} 帧，阈值 {th.frame_diff_fail}）。"
-                    ),
-                )
+            findings.fail(
+                "video", "VIDEO_FRAME_COUNT_MISMATCH",
+                f"左右视频帧数严重不一致：左={left_rep.frame_count}，右={right_rep.frame_count}"
+                f"（差 {frame_diff} 帧，阈值 {th.frame_diff_fail}）。",
             )
         elif frame_diff > 0:
-            findings.append(
-                Finding(
-                    code="VIDEO_FRAME_COUNT_DIFF",
-                    severity=Severity.WARN,
-                    category="video",
-                    message=(
-                        f"左右视频帧数轻微不一致：左={left_rep.frame_count}，右={right_rep.frame_count}"
-                        f"（差 {frame_diff} 帧）。"
-                    ),
-                )
+            findings.warn(
+                "video", "VIDEO_FRAME_COUNT_DIFF",
+                f"左右视频帧数轻微不一致：左={left_rep.frame_count}，右={right_rep.frame_count}"
+                f"（差 {frame_diff} 帧）。",
             )
         if (left_rep.eye_width, left_rep.eye_height) != (right_rep.eye_width, right_rep.eye_height):
-            findings.append(
-                Finding(
-                    code="VIDEO_EYE_RESOLUTION_MISMATCH",
-                    severity=Severity.FAIL,
-                    category="video",
-                    message=(
-                        f"左右视频分辨率不一致：左={left_rep.eye_width}x{left_rep.eye_height}，"
-                        f"右={right_rep.eye_width}x{right_rep.eye_height}。"
-                    ),
-                )
+            findings.fail(
+                "video", "VIDEO_EYE_RESOLUTION_MISMATCH",
+                f"左右视频分辨率不一致：左={left_rep.eye_width}x{left_rep.eye_height}，"
+                f"右={right_rep.eye_width}x{right_rep.eye_height}。",
             )
 
     # Check calibration resolution consistency
@@ -458,16 +356,10 @@ def inspect_videos(
             calib.left.height,
         )
         if not res_matches_calib:
-            findings.append(
-                Finding(
-                    code="VIDEO_CALIB_RES_MISMATCH",
-                    severity=Severity.FAIL,
-                    category="video",
-                    message=(
-                        f"视频单目分辨率 ({left_rep.eye_width}x{left_rep.eye_height}) "
-                        f"与标定分辨率 ({calib.left.width}x{calib.left.height}) 不一致。"
-                    ),
-                )
+            findings.fail(
+                "video", "VIDEO_CALIB_RES_MISMATCH",
+                f"视频单目分辨率 ({left_rep.eye_width}x{left_rep.eye_height}) "
+                f"与标定分辨率 ({calib.left.width}x{calib.left.height}) 不一致。",
             )
 
     # Black border & vignette findings
@@ -476,27 +368,17 @@ def inspect_videos(
             continue
         bb = rep.black_borders
         if bb.has_black_border:
-            findings.append(
-                Finding(
-                    code=f"VIDEO_{rep.eye.upper()}_BLACK_BORDER",
-                    severity=Severity.WARN,
-                    category="video",
-                    message=(
-                        f"{rep.eye}目存在静态黑边：上={bb.top_px}px ({bb.top_pct}%)，"
-                        f"下={bb.bottom_px}px ({bb.bottom_pct}%)，"
-                        f"左={bb.left_px}px ({bb.left_pct}%)，"
-                        f"右={bb.right_px}px ({bb.right_pct}%)。"
-                    ),
-                )
+            findings.warn(
+                "video", f"VIDEO_{rep.eye.upper()}_BLACK_BORDER",
+                f"{rep.eye}目存在静态黑边：上={bb.top_px}px ({bb.top_pct}%)，"
+                f"下={bb.bottom_px}px ({bb.bottom_pct}%)，"
+                f"左={bb.left_px}px ({bb.left_pct}%)，"
+                f"右={bb.right_px}px ({bb.right_pct}%)。",
             )
         elif bb.corner_vignette_suspected:
-            findings.append(
-                Finding(
-                    code=f"VIDEO_{rep.eye.upper()}_CORNER_VIGNETTE",
-                    severity=Severity.WARN,
-                    category="video",
-                    message=f"{rep.eye}目四角明显偏暗（疑似鱼眼圆角暗角/镜头遮挡）。",
-                )
+            findings.warn(
+                "video", f"VIDEO_{rep.eye.upper()}_CORNER_VIGNETTE",
+                f"{rep.eye}目四角明显偏暗（疑似鱼眼圆角暗角/镜头遮挡）。",
             )
 
     return VideoInspectionOutput(

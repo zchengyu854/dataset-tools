@@ -11,16 +11,21 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 from dataset_tools.checks.calibration import RECTIFIER_REGISTRY
-from dataset_tools.checks.video import decode_frames_by_indices, split_stereo_frame
+from dataset_tools.checks.video import (
+    FrameCache,
+    candidate_indices,
+    decode_frames_by_indices,
+    split_stereo_frame,
+)
 from dataset_tools.config import AuditConfig
 from dataset_tools.discovery import DiscoveredAssets
 from dataset_tools.models import (
     CalibrationReport,
     DiagnosticHint,
     Finding,
+    Findings,
     FrameSampleQA,
     RectificationMetrics,
-    Severity,
     StereoQAReport,
     VideoReport,
 )
@@ -302,6 +307,7 @@ def _select_candidate_pairs(
     assets: DiscoveredAssets,
     video_report: VideoReport,
     config: AuditConfig,
+    cache: FrameCache | None = None,
 ) -> list[tuple[int, np.ndarray, np.ndarray, str, float, float]]:
     """Select sharp, well-lit stereo frame pair(s) avoiding dark/blank frames."""
     if video_report.left is None or video_report.right is None:
@@ -310,27 +316,23 @@ def _select_candidate_pairs(
     if n_frames <= 0:
         return []
 
-    if config.frame_index is not None:
-        idx = max(0, min(config.frame_index, n_frames - 1))
-        chosen_indices = [idx]
-        explicit = True
-    else:
-        n_cands = min(max(12, config.sample_count * 6), n_frames)
-        # Skip the very first/last 5% when video is long enough to avoid fade-in/fade-out
-        lo = int(n_frames * 0.05) if n_frames >= 20 else 0
-        hi = int(n_frames * 0.95) if n_frames >= 20 else n_frames - 1
-        chosen_indices = sorted(set(np.linspace(lo, hi, num=n_cands, dtype=int).tolist()))
-        explicit = False
+    idx_set = candidate_indices(n_frames, config)
 
-    idx_set = set(chosen_indices)
+    def load(path: Path) -> dict[int, np.ndarray]:
+        # Unequal stream lengths change the candidate grid for the longer eye.
+        frames = cache.pop(path, {}) if cache is not None else {}
+        if not idx_set.issubset(frames):
+            return decode_frames_by_indices(path, idx_set)
+        return frames
+
     pairs: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     if video_report.layout in ("sbs", "tb") and assets.stereo_video is not None:
-        decoded = decode_frames_by_indices(assets.stereo_video, idx_set)
+        decoded = load(assets.stereo_video)
         for i, frame in decoded.items():
             pairs[i] = split_stereo_frame(frame, video_report.layout)
     elif assets.left_video is not None and assets.right_video is not None:
-        dec_l = decode_frames_by_indices(assets.left_video, idx_set)
-        dec_r = decode_frames_by_indices(assets.right_video, idx_set)
+        dec_l = load(assets.left_video)
+        dec_r = load(assets.right_video)
         for i in sorted(idx_set):
             if i in dec_l and i in dec_r:
                 pairs[i] = (dec_l[i], dec_r[i])
@@ -347,7 +349,7 @@ def _select_candidate_pairs(
     if not scored:
         return []
 
-    if explicit:
+    if config.frame_index is not None:
         i, l_bgr, r_bgr, blur, bright = scored[0]
         return [(i, l_bgr, r_bgr, f"user_specified (--frame {i})", blur, bright)]
 
@@ -477,9 +479,10 @@ def inspect_stereo_qa(
     video_report: VideoReport | None,
     output_dir: Path,
     config: AuditConfig,
+    cache: FrameCache | None = None,
 ) -> tuple[StereoQAReport, list[Finding]]:
     """Sample frame(s), rectify with alpha=0 & alpha=1, render guide-line PNGs, and run diagnostics."""
-    findings: list[Finding] = []
+    findings = Findings()
     report = StereoQAReport()
     th = config.thresholds
 
@@ -487,17 +490,10 @@ def inspect_stereo_qa(
         report.notes.append("缺少完整左右视频流，跳过双目抽帧与校正检查。")
         return report, findings
 
-    selected = _select_candidate_pairs(assets, video_report, config)
+    selected = _select_candidate_pairs(assets, video_report, config, cache)
     if not selected:
         report.notes.append("无法从视频中解码出有效双目帧。")
-        findings.append(
-            Finding(
-                code="STEREO_QA_NO_FRAME",
-                severity=Severity.WARN,
-                category="stereo_qa",
-                message="未能解码出用于可视化检查的双目样本帧。",
-            )
-        )
+        findings.warn("stereo_qa", "STEREO_QA_NO_FRAME", "未能解码出用于可视化检查的双目样本帧。")
         return report, findings
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -584,13 +580,9 @@ def inspect_stereo_qa(
                 sample.rect_matches_path = str(pm)
             except (cv2.error, ValueError, RuntimeError) as exc:
                 report.notes.append(f"第 {fidx} 帧双目校正失败: {exc}")
-                findings.append(
-                    Finding(
-                        code="STEREO_RECTIFY_ERROR",
-                        severity=Severity.FAIL,
-                        category="stereo_qa",
-                        message=f"执行双目校正失败 (frame #{fidx}): {exc}",
-                    )
+                findings.fail(
+                    "stereo_qa", "STEREO_RECTIFY_ERROR",
+                    f"执行双目校正失败 (frame #{fidx}): {exc}",
                 )
 
         samples.append(sample)
@@ -626,70 +618,40 @@ def inspect_stereo_qa(
     if m is not None:
         if m.rectified_baseline_sign_ok is False:
             need_diag = True
-            findings.append(
-                Finding(
-                    code="STEREO_EXTRINSICS_SIGN_INVERTED",
-                    severity=Severity.FAIL,
-                    category="stereo_qa",
-                    message=(
-                        f"校正投影矩阵基线符号异常：P2[0,3]={m.p2_tx_px:+.2f} px >= 0（标准左->右 T_rl 应 < 0），"
-                        "将导致三角化深度 Z < 0；疑似外参方向写成了 T_lr 或平移符号取反。"
-                    ),
-                )
+            findings.fail(
+                "stereo_qa", "STEREO_EXTRINSICS_SIGN_INVERTED",
+                f"校正投影矩阵基线符号异常：P2[0,3]={m.p2_tx_px:+.2f} px >= 0（标准左->右 T_rl 应 < 0），"
+                "将导致三角化深度 Z < 0；疑似外参方向写成了 T_lr 或平移符号取反。",
             )
         if m.inlier_count < 8:
-            findings.append(
-                Finding(
-                    code="STEREO_QA_LOW_FEATURES",
-                    severity=Severity.WARN,
-                    category="stereo_qa",
-                    message=(
-                        f"样本帧 #{primary.frame_index} 有效特征匹配过少（{m.inlier_count} 对），"
-                        "请肉眼检查辅助线或使用 --frame 指定纹理更丰富的帧。"
-                    ),
-                )
+            findings.warn(
+                "stereo_qa", "STEREO_QA_LOW_FEATURES",
+                f"样本帧 #{primary.frame_index} 有效特征匹配过少（{m.inlier_count} 对），"
+                "请肉眼检查辅助线或使用 --frame 指定纹理更丰富的帧。",
             )
         else:
             if m.epipolar_err_median_px is not None:
                 if m.epipolar_err_median_px > th.epipolar_fail_px:
                     need_diag = True
-                    findings.append(
-                        Finding(
-                            code="STEREO_EPIPOLAR_ERROR_HIGH",
-                            severity=Severity.FAIL,
-                            category="stereo_qa",
-                            message=(
-                                f"校正后极线垂直误差过大：median |Δy|={m.epipolar_err_median_px:.2f} px，"
-                                f"p95={m.epipolar_err_p95_px:.2f} px（失败阈值 {th.epipolar_fail_px:.1f} px）。"
-                            ),
-                        )
+                    findings.fail(
+                        "stereo_qa", "STEREO_EPIPOLAR_ERROR_HIGH",
+                        f"校正后极线垂直误差过大：median |Δy|={m.epipolar_err_median_px:.2f} px，"
+                        f"p95={m.epipolar_err_p95_px:.2f} px（失败阈值 {th.epipolar_fail_px:.1f} px）。",
                     )
                 elif m.epipolar_err_median_px > th.epipolar_warn_px:
                     need_diag = True
-                    findings.append(
-                        Finding(
-                            code="STEREO_EPIPOLAR_ERROR_WARN",
-                            severity=Severity.WARN,
-                            category="stereo_qa",
-                            message=(
-                                f"校正后极线垂直误差偏大：median |Δy|={m.epipolar_err_median_px:.2f} px，"
-                                f"p95={m.epipolar_err_p95_px:.2f} px（告警阈值 {th.epipolar_warn_px:.1f} px）。"
-                            ),
-                        )
+                    findings.warn(
+                        "stereo_qa", "STEREO_EPIPOLAR_ERROR_WARN",
+                        f"校正后极线垂直误差偏大：median |Δy|={m.epipolar_err_median_px:.2f} px，"
+                        f"p95={m.epipolar_err_p95_px:.2f} px（告警阈值 {th.epipolar_warn_px:.1f} px）。",
                     )
             if m.positive_disparity_ratio is not None and m.positive_disparity_ratio < th.pos_disparity_fail_ratio:
                 need_diag = True
-                findings.append(
-                    Finding(
-                        code="STEREO_DISPARITY_DIRECTION_INVALID",
-                        severity=Severity.FAIL,
-                        category="stereo_qa",
-                        message=(
-                            f"正视差比例过低：{m.positive_disparity_ratio * 100:.1f}% "
-                            f"（中位视差 {m.disparity_median_px:+.1f} px，要求 >= {th.pos_disparity_fail_ratio * 100:.0f}%），"
-                            "疑似左右目视频标反或外参方向错误。"
-                        ),
-                    )
+                findings.fail(
+                    "stereo_qa", "STEREO_DISPARITY_DIRECTION_INVALID",
+                    f"正视差比例过低：{m.positive_disparity_ratio * 100:.1f}% "
+                    f"（中位视差 {m.disparity_median_px:+.1f} px，要求 >= {th.pos_disparity_fail_ratio * 100:.0f}%），"
+                    "疑似左右目视频标反或外参方向错误。",
                 )
 
         if need_diag and calib is not None:
@@ -697,13 +659,9 @@ def inspect_stereo_qa(
             hints = _run_diagnostics(left_bgr, right_bgr, calib, R_rl, t_rl, m)
             report.diagnostic_hints = hints
             for h in hints:
-                findings.append(
-                    Finding(
-                        code=f"STEREO_DIAG_{h.hypothesis.upper()}",
-                        severity=Severity.WARN,
-                        category="stereo_qa",
-                        message=f"【自动诊断提示】{h.description}",
-                    )
+                findings.warn(
+                    "stereo_qa", f"STEREO_DIAG_{h.hypothesis.upper()}",
+                    f"【自动诊断提示】{h.description}",
                 )
 
     return report, findings

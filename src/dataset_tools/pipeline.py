@@ -60,7 +60,8 @@ def audit_dataset(
     findings.extend(f_calib)
 
     # 3. Videos & black borders
-    vid_out = inspect_videos(assets, calib, cfg)
+    frame_cache = {}
+    vid_out = inspect_videos(assets, calib, cfg, frame_cache)
     assets.layout = vid_out.resolved_layout
     findings.extend(vid_out.findings)
 
@@ -71,7 +72,7 @@ def audit_dataset(
     findings.extend(f_ts)
 
     # 5. Stereo rectification & visual QA
-    qa_report, f_qa = inspect_stereo_qa(assets, calib, vid_out.report, out_dir, cfg)
+    qa_report, f_qa = inspect_stereo_qa(assets, calib, vid_out.report, out_dir, cfg, frame_cache)
     findings.extend(f_qa)
 
     report = AuditReport(

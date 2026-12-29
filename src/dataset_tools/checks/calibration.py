@@ -14,7 +14,7 @@ import numpy as np
 import yaml
 
 from dataset_tools.config import AuditConfig
-from dataset_tools.models import CalibrationReport, CameraIntrinsics, Finding, Severity
+from dataset_tools.models import CalibrationReport, CameraIntrinsics, Finding, Findings
 
 # Plugin hook for custom camera models (e.g., Double Sphere / EUCM / Omni rectifiers)
 RectifierPlugin = Callable[..., tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]
@@ -604,16 +604,9 @@ def inspect_calibration(
     calib_path: Path | None, config: AuditConfig
 ) -> tuple[CalibrationReport | None, list[Finding]]:
     """Parse calibration file and return CalibrationReport + audit findings."""
-    findings: list[Finding] = []
+    findings = Findings()
     if calib_path is None:
-        findings.append(
-            Finding(
-                code="CALIB_MISSING",
-                severity=Severity.FAIL,
-                category="calibration",
-                message="未发现标定文件（可用 --calib 或 profile.yaml 手动指定）。",
-            )
-        )
+        findings.fail("calibration", "CALIB_MISSING", "未发现标定文件（可用 --calib 或 profile.yaml 手动指定）。")
         return None, findings
 
     try:
@@ -646,60 +639,30 @@ def inspect_calibration(
             raise ValueError(f"Unsupported calibration file extension: {ext}")
         report.path = str(calib_path)
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError, json.JSONDecodeError, cv2.error) as exc:
-        findings.append(
-            Finding(
-                code="CALIB_PARSE_ERROR",
-                severity=Severity.FAIL,
-                category="calibration",
-                message=f"标定文件解析失败 ({calib_path.name}): {exc}",
-            )
-        )
+        findings.fail("calibration", "CALIB_PARSE_ERROR", f"标定文件解析失败 ({calib_path.name}): {exc}")
         return None, findings
 
     if report.translation_unit_assumed == "mm" and config.effective_translation_unit() == "auto":
-        findings.append(
-            Finding(
-                code="CALIB_TRANSLATION_UNIT_INFERRED_MM",
-                severity=Severity.WARN,
-                category="calibration",
-                message=(
-                    f"外参平移模长为 {report.raw_translation_norm:.2f}，已自动按毫米折算基线 "
-                    f"{report.baseline_m:.4f} m（请核实标定单位）。"
-                ),
-            )
+        findings.warn(
+            "calibration", "CALIB_TRANSLATION_UNIT_INFERRED_MM",
+            f"外参平移模长为 {report.raw_translation_norm:.2f}，已自动按毫米折算基线 "
+            f"{report.baseline_m:.4f} m（请核实标定单位）。",
         )
 
     if report.baseline_m is not None and (report.baseline_m <= 1e-5 or math.isnan(report.baseline_m)):
-        findings.append(
-            Finding(
-                code="CALIB_ZERO_BASELINE",
-                severity=Severity.FAIL,
-                category="calibration",
-                message="标定基线长度接近 0，无法构成有效双目立体几何。",
-            )
-        )
+        findings.fail("calibration", "CALIB_ZERO_BASELINE", "标定基线长度接近 0，无法构成有效双目立体几何。")
 
     if not report.rectifiable:
         if report.R is None or report.t is None:
-            findings.append(
-                Finding(
-                    code="CALIB_MISSING_EXTRINSICS",
-                    severity=Severity.WARN,
-                    category="calibration",
-                    message="标定文件缺少左右目外参（R/t 或 4x4 变换矩阵），无法执行双目校正。",
-                )
+            findings.warn(
+                "calibration", "CALIB_MISSING_EXTRINSICS",
+                "标定文件缺少左右目外参（R/t 或 4x4 变换矩阵），无法执行双目校正。",
             )
         else:
-            findings.append(
-                Finding(
-                    code="CALIB_MODEL_NOT_OPENCV_RECTIFIABLE",
-                    severity=Severity.WARN,
-                    category="calibration",
-                    message=(
-                        f"标定模型 {report.camera_model}/{report.distortion_model} 已解析参数，"
-                        "但暂不支持直接调用 OpenCV stereoRectify（可通过 register_rectifier 注册插件）。"
-                    ),
-                )
+            findings.warn(
+                "calibration", "CALIB_MODEL_NOT_OPENCV_RECTIFIABLE",
+                f"标定模型 {report.camera_model}/{report.distortion_model} 已解析参数，"
+                "但暂不支持直接调用 OpenCV stereoRectify（可通过 register_rectifier 注册插件）。",
             )
 
     return report, findings

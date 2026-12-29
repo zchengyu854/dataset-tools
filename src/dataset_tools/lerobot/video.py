@@ -43,7 +43,7 @@ class VideoProbeInfo:
     keyframe_count: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PacketMeta:
     index: int
     pts: int
@@ -172,6 +172,7 @@ def _find_packet_span(
     packets: list[PacketMeta],
     spec: EpisodeVideoSpec,
     fps: float,
+    start_idx: int = 0,
 ) -> tuple[int, int]:
     """Locate half-open packet index range [start_idx, end_idx) for an episode."""
     if not packets:
@@ -181,32 +182,23 @@ def _find_packet_span(
     start_tol = spec.from_timestamp - half_frame
     end_tol = spec.to_timestamp - 0.1 * (1.0 / max(fps, 1.0))
 
-    # Find first packet whose PTS >= from_timestamp - half_frame
-    # Note: in DTS order with B-frames, a keyframe starts a GOP whose min PTS matches from_timestamp.
-    # Scan PTS in order to find the earliest packet belonging to this episode.
-    start_idx: int | None = None
-    for p in packets:
-        if p.pts_s >= start_tol:
-            start_idx = p.index
-            break
-    if start_idx is None:
+    # Sorted requests have nondecreasing thresholds. Even with B-frames, every
+    # earlier packet failed a weaker threshold, so it cannot match this one.
+    while start_idx < len(packets) and packets[start_idx].pts_s < start_tol:
+        start_idx += 1
+    if start_idx == len(packets):
         raise ValueError(
             f"Episode {spec.episode_index} start timestamp {spec.from_timestamp:.6f}s "
             f"exceeds video duration ({packets[-1].pts_s:.6f}s)"
         )
 
     if spec.expected_length is not None and spec.expected_length > 0:
-        end_idx = min(start_idx + spec.expected_length, len(packets))
-        # Also sanity check if end_idx matches to_timestamp closely; if packets has enough frames,
-        # expected_length is exact.
-        return start_idx, end_idx
+        return start_idx, min(start_idx + spec.expected_length, len(packets))
 
-    end_idx = len(packets)
-    for p in packets[start_idx:]:
-        if p.pts_s >= end_tol and p.index > start_idx:
-            end_idx = p.index
-            break
-    return start_idx, max(end_idx, start_idx + 1)
+    end_idx = start_idx + 1
+    while end_idx < len(packets) and packets[end_idx].pts_s < end_tol:
+        end_idx += 1
+    return start_idx, end_idx
 
 
 def _is_remux_safe(
@@ -269,6 +261,8 @@ def _remux_segments_linear(
 
     results = []
     with av.open(str(src), mode="r") as in_container:
+        if not in_container.streams.video:
+            raise ValueError(f"No video stream found in {src}")
         in_stream = in_container.streams.video[0]
         in_tb = in_stream.time_base
 
@@ -443,6 +437,8 @@ def _reencode_segments_linear(
     ticks_per_frame = 1000  # matches time_base = 1 / (fps * 1000)
 
     with av.open(str(src), mode="r") as in_container:
+        if not in_container.streams.video:
+            raise ValueError(f"No video stream found in {src}")
         in_stream = in_container.streams.video[0]
         in_tb = in_stream.time_base or Fraction(1, 30000)
         width = int(in_stream.codec_context.width)
@@ -574,18 +570,28 @@ def split_video_file(
     if not specs:
         return []
 
+    if mode == VideoSplitMode.REENCODE:
+        fps = fps_override
+        if not fps or fps <= 0:
+            with av.open(str(src)) as container:
+                if not container.streams.video:
+                    raise ValueError(f"No video stream found in {src}")
+                stream = container.streams.video[0]
+                fps = float(stream.average_rate or stream.guessed_rate or 30)
+        results = _reencode_segments_linear(
+            src, specs, fps=fps, vcodec=vcodec, pix_fmt=pix_fmt, crf=crf, preset=preset
+        )
+        return sorted(results, key=lambda r: r.episode_index)
+
     packets, probed_fps, _tb, src_codec, src_pix_fmt, _w, _h = _index_packets(src)
     fps = float(fps_override) if fps_override and fps_override > 0 else probed_fps
 
     copy_plans: list[tuple[EpisodeVideoSpec, int, int, str | None]] = []
     reencode_specs: list[EpisodeVideoSpec] = []
 
+    start_idx = 0
     for spec in sorted(specs, key=lambda s: (s.from_timestamp, s.episode_index)):
-        if mode == VideoSplitMode.REENCODE:
-            reencode_specs.append(spec)
-            continue
-
-        start_idx, end_idx = _find_packet_span(packets, spec, fps)
+        start_idx, end_idx = _find_packet_span(packets, spec, fps, start_idx)
         safe, reason = _is_remux_safe(packets, start_idx, end_idx, spec, fps)
 
         if mode == VideoSplitMode.AUTO:
