@@ -9,6 +9,7 @@ import math
 import os
 import sys
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -1237,3 +1238,60 @@ def test_dataset_mode_bom_multiline_header_lines_and_huge_frame_index(tmp_path):
         flat = "".join(res.output.split())
         assert filename in flat and "第2行" in flat and "上限" in flat
         assert not out.exists()
+
+
+def test_dataset_mode_row_view_counts_and_special_csv_ids(tmp_path):
+    """Dataset result row view, counts(), and CSV quoting match eager semantics on mixed inputs."""
+    ds = tmp_path / "ds_view"
+    ds.mkdir()
+    _dataset_calib(ds)
+    special_id = 'a,b"c\nd'
+    # Unsorted frames + special CSV chars + label-only key + manifest missing frame
+    _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [
+        (5, special_id, *POINTS["a"]),
+        (1, "neg", 0.0, 0.0, -1.0),
+    ])
+    _csv(ds / "projection_raw_labels.csv", "frame_index,id,u,v", [
+        (5, special_id, 100.0, 80.0),
+        (3, 'lbl,"only"', 120.0, 90.0),
+    ])
+    _csv(ds / "projection_frames.csv", "frame_index", [(1,), (2,), (3,), (5,)])
+
+    out = tmp_path / "out_view"
+    res = projection.check_dataset_projection(ds, out, crop=(10, 10, 260, 180), threshold=2.0)
+
+    assert len(res.rows) == 4
+    materialized = list(res.rows)
+    assert res.rows == materialized
+    assert res.rows[0] == materialized[0]
+    assert res.rows[-1] == materialized[-1]
+    assert res.rows[1:3] == materialized[1:3]
+    assert [(r["frame_index"], r["id"], r["input_status"]) for r in materialized] == [
+        (1, "neg", "present"),
+        (2, "", "missing_3d"),
+        (3, 'lbl,"only"', "missing_3d"),
+        (5, special_id, "present"),
+    ]
+    assert res.rows[1]["x"] is None
+    assert res.rows[2]["raw_label_u"] == 120.0
+    assert res.rows[2]["raw_offset_status"] == "no_projection"
+
+    # Precomputed status counts match manual iteration and return fresh copies
+    for col in (
+        "input_status", "raw_status", "rect_status",
+        "crop_status", "raw_offset_status", "crop_offset_status", "id",
+    ):
+        expected_counts = Counter(r[col] for r in materialized)
+        got_counts = res.counts(col)
+        assert got_counts == expected_counts
+        got_counts["mutated"] = 99
+        assert "mutated" not in res.counts(col)
+
+    # Round-trip CSV preserves special IDs with commas, quotes, and newlines
+    csv_rows = _read_dataset_csv(out)
+    assert [(r["frame_index"], r["id"], r["input_status"]) for r in csv_rows] == [
+        ("1", "neg", "present"),
+        ("2", "", "missing_3d"),
+        ("3", 'lbl,"only"', "missing_3d"),
+        ("5", special_id, "present"),
+    ]
