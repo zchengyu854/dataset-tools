@@ -519,3 +519,80 @@ def test_stereo_empty_batch_cli_message_and_strict_exit(tmp_path: Path, kind: st
     assert (out_dir_strict / "summary.json").is_file()
     assert json.loads((out_dir_strict / "summary.json").read_text(encoding="utf-8"))["fail_count"] == 0
 
+
+def test_batch_html_href_percent_encodes_special_sequence_names(tmp_path: Path) -> None:
+    """HTML hrefs URL-encode '#', '?', '%' while JSON/CSV keep real relative filesystem paths."""
+    import csv
+    from html.parser import HTMLParser
+    from urllib.parse import unquote, urljoin, urlsplit
+
+    class _HrefParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hrefs: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag == "a":
+                for name, value in attrs:
+                    if name == "href" and value is not None:
+                        self.hrefs.append(value)
+
+    batch_root = tmp_path / "stereo_special_chars"
+    batch_root.mkdir()
+    l_img, r_img = _make_textured_stereo_pair(disparity_px=16, seed=83)
+
+    seq_rels = ["run#1", "run?2", "run%203", "run/01", "run__01", "summary.json"]
+    expected_by_rel: dict[str, str] = {}
+    for rel in seq_rels:
+        seq = batch_root / rel
+        seq.mkdir(parents=True)
+        _write_mp4(seq / "left.mp4", [l_img] * 6, fps=30)
+        _write_mp4(seq / "right.mp4", [r_img] * 6, fps=30)
+        (seq / "camchain.yaml").write_text(
+            yaml.safe_dump(_kalibr_radtan_yaml(baseline_m=0.11)),
+            encoding="utf-8",
+        )
+        expected_by_rel[f"sequences/{rel}/report.html"] = str(seq.resolve())
+
+    out_dir = tmp_path / "batch_special_out"
+    runner = CliRunner()
+    res = runner.invoke(app, ["audit", str(batch_root), "--batch", "-o", str(out_dir), "--strict"])
+    assert res.exit_code == 0, res.output
+
+    # JSON and CSV keep raw filesystem relative paths with '/' separators
+    payload = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert payload["total_sequences"] == len(seq_rels)
+    assert sorted(r["report_html_rel"] for r in payload["rows"]) == sorted(expected_by_rel)
+
+    with (out_dir / "summary.csv").open("r", encoding="utf-8", newline="") as fh:
+        csv_rels = [r["report_html_rel"] for r in csv.DictReader(fh)]
+    assert sorted(csv_rels) == sorted(expected_by_rel)
+
+    # Parse every <a href="..."> in index.html and resolve via URL semantics
+    parser = _HrefParser()
+    parser.feed((out_dir / "index.html").read_text(encoding="utf-8"))
+    assert parser.hrefs
+    assert "sequences/run#1/report.html" not in parser.hrefs
+    assert "sequences/run?2/report.html" not in parser.hrefs
+    assert "sequences/run%203/report.html" not in parser.hrefs
+
+    base_url = out_dir.as_uri() + "/"
+    seen_targets: dict[Path, int] = {}
+    for raw_href in parser.hrefs:
+        resolved_url = urljoin(base_url, raw_href)
+        parts = urlsplit(resolved_url)
+        assert parts.scheme == "file", raw_href
+        assert parts.query == "", raw_href
+        assert parts.fragment == "", raw_href
+        target_html = Path(unquote(parts.path))
+        assert target_html.is_file(), (raw_href, target_html)
+        rel_posix = target_html.relative_to(out_dir).as_posix()
+        assert rel_posix in expected_by_rel, (raw_href, rel_posix)
+        rep_data = json.loads((target_html.parent / "report.json").read_text(encoding="utf-8"))
+        assert rep_data["dataset_path"] == expected_by_rel[rel_posix]
+        seen_targets[target_html] = seen_targets.get(target_html, 0) + 1
+
+    # Every sequence has at least name link + detail button link (3 links when preview thumb exists)
+    assert len(seen_targets) == len(seq_rels)
+    assert all(count >= 2 for count in seen_targets.values())
+
