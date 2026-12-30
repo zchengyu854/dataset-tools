@@ -41,7 +41,7 @@ from dataset_tools.analysis.lerobot.visual import (
 from dataset_tools.common.findings import Findings, Severity
 from dataset_tools.common.sampling import select_sample_indices
 from dataset_tools.convert.lerobot.convert_io import (
-    read_jsonl,
+    iter_jsonl,
     validate_inspect_output_path,
     write_json_atomic,
 )
@@ -935,10 +935,12 @@ def _require_jsonl_object(row: Any, lineno: int) -> dict[str, Any]:
 
 
 def _parse_int_field(value: Any, name: str, lineno: int) -> int:
+    if type(value) is int:
+        return value
     if isinstance(value, bool):
         raise TypeError(f"{name} 不能为布尔值: {value!r} (line {lineno})")
     if isinstance(value, int):
-        return value
+        return int(value)
     if isinstance(value, str):
         text = value.strip()
         if not text:
@@ -948,6 +950,12 @@ def _parse_int_field(value: Any, name: str, lineno: int) -> int:
         except ValueError as exc:
             raise ValueError(f"{name} 不是合法整数: {value!r} (line {lineno})") from exc
     raise TypeError(f"{name} 不是合法整数: {value!r} (line {lineno})")
+
+
+def _require_int_field(row: dict[str, Any], name: str, lineno: int) -> int:
+    if name not in row:
+        raise KeyError(f"missing {name} (line {lineno})")
+    return _parse_int_field(row[name], name, lineno)
 
 
 def _inspect_v21(
@@ -999,11 +1007,9 @@ def _inspect_v21(
         findings.fail("meta", "TASKS_FILE_MISSING", f"缺失任务清单文件: {V21_TASKS_PATH}")
     else:
         try:
-            for lineno, raw_row in enumerate(read_jsonl(tasks_path), 1):
+            for lineno, raw_row in iter_jsonl(tasks_path):
                 row = _require_jsonl_object(raw_row, lineno)
-                if "task_index" not in row:
-                    raise KeyError(f"missing task_index (line {lineno})")
-                t_idx = _parse_int_field(row["task_index"], "task_index", lineno)
+                t_idx = _require_int_field(row, "task_index", lineno)
                 if t_idx in tasks_map:
                     findings.fail(
                         "meta", "DUPLICATE_TASK_INDEX",
@@ -1028,18 +1034,26 @@ def _inspect_v21(
         return 0, 0, len(tasks_map), 0, [], []
 
     try:
-        parsed_episodes: list[tuple[int, dict[str, Any], int]] = []
-        for lineno, raw_row in enumerate(read_jsonl(episodes_path), 1):
+        episodes = []
+        lengths: list[int] = []
+        ep_keys: list[int] = []
+        in_order = True
+        prev_ep: int | None = None
+        for lineno, raw_row in iter_jsonl(episodes_path):
             row = _require_jsonl_object(raw_row, lineno)
-            if "episode_index" not in row:
-                raise KeyError(f"missing episode_index (line {lineno})")
-            ep_idx = _parse_int_field(row["episode_index"], "episode_index", lineno)
+            ep_idx = _require_int_field(row, "episode_index", lineno)
             raw_len = row.get("length")
             length = 0 if raw_len is None else _parse_int_field(raw_len, "length", lineno)
-            parsed_episodes.append((ep_idx, row, length))
-        parsed_episodes.sort(key=lambda item: item[0])
-        episodes = [row for _, row, _ in parsed_episodes]
-        lengths = [length for _, _, length in parsed_episodes]
+            if prev_ep is not None and ep_idx < prev_ep:
+                in_order = False
+            prev_ep = ep_idx
+            ep_keys.append(ep_idx)
+            episodes.append(row)
+            lengths.append(length)
+        if not in_order:
+            order = sorted(range(len(ep_keys)), key=ep_keys.__getitem__)
+            episodes = [episodes[i] for i in order]
+            lengths = [lengths[i] for i in order]
     except (OSError, KeyError, TypeError, ValueError) as exc:
         findings.fail("meta", "EPISODES_FILE_INVALID", f"解析 {V21_EPISODES_PATH} 失败: {exc}")
         return 0, 0, len(tasks_map), 0, [], []
@@ -1058,11 +1072,9 @@ def _inspect_v21(
         findings.fail("stats", "EPISODES_STATS_MISSING", f"缺失统计量文件: {V21_EPISODES_STATS_PATH}")
     else:
         try:
-            for lineno, raw_row in enumerate(read_jsonl(stats_path), 1):
+            for lineno, raw_row in iter_jsonl(stats_path):
                 row = _require_jsonl_object(raw_row, lineno)
-                if "episode_index" not in row:
-                    raise KeyError(f"missing episode_index (line {lineno})")
-                ep_idx = _parse_int_field(row["episode_index"], "episode_index", lineno)
+                ep_idx = _require_int_field(row, "episode_index", lineno)
                 stats = row.get("stats") or {}
                 if not isinstance(stats, dict):
                     raise TypeError(f"episode {ep_idx} stats 不是对象 (line {lineno})")

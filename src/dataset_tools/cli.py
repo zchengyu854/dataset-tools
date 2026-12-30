@@ -217,16 +217,12 @@ def lerobot_inspect_cmd(
         sample_datasets=sample_datasets, check_all_datasets=check_all,
         decode_media=decode, profile=checks,
     )
-    if batch:
-        try:
-            batch_report = inspect_lerobot_batch(path, config=cfg, output_json=output)
-        except (OSError, ValueError) as exc:
-            console.print(f"[bold red]质检失败:[/bold red] {escape(str(exc))}")
-            raise typer.Exit(code=1) from exc
-        render_batch_inspect_report(batch_report, console=console)
-        _exit_if_fail(strict, batch_report.fail_count > 0 or batch_report.discovered_datasets == 0)
-        return
     try:
+        if batch:
+            batch_report = inspect_lerobot_batch(path, config=cfg, output_json=output)
+            render_batch_inspect_report(batch_report, console=console)
+            _exit_if_fail(strict, batch_report.fail_count > 0 or batch_report.discovered_datasets == 0)
+            return
         report = inspect_lerobot_dataset(path, config=cfg, output_json=output)
     except (OSError, ValueError) as exc:
         console.print(f"[bold red]质检失败:[/bold red] {escape(str(exc))}")

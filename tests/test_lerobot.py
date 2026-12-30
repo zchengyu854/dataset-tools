@@ -2011,3 +2011,36 @@ def test_lerobot_empty_batch_cli_message_and_strict_exit(tmp_path: Path, kind: s
     assert "未发现可处理的 LeRobot 数据集" in res_c1.output
     assert conv_out_strict.is_dir()
     assert list(conv_out_strict.iterdir()) == []
+
+
+def test_validate_output_path_symlink_roots_and_unsorted_valid_episodes(tmp_path: Path) -> None:
+    """Path precheck catches symlinked dataset roots/parents; unsorted valid episodes sort cleanly."""
+    from dataset_tools.convert.lerobot.convert_io import validate_inspect_output_path
+
+    real_parent = tmp_path / "real_parent"
+    real_ds = real_parent / "ds_real"
+    (real_ds / "meta").mkdir(parents=True)
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_parent)
+    leaf_link_parent = tmp_path / "links"
+    leaf_link_parent.mkdir()
+    leaf_sym_ds = leaf_link_parent / "ds_link"
+    leaf_sym_ds.symlink_to(real_ds)
+
+    # Both symlinked parent and symlinked leaf root must protect the resolved target directory
+    with pytest.raises(ValueError):
+        validate_inspect_output_path(real_ds / "meta" / "info.json", [leaf_sym_ds])
+    with pytest.raises(ValueError):
+        validate_inspect_output_path(real_ds / "meta" / "info.json", [sym_parent / "ds_real"])
+    safe = validate_inspect_output_path(tmp_path / "safe.json", [leaf_sym_ds, sym_parent / "ds_real"])
+    assert safe == (tmp_path / "safe.json").resolve()
+
+    # Unsorted valid episodes.jsonl still sorts episodes and lengths together
+    _, ds = _v21_from_synthetic_v30(tmp_path, "unsorted_ok", episode_lengths=[10, 14, 18], video_keys=[])
+    ep_path = ds / "meta" / "episodes.jsonl"
+    lines = ep_path.read_text(encoding="utf-8").splitlines()
+    ep_path.write_text(f"{lines[2]}\n{lines[0]}\n{lines[1]}\n", encoding="utf-8")
+    rep = inspect_lerobot_dataset(ds, InspectConfig(check_all_episodes=True))
+    assert rep.overall_status == Severity.PASS
+    assert [d.episode_index for d in rep.episode_details] == [0, 1, 2]
+    assert [d.expected_length for d in rep.episode_details] == [10, 14, 18]

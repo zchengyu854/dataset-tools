@@ -32,21 +32,25 @@ _JSONL_ENCODER = json.JSONEncoder(ensure_ascii=False)
 _SKIPPABLE_LINE_PREFIXES = ("\x1e", "\ufeff")
 
 
-def read_jsonl(path: Path) -> list[Any]:
-    """Read a UTF-8 JSONL file using orjson, matching jsonlines reader semantics."""
-    rows: list[Any] = []
+def iter_jsonl(path: Path) -> Iterator[tuple[int, Any]]:
+    """Stream `(1-based lineno, parsed_value)` from a UTF-8 JSONL file using orjson."""
+    loads = orjson.loads
     with path.open("r", encoding="utf-8-sig") as fh:
         for lineno, line in enumerate(fh, 1):
             if line.startswith(_SKIPPABLE_LINE_PREFIXES):
                 line = line[1:]
             try:
-                value = orjson.loads(line)
+                value = loads(line)
             except ValueError as exc:
                 raise ValueError(f"line contains invalid json: {exc} (line {lineno})") from exc
             if value is None:
                 raise ValueError(f"line contains null value (line {lineno})")
-            rows.append(value)
-    return rows
+            yield lineno, value
+
+
+def read_jsonl(path: Path) -> list[Any]:
+    """Read a UTF-8 JSONL file using orjson, matching jsonlines reader semantics."""
+    return [value for _, value in iter_jsonl(path)]
 
 
 def write_jsonl(path: Path, rows: Iterable[Any]) -> None:
@@ -159,8 +163,18 @@ def resolve_path(path: str | Path) -> Path:
     return Path(path).expanduser().resolve()
 
 
-def _is_same_or_inside(path: Path, root: Path) -> bool:
-    return path == root or root in path.parents
+def _ancestor_strings(path: Path) -> set[str]:
+    return {str(path), *(str(p) for p in path.parents)}
+
+
+def _matching_candidate(
+    root: str,
+    candidate_ancestors: tuple[tuple[Path, set[str]], ...],
+) -> Path | None:
+    for candidate, ancestors in candidate_ancestors:
+        if root in ancestors:
+            return candidate
+    return None
 
 
 def validate_inspect_output_path(
@@ -184,20 +198,48 @@ def validate_inspect_output_path(
     if raw.is_dir() or full_resolved.is_dir():
         raise ValueError(f"Output report path is a directory, not a file: {output_json}")
 
-    resolved_roots = list(dict.fromkeys(Path(r).resolve() for r in protected_roots))
-    lexical_roots = list(dict.fromkeys(Path(os.path.abspath(r)) for r in protected_roots))
+    raw_ancestors = _ancestor_strings(raw_abs)
+    parent_ancestors = _ancestor_strings(parent_resolved)
+    full_ancestors = _ancestor_strings(full_resolved)
+    all_ancestors = raw_ancestors | parent_ancestors | full_ancestors
+    candidate_ancestors = (
+        (raw_abs, raw_ancestors),
+        (parent_resolved, parent_ancestors),
+        (full_resolved, full_ancestors),
+    )
 
-    for candidate, roots in (
-        (raw_abs, (*lexical_roots, *resolved_roots)),
-        (parent_resolved, resolved_roots),
-        (full_resolved, resolved_roots),
-    ):
-        for root in roots:
-            if _is_same_or_inside(candidate, root):
-                raise ValueError(
-                    f"Refusing to write inspection report inside protected dataset directory: "
-                    f"{output_json} (resolved: {candidate}, dataset: {root})"
-                )
+    parent_cache: dict[str, str] = {}
+    islink = os.path.islink
+    realpath = os.path.realpath
+    abspath = os.path.abspath
+    split = os.path.split
+    join = os.path.join
+    fspath = os.fspath
+    sep = os.sep
+    for root_item in protected_roots:
+        r_str = fspath(root_item)
+        if r_str.startswith(sep) and "/." not in r_str and "//" not in r_str:
+            r_abs = r_str.rstrip(sep) or sep
+        else:
+            r_abs = abspath(r_str)
+        if r_abs in raw_ancestors:
+            raise ValueError(
+                f"Refusing to write inspection report inside protected dataset directory: "
+                f"{output_json} (resolved: {raw_abs}, dataset: {r_abs})"
+            )
+        parent_dir, name = split(r_abs)
+        parent_real = parent_cache.get(parent_dir)
+        if parent_real is None:
+            parent_real = realpath(parent_dir)
+            parent_cache[parent_dir] = parent_real
+        joined = join(parent_real, name) if name else parent_real
+        r_resolved = realpath(joined) if islink(joined) else joined
+        if r_resolved in all_ancestors:
+            matched = _matching_candidate(r_resolved, candidate_ancestors) or full_resolved
+            raise ValueError(
+                f"Refusing to write inspection report inside protected dataset directory: "
+                f"{output_json} (resolved: {matched}, dataset: {r_resolved})"
+            )
 
     return full_resolved
 

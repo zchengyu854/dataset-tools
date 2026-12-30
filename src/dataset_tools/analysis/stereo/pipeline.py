@@ -206,11 +206,12 @@ def audit_batch(
 
     seq_dirs = discover_sequence_dirs(root)
     seq_root = batch_out / "sequences"
+    seq_root_exists = seq_root.exists()
     planned_outs: set[Path] = set()
     plan: list[tuple[Path, Path]] = []
     for seq_dir in seq_dirs:
         rel_path = seq_dir.relative_to(root)
-        target_out = (seq_root / rel_path).resolve()
+        target_out = (seq_root / rel_path).resolve() if seq_root_exists else (seq_root / rel_path)
         if target_out in planned_outs:
             raise ValueError(f"Duplicate stereo batch report output directory: {target_out}")
         planned_outs.add(target_out)
