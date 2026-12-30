@@ -8,7 +8,6 @@ import csv
 import io
 import math
 import os
-import re
 import shutil
 import tempfile
 from collections import Counter
@@ -61,7 +60,6 @@ COLUMNS = [
 DATASET_COLUMNS = ["frame_index", "input_status", *COLUMNS]
 
 
-_CSV_SPECIAL_RE = re.compile(r'[,"\r\n]')
 _CSV_CHUNK_SIZE = 4096
 _Payload = bytes | Callable[[Path], None]
 
@@ -136,9 +134,8 @@ class _DatasetRowView(Sequence[dict[str, Any]]):
         frame_idx, point_id = key
         pt_idx = i if self._row_point_idx is None else int(self._row_point_idx[i])
         if pt_idx >= 0:
-            return _row_from_projection(
-                DATASET_COLUMNS,
-                [frame_idx, INPUT_PRESENT],
+            values = _projection_row_values(
+                (frame_idx, INPUT_PRESENT),
                 point_id,
                 self._xyz[pt_idx],
                 self._raw_uv[pt_idx],
@@ -151,22 +148,90 @@ class _DatasetRowView(Sequence[dict[str, Any]]):
                 self._rect_ref.get(key),
                 self._threshold,
             )
-        nan_uv = _NAN_UV
-        return _row_from_projection(
-            DATASET_COLUMNS,
-            [frame_idx, INPUT_MISSING_3D],
-            point_id,
-            _EMPTY_XYZ,
-            nan_uv,
-            INPUT_MISSING_3D,
-            nan_uv,
-            INPUT_MISSING_3D,
-            nan_uv,
-            INPUT_MISSING_3D,
-            self._raw_ref.get(key),
-            self._rect_ref.get(key),
-            self._threshold,
-        )
+        else:
+            values = _projection_row_values(
+                (frame_idx, INPUT_MISSING_3D),
+                point_id,
+                _MISSING_XYZ,
+                _MISSING_UV,
+                INPUT_MISSING_3D,
+                _MISSING_UV,
+                INPUT_MISSING_3D,
+                _MISSING_UV,
+                INPUT_MISSING_3D,
+                self._raw_ref.get(key),
+                self._rect_ref.get(key),
+                self._threshold,
+            )
+        return dict(zip(DATASET_COLUMNS, values, strict=True))
+
+    def _iter_values(self, *, same_crop: bool = False) -> Iterator[tuple[Any, ...]]:
+        n_total = len(self._keys)
+        row_pt_idx = self._row_point_idx
+        raw_get = self._raw_ref.get
+        rect_get = self._rect_ref.get
+        threshold = self._threshold
+
+        for start in range(0, n_total, _CSV_CHUNK_SIZE):
+            end = min(start + _CSV_CHUNK_SIZE, n_total)
+            chunk_keys = self._keys[start:end]
+            if row_pt_idx is None:
+                p0, p1 = start, end
+                pt_indices: Sequence[int] = range(start, end)
+            else:
+                idx_chunk = row_pt_idx[start:end]
+                present_pos = idx_chunk[idx_chunk >= 0]
+                p0, p1 = (
+                    (int(present_pos[0]), int(present_pos[-1]) + 1)
+                    if len(present_pos)
+                    else (0, 0)
+                )
+                pt_indices = idx_chunk.tolist()
+
+            if p1 > p0:
+                xyz_c = self._xyz[p0:p1].tolist()
+                raw_uv_c = self._raw_uv[p0:p1].tolist()
+                raw_st_c = self._raw_status[p0:p1].tolist()
+                rect_uv_c = self._rect_uv[p0:p1].tolist()
+                rect_st_c = self._rect_status[p0:p1].tolist()
+                crop_uv_c = rect_uv_c if same_crop else self._crop_uv[p0:p1].tolist()
+                crop_st_c = rect_st_c if same_crop else self._crop_status[p0:p1].tolist()
+            else:
+                xyz_c = raw_uv_c = raw_st_c = rect_uv_c = rect_st_c = crop_uv_c = crop_st_c = []
+
+            for key, pt_idx in zip(chunk_keys, pt_indices, strict=True):
+                frame_idx, point_id = key
+                if pt_idx >= 0:
+                    j = pt_idx - p0
+                    yield _projection_row_values(
+                        (frame_idx, INPUT_PRESENT),
+                        point_id,
+                        xyz_c[j],
+                        raw_uv_c[j],
+                        raw_st_c[j],
+                        rect_uv_c[j],
+                        rect_st_c[j],
+                        crop_uv_c[j],
+                        crop_st_c[j],
+                        raw_get(key),
+                        rect_get(key),
+                        threshold,
+                    )
+                else:
+                    yield _projection_row_values(
+                        (frame_idx, INPUT_MISSING_3D),
+                        point_id,
+                        _MISSING_XYZ,
+                        _MISSING_UV,
+                        INPUT_MISSING_3D,
+                        _MISSING_UV,
+                        INPUT_MISSING_3D,
+                        _MISSING_UV,
+                        INPUT_MISSING_3D,
+                        raw_get(key),
+                        rect_get(key),
+                        threshold,
+                    )
 
     @overload
     def __getitem__(self, index: int) -> dict[str, Any]: ...
@@ -184,8 +249,8 @@ class _DatasetRowView(Sequence[dict[str, Any]]):
         return self._row_at(index)
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
-        for i in range(len(self._keys)):
-            yield self._row_at(i)
+        for values in self._iter_values():
+            yield dict(zip(DATASET_COLUMNS, values, strict=True))
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Sequence) or isinstance(other, (str, bytes)):
@@ -195,8 +260,8 @@ class _DatasetRowView(Sequence[dict[str, Any]]):
         return all(a == b for a, b in zip(self, other, strict=True))
 
 
-_NAN_UV = np.array([math.nan, math.nan], dtype=np.float64)
-_EMPTY_XYZ = np.array([math.nan, math.nan, math.nan], dtype=np.float64)
+_MISSING_UV = (math.nan, math.nan)
+_MISSING_XYZ = (math.nan, math.nan, math.nan)
 
 
 def _read_image(path: Path) -> np.ndarray:
@@ -452,17 +517,15 @@ def _parse_dataset_float(
 
 def _read_dataset_points(
     path: Path,
-) -> tuple[list[tuple[int, str]], np.ndarray, dict[tuple[int, str], int], bool, bool]:
+) -> tuple[list[tuple[int, str]], np.ndarray, dict[tuple[int, str], int], bool]:
     """Read dataset 3D points directly into contiguous coordinates and a key index."""
     keys: list[tuple[int, str]] = []
     coords: list[tuple[float, float, float]] = []
     point_idx: dict[tuple[int, str], int] = {}
     is_sorted = True
-    has_special_id = False
     prev_key: tuple[int, str] | None = None
     append_key = keys.append
     append_coord = coords.append
-    special_search = _CSV_SPECIAL_RE.search
     nan = math.nan
 
     with _open_dataset_csv(path, ("frame_index", "id", "x", "y", "z")) as (index, rows):
@@ -496,11 +559,9 @@ def _read_dataset_points(
             if is_sorted and prev_key is not None and key < prev_key:
                 is_sorted = False
             prev_key = key
-            if not has_special_id and special_search(point_id) is not None:
-                has_special_id = True
 
     xyz = np.array(coords, dtype=np.float64).reshape(-1, 3)
-    return keys, xyz, point_idx, is_sorted, has_special_id
+    return keys, xyz, point_idx, is_sorted
 
 
 def _read_frames_file(path: Path | None) -> set[int]:
@@ -540,15 +601,13 @@ def _read_labels(
 
 def _read_dataset_labels(
     path: Path | None, size: tuple[int, int]
-) -> tuple[dict[tuple[int, str], tuple[float, float]], bool]:
+) -> dict[tuple[int, str], tuple[float, float]]:
     if path is None:
-        return {}, False
+        return {}
     w, h = size
     labels: dict[tuple[int, str], tuple[float, float]] = {}
-    has_special_id = False
     isfinite = math.isfinite
     nan = math.nan
-    special_search = _CSV_SPECIAL_RE.search
 
     with _open_dataset_csv(path, ("frame_index", "id", "u", "v")) as (index, rows):
         fc = index["frame_index"]
@@ -578,9 +637,7 @@ def _read_dataset_labels(
                     f"的标注 ({u:g}, {v:g}) 无效或超出 {w}x{h}"
                 )
             labels[key] = (u, v)
-            if not has_special_id and special_search(point_id) is not None:
-                has_special_id = True
-    return labels, has_special_id
+    return labels
 
 
 def _classify(uv: np.ndarray, status: np.ndarray, size: tuple[int, int]) -> None:
@@ -640,22 +697,36 @@ def _crop_points(
     return out, cropped
 
 
+def _finite_or_none(value: Any) -> float | None:
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
 def _offset(
-    uv: np.ndarray,
+    uv: np.ndarray | Sequence[float],
     label: np.ndarray | tuple[float, float] | None,
     threshold: float | None,
-) -> list[Any]:
+) -> tuple[Any, Any, Any, Any, Any, str]:
     if label is None:
-        return [None, None, None, None, None, UNVERIFIED]
-    if not np.isfinite(uv).all():
-        return [label[0], label[1], None, None, None, "no_projection"]
-    du, dv = float(uv[0] - label[0]), float(uv[1] - label[1])
+        return (None, None, None, None, None, UNVERIFIED)
+    u, v = float(uv[0]), float(uv[1])
+    lu, lv = float(label[0]), float(label[1])
+    if not (math.isfinite(u) and math.isfinite(v)):
+        return (lu, lv, None, None, None, "no_projection")
+    du, dv = u - lu, v - lv
     error = math.hypot(du, dv)
     if threshold is None:
         state = "measured"
     else:
         state = "exceeded" if error > threshold else "ok"
-    return [label[0], label[1], du, dv, error, state]
+    return (
+        lu,
+        lv,
+        du if math.isfinite(du) else None,
+        dv if math.isfinite(dv) else None,
+        error if math.isfinite(error) else None,
+        state,
+    )
 
 
 def _overlay(image: np.ndarray, rows: list[dict[str, Any]], stage: str) -> np.ndarray:
@@ -807,6 +878,42 @@ def _prepare_rectification(
     return K1, D1, R1, P1
 
 
+def _projection_row_values(
+    prefix: Sequence[Any],
+    key: Any,
+    xyz: Sequence[float] | np.ndarray,
+    raw_uv: Sequence[float] | np.ndarray,
+    raw_status: Any,
+    rect_uv: Sequence[float] | np.ndarray,
+    rect_status: Any,
+    crop_uv: Sequence[float] | np.ndarray,
+    crop_status: Any,
+    raw_label: np.ndarray | tuple[float, float] | None,
+    rect_label: np.ndarray | tuple[float, float] | None,
+    threshold: float | None,
+) -> tuple[Any, ...]:
+    raw_off = _offset(raw_uv, raw_label, threshold)
+    crop_off = _offset(crop_uv, rect_label, threshold)
+    return (
+        *prefix,
+        key,
+        _finite_or_none(xyz[0]),
+        _finite_or_none(xyz[1]),
+        _finite_or_none(xyz[2]),
+        _finite_or_none(raw_uv[0]),
+        _finite_or_none(raw_uv[1]),
+        raw_status,
+        _finite_or_none(rect_uv[0]),
+        _finite_or_none(rect_uv[1]),
+        rect_status,
+        _finite_or_none(crop_uv[0]),
+        _finite_or_none(crop_uv[1]),
+        crop_status,
+        *raw_off,
+        *crop_off,
+    )
+
+
 def _row_from_projection(
     columns: list[str],
     prefix: list[Any],
@@ -822,20 +929,21 @@ def _row_from_projection(
     rect_label: np.ndarray | tuple[float, float] | None,
     threshold: float | None,
 ) -> dict[str, Any]:
-    values: list[Any] = [
-        *prefix,
+    values = _projection_row_values(
+        prefix,
         key,
-        *xyz,
-        raw_uv[0], raw_uv[1], raw_status,
-        rect_uv[0], rect_uv[1], rect_status,
-        crop_uv[0], crop_uv[1], crop_status,
-        *_offset(raw_uv, raw_label, threshold),
-        *_offset(crop_uv, rect_label, threshold),
-    ]
-    return {
-        c: None if isinstance(v, (float, np.floating)) and not math.isfinite(v) else v
-        for c, v in zip(columns, values, strict=True)
-    }
+        xyz,
+        raw_uv,
+        raw_status,
+        rect_uv,
+        rect_status,
+        crop_uv,
+        crop_status,
+        raw_label,
+        rect_label,
+        threshold,
+    )
+    return dict(zip(columns, values, strict=True))
 
 
 def _serialize_csv(columns: list[str], rows: list[dict[str, Any]]) -> bytes:
@@ -859,55 +967,15 @@ def _resolve_optional_file(explicit: str | Path | None, default: Path, label: st
     return None
 
 
-def _csv_quote(value: str) -> str:
-    if "," in value or '"' in value or "\n" in value or "\r" in value:
-        return '"' + value.replace('"', '""') + '"'
-    return value
-
-
-def _format_offset_csv(
-    u: float,
-    v: float,
-    label: tuple[float, float] | None,
-    threshold: float | None,
-    counts: Counter[str],
-    no_label_part: str,
-) -> str:
-    if label is None:
-        return no_label_part
-    lu, lv = label
-    if math.isfinite(u) and math.isfinite(v):
-        du = u - lu
-        dv = v - lv
-        err = math.hypot(du, dv)
-        state = "measured" if threshold is None else ("exceeded" if err > threshold else "ok")
-        counts[state] += 1
-        return f",{lu!r},{lv!r},{du!r},{dv!r},{err!r},{state}"
-    counts["no_projection"] += 1
-    return f",{lu!r},{lv!r},,,,no_projection"
-
-
 def _write_dataset_csv(
     target: Path,
-    ordered_keys: list[tuple[int, str]],
-    row_point_idx: np.ndarray | None,
-    xyz: np.ndarray,
-    raw_uv: np.ndarray,
-    raw_status: np.ndarray,
-    rect_uv: np.ndarray,
-    rect_status: np.ndarray,
-    crop_uv: np.ndarray,
-    crop_status: np.ndarray,
-    raw_ref: dict[tuple[int, str], tuple[float, float]],
-    rect_ref: dict[tuple[int, str], tuple[float, float]],
-    threshold: float | None,
+    rows: _DatasetRowView,
     *,
     same_crop: bool,
-    has_special_id: bool,
 ) -> dict[str, Counter[str]]:
-    """Stream dataset projection rows directly to disk in chunks and return status counters."""
-    total_rows = len(ordered_keys)
-    n_present = len(xyz)
+    """Stream dataset projection rows via stdlib csv.writer and collect status counters."""
+    total_rows = len(rows)
+    n_present = len(rows._xyz)
     n_missing = total_rows - n_present
 
     c_input: Counter[str] = Counter()
@@ -916,9 +984,9 @@ def _write_dataset_csv(
     if n_missing:
         c_input[INPUT_MISSING_3D] = n_missing
 
-    c_raw = Counter(raw_status.tolist())
-    c_rect = Counter(rect_status.tolist())
-    c_crop = c_rect.copy() if same_crop else Counter(crop_status.tolist())
+    c_raw = Counter(rows._raw_status.tolist())
+    c_rect = Counter(rows._rect_status.tolist())
+    c_crop = c_rect.copy() if same_crop else Counter(rows._crop_status.tolist())
     if n_missing:
         c_raw[INPUT_MISSING_3D] += n_missing
         c_rect[INPUT_MISSING_3D] += n_missing
@@ -926,136 +994,18 @@ def _write_dataset_csv(
 
     c_raw_off: Counter[str] = Counter()
     c_crop_off: Counter[str] = Counter()
+    raw_off_idx = DATASET_COLUMNS.index("raw_offset_status")
+    crop_off_idx = DATASET_COLUMNS.index("crop_offset_status")
+    cell = _cell
 
-    isfinite = math.isfinite
-    has_raw_ref = bool(raw_ref)
-    has_rect_ref = bool(rect_ref)
-    no_refs = not has_raw_ref and not has_rect_ref
-    raw_get = raw_ref.get
-    rect_get = rect_ref.get
-    present = INPUT_PRESENT
-    missing_3d = INPUT_MISSING_3D
-    no_one_part = f",,,,,,{UNVERIFIED}"
-    no_both_tail = f"{no_one_part}{no_one_part}\n"
-    missing_tail_head = f",,,{missing_3d},,,{missing_3d},,,{missing_3d}"
-
-    with target.open("w", encoding="utf-8", newline="") as fh:
-        write = fh.write
-        write(",".join(DATASET_COLUMNS) + "\n")
-
-        for start in range(0, total_rows, _CSV_CHUNK_SIZE):
-            end = min(start + _CSV_CHUNK_SIZE, total_rows)
-            chunk_keys = ordered_keys[start:end]
-            buf: list[str] = []
-            buf_append = buf.append
-
-            if row_point_idx is None and same_crop and no_refs and not has_special_id:
-                xyz_c = xyz[start:end].tolist()
-                raw_uv_c = raw_uv[start:end].tolist()
-                raw_st_c = raw_status[start:end].tolist()
-                rect_uv_c = rect_uv[start:end].tolist()
-                rect_st_c = rect_status[start:end].tolist()
-                for (fr, pid), (x, y, z), (ru, rv), rst, (tu, tv), tst in zip(
-                    chunk_keys, xyz_c, raw_uv_c, raw_st_c, rect_uv_c, rect_st_c, strict=True
-                ):
-                    if rst == "ok" and tst == "ok":
-                        ts = f"{tu!r},{tv!r},ok"
-                        buf_append(
-                            f"{fr},{present},{pid},{x!r},{y!r},{z!r},{ru!r},{rv!r},ok,{ts},{ts}{no_both_tail}"
-                        )
-                    else:
-                        ts = f"{repr(tu) if isfinite(tu) else ''},{repr(tv) if isfinite(tv) else ''},{tst}"
-                        buf_append(
-                            f"{fr},{present},{pid},"
-                            f"{repr(x) if isfinite(x) else ''},{repr(y) if isfinite(y) else ''},{repr(z) if isfinite(z) else ''},"
-                            f"{repr(ru) if isfinite(ru) else ''},{repr(rv) if isfinite(rv) else ''},{rst},"
-                            f"{ts},{ts}{no_both_tail}"
-                        )
-                write("".join(buf))
-                continue
-
-            if row_point_idx is None:
-                p0, p1 = start, end
-                pt_indices: Sequence[int] = range(start, end)
-            else:
-                idx_chunk = row_point_idx[start:end]
-                present_pos = idx_chunk[idx_chunk >= 0]
-                p0, p1 = (int(present_pos[0]), int(present_pos[-1]) + 1) if len(present_pos) else (0, 0)
-                pt_indices = idx_chunk.tolist()
-
-            if p1 > p0:
-                xyz_c = xyz[p0:p1].tolist()
-                raw_uv_c = raw_uv[p0:p1].tolist()
-                raw_st_c = raw_status[p0:p1].tolist()
-                rect_uv_c = rect_uv[p0:p1].tolist()
-                rect_st_c = rect_status[p0:p1].tolist()
-                crop_uv_c = rect_uv_c if same_crop else crop_uv[p0:p1].tolist()
-                crop_st_c = rect_st_c if same_crop else crop_status[p0:p1].tolist()
-            else:
-                xyz_c = raw_uv_c = raw_st_c = rect_uv_c = rect_st_c = crop_uv_c = crop_st_c = []
-
-            for key, pt_idx in zip(chunk_keys, pt_indices, strict=True):
-                fr, pid = key
-                pid_s = _csv_quote(pid) if has_special_id else pid
-                if pt_idx >= 0:
-                    j = pt_idx - p0
-                    x, y, z = xyz_c[j]
-                    ru, rv = raw_uv_c[j]
-                    rst = raw_st_c[j]
-                    tu, tv = rect_uv_c[j]
-                    tst = rect_st_c[j]
-                    if same_crop:
-                        cu, cv = tu, tv
-                        if rst == "ok" and tst == "ok":
-                            ts = f"{tu!r},{tv!r},ok"
-                            head = f"{fr},{present},{pid_s},{x!r},{y!r},{z!r},{ru!r},{rv!r},ok,{ts},{ts}"
-                        else:
-                            ts = f"{repr(tu) if isfinite(tu) else ''},{repr(tv) if isfinite(tv) else ''},{tst}"
-                            head = (
-                                f"{fr},{present},{pid_s},"
-                                f"{repr(x) if isfinite(x) else ''},{repr(y) if isfinite(y) else ''},{repr(z) if isfinite(z) else ''},"
-                                f"{repr(ru) if isfinite(ru) else ''},{repr(rv) if isfinite(rv) else ''},{rst},"
-                                f"{ts},{ts}"
-                            )
-                    else:
-                        cu, cv = crop_uv_c[j]
-                        cst = crop_st_c[j]
-                        if rst == "ok" and tst == "ok" and cst == "ok":
-                            head = (
-                                f"{fr},{present},{pid_s},{x!r},{y!r},{z!r},"
-                                f"{ru!r},{rv!r},ok,{tu!r},{tv!r},ok,{cu!r},{cv!r},ok"
-                            )
-                        else:
-                            head = (
-                                f"{fr},{present},{pid_s},"
-                                f"{repr(x) if isfinite(x) else ''},{repr(y) if isfinite(y) else ''},{repr(z) if isfinite(z) else ''},"
-                                f"{repr(ru) if isfinite(ru) else ''},{repr(rv) if isfinite(rv) else ''},{rst},"
-                                f"{repr(tu) if isfinite(tu) else ''},{repr(tv) if isfinite(tv) else ''},{tst},"
-                                f"{repr(cu) if isfinite(cu) else ''},{repr(cv) if isfinite(cv) else ''},{cst}"
-                            )
-                else:
-                    ru = rv = cu = cv = math.nan
-                    head = f"{fr},{missing_3d},{pid_s},,,{missing_tail_head}"
-
-                if no_refs:
-                    buf_append(head + no_both_tail)
-                else:
-                    rl = raw_get(key) if has_raw_ref else None
-                    cl = rect_get(key) if has_rect_ref else None
-                    if rl is None and cl is None:
-                        buf_append(head + no_both_tail)
-                    else:
-                        r_part = _format_offset_csv(ru, rv, rl, threshold, c_raw_off, no_one_part)
-                        c_part = _format_offset_csv(cu, cv, cl, threshold, c_crop_off, no_one_part)
-                        buf_append(f"{head}{r_part}{c_part}\n")
-            write("".join(buf))
-
-    raw_unverified = total_rows - sum(c_raw_off.values())
-    if raw_unverified:
-        c_raw_off[UNVERIFIED] = raw_unverified
-    crop_unverified = total_rows - sum(c_crop_off.values())
-    if crop_unverified:
-        c_crop_off[UNVERIFIED] = crop_unverified
+    with target.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(DATASET_COLUMNS)
+        writerow = writer.writerow
+        for values in rows._iter_values(same_crop=same_crop):
+            c_raw_off[values[raw_off_idx]] += 1
+            c_crop_off[values[crop_off_idx]] += 1
+            writerow([cell(v) for v in values])
 
     return {
         "input_status": c_input,
@@ -1124,11 +1074,10 @@ def check_dataset_projection(
     _, _, cw, ch = box
     same_crop = box == (0, 0, size[0], size[1])
 
-    keys, xyz, point_idx, is_sorted, special_pts = _read_dataset_points(resolved_points)
-    raw_ref, special_raw = _read_dataset_labels(resolved_raw, size)
-    rect_ref, special_rect = _read_dataset_labels(resolved_rect, (cw, ch))
+    keys, xyz, point_idx, is_sorted = _read_dataset_points(resolved_points)
+    raw_ref = _read_dataset_labels(resolved_raw, size)
+    rect_ref = _read_dataset_labels(resolved_rect, (cw, ch))
     manifest_frames = _read_frames_file(resolved_frames)
-    has_special_id = special_pts or special_raw or special_rect
 
     extra_keys: list[tuple[int, str]] = []
     if raw_ref or rect_ref:
@@ -1186,36 +1135,6 @@ def check_dataset_projection(
     else:
         crop_uv, crop_status = _crop_points(rect_uv, rect_status, box)
 
-    status_counts: dict[str, Counter[str]] = {}
-
-    def _stream_csv(target: Path) -> None:
-        status_counts.update(
-            _write_dataset_csv(
-                target,
-                ordered_keys,
-                row_point_idx,
-                xyz,
-                raw_uv,
-                raw_status,
-                rect_uv,
-                rect_status,
-                crop_uv,
-                crop_status,
-                raw_ref,
-                rect_ref,
-                threshold,
-                same_crop=same_crop,
-                has_special_id=has_special_id,
-            )
-        )
-
-    _write_outputs(
-        out,
-        {"projection.csv": _stream_csv},
-        inputs,
-        overwrite,
-        output_files=DATASET_OUTPUT_FILES,
-    )
     rows = _DatasetRowView(
         ordered_keys,
         row_point_idx,
@@ -1229,6 +1148,18 @@ def check_dataset_projection(
         raw_ref,
         rect_ref,
         threshold,
+    )
+    status_counts: dict[str, Counter[str]] = {}
+
+    def _stream_csv(target: Path) -> None:
+        status_counts.update(_write_dataset_csv(target, rows, same_crop=same_crop))
+
+    _write_outputs(
+        out,
+        {"projection.csv": _stream_csv},
+        inputs,
+        overwrite,
+        output_files=DATASET_OUTPUT_FILES,
     )
     notes = (
         f"原图边界按左目标定分辨率 ({size[0]}x{size[1]}) 判定，未核验实际媒体尺寸。",

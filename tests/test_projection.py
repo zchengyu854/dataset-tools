@@ -1295,3 +1295,75 @@ def test_dataset_mode_row_view_counts_and_special_csv_ids(tmp_path):
         ("3", 'lbl,"only"', "missing_3d"),
         ("5", special_id, "present"),
     ]
+
+
+def test_dataset_mode_extreme_error_overflow_and_csv_escaping_roundtrip(tmp_path):
+    """Overflowing hypot error writes empty CSV cell matching API None; CR/LF/comma/quote IDs round-trip."""
+    ds = tmp_path / "ds_extreme"
+    ds.mkdir()
+    cam = {
+        "camera_model": "pinhole",
+        "distortion_model": "none",
+        "K": [[200.0, 0.0, 160.0], [0.0, 200.0, 120.0], [0.0, 0.0, 1.0]],
+        "D": [],
+    }
+    (ds / "calib.json").write_text(
+        json.dumps({
+            "resolution": [320, 240],
+            "left": cam,
+            "right": cam,
+            "R": np.eye(3).tolist(),
+            "t": [-0.12, 0.0, 0.0],
+            "translation_unit": "m",
+        }),
+        encoding="utf-8",
+    )
+
+    tricky_ids = [
+        'extreme,0',
+        'q"quote',
+        'bare\rcr',
+        'lf\nbreak',
+        'crlf\r\nbreak',
+    ]
+    _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [
+        (0, tricky_ids[0], 6.5e305, 6.5e305, 1.0),
+        (1, tricky_ids[1], 0.0, 0.0, 1.0),
+        (2, tricky_ids[2], 0.0, 0.0, 1.0),
+        (3, tricky_ids[3], 0.0, 0.0, 1.0),
+        (4, tricky_ids[4], 0.0, 0.0, 1.0),
+    ])
+    _csv(ds / "projection_raw_labels.csv", "frame_index,id,u,v", [
+        (0, tricky_ids[0], 160.0, 120.0),
+    ])
+    _csv(ds / "projection_rect_labels.csv", "frame_index,id,u,v", [
+        (0, tricky_ids[0], 160.0, 120.0),
+    ])
+
+    out = tmp_path / "out_extreme"
+    res = projection.check_dataset_projection(ds, out, threshold=2.0)
+
+    with (out / "projection.csv").open(encoding="utf-8", newline="") as handle:
+        csv_rows = list(csv.DictReader(handle))
+
+    assert len(csv_rows) == len(res.rows) == 5
+    # Exact overflow point contract: crop_error and raw_error overflow -> None in API and "" in CSV
+    api0 = res.rows[0]
+    csv0 = csv_rows[0]
+    assert api0["crop_status"] == "out_of_bounds"
+    assert api0["crop_offset_status"] == "exceeded"
+    assert api0["crop_error"] is None
+    assert api0["raw_error"] is None
+    assert csv0["crop_status"] == "out_of_bounds"
+    assert csv0["crop_offset_status"] == "exceeded"
+    assert csv0["crop_error"] == ""
+    assert csv0["raw_error"] == ""
+
+    # Every single column matches between CSV cells and API row serialization
+    for api_row, csv_row in zip(res.rows, csv_rows, strict=True):
+        for col in projection.DATASET_COLUMNS:
+            assert csv_row[col] == str(projection._cell(api_row[col])), (col, api_row[col], csv_row[col])
+
+    # Special IDs (comma, quote, bare CR, LF, CRLF) round-trip verbatim
+    assert [r["id"] for r in csv_rows] == tricky_ids
+    assert [r["id"] for r in res.rows] == tricky_ids
