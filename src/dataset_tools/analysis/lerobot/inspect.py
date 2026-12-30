@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 import av
-import jsonlines
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -41,6 +40,7 @@ from dataset_tools.analysis.lerobot.visual import (
 )
 from dataset_tools.common.findings import Findings, Severity
 from dataset_tools.common.sampling import select_sample_indices
+from dataset_tools.convert.lerobot.convert_io import read_jsonl
 from dataset_tools.convert.lerobot.convert_v3_to_v2 import (
     _episode_length_from_record,
     load_v30_episode_records,
@@ -971,16 +971,15 @@ def _inspect_v21(
         findings.fail("meta", "TASKS_FILE_MISSING", f"缺失任务清单文件: {V21_TASKS_PATH}")
     else:
         try:
-            with jsonlines.open(tasks_path, mode="r") as reader:
-                for row in reader:
-                    t_idx = int(row["task_index"])
-                    if t_idx in tasks_map:
-                        findings.fail(
-                            "meta", "DUPLICATE_TASK_INDEX",
-                            f"meta/tasks.jsonl 中存在重复的 task_index={t_idx}",
-                        )
-                    tasks_map[t_idx] = row.get("task")
-        except (OSError, jsonlines.InvalidLineError, KeyError, TypeError, ValueError) as exc:
+            for row in read_jsonl(tasks_path):
+                t_idx = int(row["task_index"])
+                if t_idx in tasks_map:
+                    findings.fail(
+                        "meta", "DUPLICATE_TASK_INDEX",
+                        f"meta/tasks.jsonl 中存在重复的 task_index={t_idx}",
+                    )
+                tasks_map[t_idx] = row.get("task")
+        except (OSError, KeyError, TypeError, ValueError) as exc:
             findings.fail("meta", "TASKS_FILE_INVALID", f"解析 {V21_TASKS_PATH} 失败: {exc}")
         else:
             _check_task_table(findings, tasks_map)
@@ -998,10 +997,9 @@ def _inspect_v21(
         return 0, 0, len(tasks_map), 0, [], []
 
     try:
-        with jsonlines.open(episodes_path, mode="r") as reader:
-            episodes = list(reader)
+        episodes = read_jsonl(episodes_path)
         episodes.sort(key=lambda r: int(r["episode_index"]))
-    except (OSError, jsonlines.InvalidLineError, KeyError, TypeError, ValueError) as exc:
+    except (OSError, KeyError, TypeError, ValueError) as exc:
         findings.fail("meta", "EPISODES_FILE_INVALID", f"解析 {V21_EPISODES_PATH} 失败: {exc}")
         return 0, 0, len(tasks_map), 0, [], []
 
@@ -1020,13 +1018,12 @@ def _inspect_v21(
         findings.fail("stats", "EPISODES_STATS_MISSING", f"缺失统计量文件: {V21_EPISODES_STATS_PATH}")
     else:
         try:
-            with jsonlines.open(stats_path, mode="r") as reader:
-                for row in reader:
-                    stats = row.get("stats") or {}
-                    if not isinstance(stats, dict):
-                        raise TypeError(f"episode {row['episode_index']} stats 不是对象")
-                    stats_by_ep[int(row["episode_index"])] = stats
-        except (OSError, jsonlines.InvalidLineError, KeyError, TypeError, ValueError) as exc:
+            for row in read_jsonl(stats_path):
+                stats = row.get("stats") or {}
+                if not isinstance(stats, dict):
+                    raise TypeError(f"episode {row['episode_index']} stats 不是对象")
+                stats_by_ep[int(row["episode_index"])] = stats
+        except (OSError, KeyError, TypeError, ValueError) as exc:
             findings.fail(
                 "stats", "EPISODES_STATS_INVALID",
                 f"解析 {V21_EPISODES_STATS_PATH} 失败: {exc}",
@@ -1773,7 +1770,6 @@ def _check_global_stats(
         count = _validate_global_feature_stats(findings, feat, stored, features.get(feat))
         if count is not None:
             valid_stats.append((feat, stored))
-        if count is not None:
             problem = global_count_problem(feat, count, stats_by_ep, lengths, features)
             if problem is not None:
                 report_count_problems(findings, [problem])

@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import os
 import shutil
 import tempfile
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+
+import orjson
 
 from dataset_tools.common.findings import Finding, Findings, Severity
 from dataset_tools.convert.lerobot.schema import (
+    V21_INFO_PATH,
+    V30_INFO_PATH,
     ConvertConfig,
     ConvertReport,
     InspectConfig,
@@ -17,6 +27,132 @@ from dataset_tools.convert.lerobot.schema import (
     VideoSplitMode,
     compute_overall_status,
 )
+
+_JSONL_ENCODER = json.JSONEncoder(ensure_ascii=False)
+_SKIPPABLE_LINE_PREFIXES = ("\x1e", "\ufeff")
+
+
+def read_jsonl(path: Path) -> list[Any]:
+    """Read a UTF-8 JSONL file using orjson, matching jsonlines reader semantics."""
+    rows: list[Any] = []
+    with path.open("r", encoding="utf-8-sig") as fh:
+        for lineno, line in enumerate(fh, 1):
+            if line.startswith(_SKIPPABLE_LINE_PREFIXES):
+                line = line[1:]
+            try:
+                value = orjson.loads(line)
+            except ValueError as exc:
+                raise ValueError(f"line contains invalid json: {exc} (line {lineno})") from exc
+            if value is None:
+                raise ValueError(f"line contains null value (line {lineno})")
+            rows.append(value)
+    return rows
+
+
+def write_jsonl(path: Path, rows: Iterable[Any]) -> None:
+    """Write rows as UTF-8 JSONL lines matching stdlib JSON / jsonlines semantics."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encode = _JSONL_ENCODER.encode
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        for row in rows:
+            fh.write(encode(row))
+            fh.write("\n")
+
+
+def load_info(root: Path) -> dict[str, Any]:
+    info_path = root / V30_INFO_PATH
+    if not info_path.is_file():
+        raise FileNotFoundError(f"LeRobot metadata file not found: {info_path}")
+    return json.loads(info_path.read_text(encoding="utf-8"))
+
+
+def write_info(info: dict[str, Any], root: Path) -> None:
+    info_path = root / V21_INFO_PATH
+    info_path.parent.mkdir(parents=True, exist_ok=True)
+    info_path.write_text(json.dumps(info, indent=4, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def prepare_conversion_paths(
+    source_dir: str | Path,
+    output_dir: str | Path | None,
+    *,
+    expected_source_version: str,
+    target_version: str,
+    overwrite: bool,
+) -> tuple[Path, Path, dict[str, Any], str]:
+    """Validate source dataset directory, codebase_version, and non-destructive destination."""
+    src = resolve_path(source_dir)
+    if not src.exists() or not src.is_dir():
+        raise FileNotFoundError(f"Source dataset directory does not exist: {src}")
+    info = load_info(src)
+    src_version = str(info.get("codebase_version", "unknown"))
+    if src_version != expected_source_version:
+        raise ValueError(
+            f"Source dataset codebase_version is '{src_version}', expected '{expected_source_version}'"
+        )
+    dst = resolve_path(output_dir) if output_dir is not None else default_output_dir(src, target_version)
+    assert_non_destructive_paths(src, dst)
+    if dst.exists() and not overwrite:
+        raise FileExistsError(
+            f"Output directory already exists: {dst} (pass --overwrite to replace)"
+        )
+    return src, dst, info, src_version
+
+
+def resolve_workers(workers: int | None) -> int:
+    default_workers = min(4, os.cpu_count() or 1)
+    return max(1, workers if workers is not None else default_workers)
+
+
+def run_parallel[T, R](fn: Callable[[T], R], items: list[T], max_workers: int) -> list[R]:
+    if max_workers <= 1 or len(items) <= 1:
+        return [fn(item) for item in items]
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as executor:
+        return list(executor.map(fn, items))
+
+
+@contextlib.contextmanager
+def staging_workspace(dst: Path) -> Iterator[Path]:
+    """Create a sibling staging directory and clean it up on failure or leftover exit."""
+    tmp_dir = make_staging_dir(dst)
+    try:
+        yield tmp_dir
+    finally:
+        cleanup_dir(tmp_dir)
+
+
+def strip_v3_episode_fields(rec: dict[str, Any]) -> dict[str, Any]:
+    """Keep base episode metadata keys by excluding v3 shard/stats/index columns."""
+    return {
+        key: value
+        for key, value in rec.items()
+        if not str(key).startswith(("data/", "videos/", "stats/", "meta/"))
+        and key not in {"dataset_from_index", "dataset_to_index"}
+    }
+
+
+def update_video_feature_meta(
+    ft: dict[str, Any],
+    *,
+    codec: str,
+    pix_fmt: str,
+    width: int | None = None,
+    height: int | None = None,
+) -> None:
+    """Update `video.*` fields in either `info` or official `video_info`."""
+    meta_key = (
+        "info"
+        if isinstance(ft.get("info"), dict)
+        else ("video_info" if isinstance(ft.get("video_info"), dict) else "info")
+    )
+    ft_info = ft.setdefault(meta_key, {})
+    if isinstance(ft_info, dict):
+        ft_info["video.codec"] = codec
+        ft_info["video.pix_fmt"] = pix_fmt
+        if width is not None:
+            ft_info["video.width"] = width
+        if height is not None:
+            ft_info["video.height"] = height
 
 
 def resolve_path(path: str | Path) -> Path:

@@ -80,6 +80,12 @@ class SegmentSplitResult:
     warning: str | None = None
 
 
+def _first_video_stream(container: av.container.InputContainer, path: Path) -> Any:
+    if not container.streams.video:
+        raise ValueError(f"No video stream found in {path}")
+    return container.streams.video[0]
+
+
 def canonical_codec_name(encoder_or_codec: str) -> str:
     return _ENCODER_TO_CODEC_NAME.get(encoder_or_codec.lower(), encoder_or_codec.lower())
 
@@ -89,9 +95,7 @@ def probe_video(
 ) -> VideoProbeInfo:
     """Inspect a video file using PyAV packet demuxing (fast, exact frame count)."""
     with av.open(str(path), mode="r") as container:
-        if not container.streams.video:
-            raise ValueError(f"No video stream found in {path}")
-        stream = container.streams.video[0]
+        stream = _first_video_stream(container, path)
         codec = stream.codec_context.name or "unknown"
         pix_fmt = stream.codec_context.pix_fmt or "unknown"
         width = int(stream.codec_context.width or 0)
@@ -175,24 +179,21 @@ def decode_display_timestamps(path: Path) -> tuple[float, ...]:
     """Return decoded frame timestamps in display order."""
     timestamps: list[float] = []
     with av.open(str(path), mode="r") as container:
-        if not container.streams.video:
-            raise ValueError(f"No video stream found in {path}")
-        stream = container.streams.video[0]
+        stream = _first_video_stream(container, path)
         time_base = stream.time_base
         for frame in container.decode(stream):
-            if frame.pts is None or time_base is None:
-                timestamps.append(float("nan"))
-            else:
-                timestamps.append(float(frame.pts * time_base))
+            timestamps.append(
+                float("nan")
+                if frame.pts is None or time_base is None
+                else float(frame.pts * time_base)
+            )
     return tuple(timestamps)
 
 
 def _index_packets(src: Path) -> tuple[list[PacketMeta], float, Fraction, str, str, int, int]:
     """Scan packet headers of a video file without decoding pixel data."""
     with av.open(str(src), mode="r") as container:
-        if not container.streams.video:
-            raise ValueError(f"No video stream found in {src}")
-        stream = container.streams.video[0]
+        stream = _first_video_stream(container, src)
         time_base = stream.time_base or Fraction(1, 30000)
         rate = stream.average_rate or stream.guessed_rate
         fps = float(rate) if rate else 30.0
@@ -265,30 +266,38 @@ def _is_remux_safe(
     fps: float,
 ) -> tuple[bool, str | None]:
     """Check whether [start_idx, end_idx) can be losslessly remuxed with frame accuracy."""
-    if start_idx >= len(packets) or end_idx <= start_idx:
+    n_packets = len(packets)
+    if start_idx >= n_packets or end_idx <= start_idx:
         return False, "empty packet range"
 
     seg = packets[start_idx:end_idx]
-    if not seg[0].is_keyframe:
+    first = seg[0]
+    if not first.is_keyframe:
         return False, f"start packet #{start_idx} is not a keyframe"
+
+    seg_len = len(seg)
+    if spec.expected_length is not None and seg_len != spec.expected_length:
+        return False, f"packet count {seg_len} != expected length {spec.expected_length}"
+
+    has_reordering = False
+    min_pts_s = first.pts_s
+    for p in seg:
+        if p.pts != p.dts:
+            has_reordering = True
+        min_pts_s = min(min_pts_s, p.pts_s)
 
     # If the source has B-frames (PTS != DTS), require the next packet after the slice to also
     # be a keyframe (or EOF) so no reference frame crosses the boundary.
-    has_reordering = any(p.pts != p.dts for p in seg)
-    if has_reordering and end_idx < len(packets) and not packets[end_idx].is_keyframe:
+    if has_reordering and end_idx < n_packets and not packets[end_idx].is_keyframe:
         return False, f"B-frame GOP crosses end boundary at packet #{end_idx}"
 
     # Verify timestamp accuracy of the starting packet
     tol_s = 0.6 / max(fps, 1.0)
-    min_pts_s = min(p.pts_s for p in seg)
     if abs(min_pts_s - spec.from_timestamp) > tol_s:
         return (
             False,
             f"first packet PTS ({min_pts_s:.4f}s) deviates from from_timestamp ({spec.from_timestamp:.4f}s)",
         )
-
-    if spec.expected_length is not None and len(seg) != spec.expected_length:
-        return False, f"packet count {len(seg)} != expected length {spec.expected_length}"
 
     return True, None
 
@@ -741,6 +750,21 @@ def _frame_duration_ticks(probe: VideoProbeInfo, src_tb: Fraction, dst_tb: Fract
     return 1
 
 
+def _verify_concat_output(
+    dest: Path, written: int, expected: int, *, unit_label: str
+) -> VideoProbeInfo:
+    if written != expected:
+        dest.unlink(missing_ok=True)
+        raise RuntimeError(f"Concatenated video '{dest}' wrote {written} {unit_label}, expected {expected}")
+    out_probe = probe_video(dest, collect_timestamps=True)
+    if out_probe.frame_count != expected:
+        dest.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Concatenated video '{dest}' has {out_probe.frame_count} frames, expected {expected}"
+        )
+    return out_probe
+
+
 def _concat_remux_videos(
     sources: list[Path],
     dest: Path,
@@ -758,28 +782,17 @@ def _concat_remux_videos(
     written = 0
     try:
         with av.open(str(sources[0]), mode="r") as first_in:
-            if not first_in.streams.video:
-                raise ValueError(f"No video stream found in {sources[0]}")
-            template = first_in.streams.video[0]
+            template = _first_video_stream(first_in, sources[0])
             with av.open(str(dest), mode="w") as out:
                 out_stream = out.add_stream_from_template(template, opaque=True)
                 out_stream.time_base = out_tb
                 for src, probe in zip(sources, probes, strict=True):
                     src_tb = probe.time_base or out_tb
                     frame_dur = _frame_duration_ticks(probe, src_tb, out_tb)
-                    pts0 = probe.min_pts
-                    dts0 = probe.min_dts
+                    pts0, dts0 = probe.min_pts, probe.min_dts
                     if pts0 is None or dts0 is None:
-                        with av.open(str(src), mode="r") as inp:
-                            if not inp.streams.video:
-                                raise ValueError(f"No video stream found in {src}")
-                            stream = inp.streams.video[0]
-                            for pkt in inp.demux(stream):
-                                if pkt.dts is None:
-                                    continue
-                                pts = pkt.pts if pkt.pts is not None else pkt.dts
-                                pts0 = pts if pts0 is None else min(pts0, pts)
-                                dts0 = pkt.dts if dts0 is None else min(dts0, pkt.dts)
+                        refreshed = probe_video(src)
+                        pts0, dts0 = refreshed.min_pts, refreshed.min_dts
                     if pts0 is None or dts0 is None:
                         raise ValueError(f"No video packets found in {src}")
                     # Shift PTS and DTS by the same origin so B-frame reorder
@@ -789,9 +802,7 @@ def _concat_remux_videos(
                         pts_offset = max(pts_offset, last_dts + 1 + delay)
                     max_pts_end = pts_offset
                     with av.open(str(src), mode="r") as inp:
-                        if not inp.streams.video:
-                            raise ValueError(f"No video stream found in {src}")
-                        stream = inp.streams.video[0]
+                        stream = _first_video_stream(inp, src)
                         for pkt in inp.demux(stream):
                             if pkt.dts is None:
                                 continue
@@ -822,24 +833,12 @@ def _concat_remux_videos(
                             last_dts = new_dts
                             max_pts_end = max(max_pts_end, new_pts + duration)
                             written += 1
-                    planned_span = probe.frame_count * frame_dur
-                    pts_offset = max(max_pts_end, pts_offset + planned_span)
+                    pts_offset = max(max_pts_end, pts_offset + probe.frame_count * frame_dur)
     except Exception:
         dest.unlink(missing_ok=True)
         raise
 
-    expected = sum(episode_frames)
-    if written != expected:
-        dest.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Concatenated video '{dest}' wrote {written} packets, expected {expected}"
-        )
-    out_probe = probe_video(dest, collect_timestamps=True)
-    if out_probe.frame_count != expected:
-        dest.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Concatenated video '{dest}' has {out_probe.frame_count} frames, expected {expected}"
-        )
+    out_probe = _verify_concat_output(dest, written, sum(episode_frames), unit_label="packets")
     return ConcatVideoResult(
         dest_path=dest,
         method="copy",
@@ -867,29 +866,19 @@ def _concat_reencode_videos(
     if any(count <= 0 for count in episode_frames):
         raise ValueError(f"Cannot concat videos with empty frame counts: {episode_frames}")
 
-    width = probes[0].width
-    height = probes[0].height
+    width, height = probes[0].width, probes[0].height
     if width <= 0 or height <= 0:
         raise ValueError(f"Invalid video resolution in {sources[0]}: {width}x{height}")
 
     container, stream, time_base = _open_encoder(
-        dest,
-        width=width,
-        height=height,
-        fps=fps,
-        vcodec=vcodec,
-        pix_fmt=pix_fmt,
-        crf=crf,
-        preset=preset,
+        dest, width=width, height=height, fps=fps, vcodec=vcodec, pix_fmt=pix_fmt, crf=crf, preset=preset
     )
     ticks_per_frame = 1000
     written = 0
     try:
         for src in sources:
             with av.open(str(src), mode="r") as in_container:
-                if not in_container.streams.video:
-                    raise ValueError(f"No video stream found in {src}")
-                in_stream = in_container.streams.video[0]
+                in_stream = _first_video_stream(in_container, src)
                 for frame in in_container.decode(in_stream):
                     out_frame = frame.reformat(width=width, height=height, format=pix_fmt)
                     out_frame.pts = written * ticks_per_frame
@@ -906,18 +895,7 @@ def _concat_reencode_videos(
     else:
         container.close()
 
-    expected = sum(episode_frames)
-    if written != expected:
-        dest.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Re-encoded concat '{dest}' wrote {written} frames, expected {expected}"
-        )
-    out_probe = probe_video(dest, collect_timestamps=True)
-    if out_probe.frame_count != expected:
-        dest.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Concatenated video '{dest}' has {out_probe.frame_count} frames, expected {expected}"
-        )
+    out_probe = _verify_concat_output(dest, written, sum(episode_frames), unit_label="frames")
     return ConcatVideoResult(
         dest_path=dest,
         method="reencode",
@@ -930,18 +908,7 @@ def _concat_reencode_videos(
 
 
 def _with_warning(result: ConcatVideoResult, warning: str | None) -> ConcatVideoResult:
-    if not warning:
-        return result
-    return ConcatVideoResult(
-        dest_path=result.dest_path,
-        method=result.method,
-        output_codec=result.output_codec,
-        output_pix_fmt=result.output_pix_fmt,
-        frame_count=result.frame_count,
-        episode_frame_counts=result.episode_frame_counts,
-        warning=warning,
-        output_probe=result.output_probe,
-    )
+    return replace(result, warning=warning) if warning else result
 
 
 def concat_video_files(

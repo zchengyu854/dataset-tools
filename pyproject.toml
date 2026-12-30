@@ -13,26 +13,16 @@ dependencies = [
     "av",
     "pyyaml",
     # Tabular & structured data
-    "duckdb",
     "numpy",
     "openpyxl",
-    "pandas",
-    "polars",
-    "pyarrow",
-    # Text / JSONL / LLM datasets
-    "datasets",
-    "ftfy",
-    "jsonlines",
     "orjson",
-    "rapidfuzz",
+    "pyarrow",
     # Image / multimodal data
-    "imagehash",
     "opencv-python-headless",
     "pillow",
     # CLI & general utilities
     "pydantic>=2.0",
     "rich",
-    "tqdm",
     "typer",
 ]
 
@@ -41,6 +31,9 @@ dtools = "dataset_tools.cli:app"
 
 [dependency-groups]
 dev = [
+    "datasets",
+    "jsonlines",
+    "pandas",
     "pytest",
     "ruff",
 ]

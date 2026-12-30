@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
-from rich.table import Table
 from rich.tree import Tree
 
 from dataset_tools.basic.models import DirectoryNode, RawDatasetInspectReport
-from dataset_tools.report.stereo.terminal import format_bytes
+from dataset_tools.report._common import format_bytes
+from dataset_tools.report._common import make_table as _make_table
 
 
 def _format_bitrate(bps: int | None) -> str:
@@ -22,20 +20,6 @@ def _format_bitrate(bps: int | None) -> str:
     if bps >= 1_000:
         return f"{bps / 1_000:.0f} kbps"
     return f"{bps} bps"
-
-
-def _make_table(
-    title: str,
-    columns: Sequence[tuple[str, dict[str, object]] | str],
-    header_style: str = "bold cyan",
-) -> Table:
-    table = Table(title=title, show_header=True, header_style=header_style)
-    for col in columns:
-        if isinstance(col, str):
-            table.add_column(col)
-        else:
-            table.add_column(col[0], **col[1])  # type: ignore[arg-type]
-    return table
 
 
 def _cons_cell(inconsistencies: list[str]) -> str:
