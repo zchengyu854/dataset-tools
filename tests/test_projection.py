@@ -7,7 +7,9 @@ import hashlib
 import json
 import math
 import os
+import sys
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -844,3 +846,524 @@ def test_cli_reports_stale_lock(tmp_path, extra):
     code, text = _cli(_image(tmp_path), _calib(tmp_path), _points(tmp_path), out, *extra)
     assert code == 1 and "占用" in text
     assert [p.name for p in out.iterdir()] == [".projection.lock"]
+
+
+def _dataset_calib(ds_dir: Path, name: str = "calib.json", model: str = "radtan") -> Path:
+    cam = {
+        "camera_model": "fisheye" if model == "equidistant" else "pinhole",
+        "distortion_model": model,
+        "K": K.tolist(),
+        "D": MODELS.get(model, []),
+    }
+    path = ds_dir / name
+    path.write_text(
+        json.dumps({
+            "resolution": [W, H],
+            "left": cam,
+            "right": cam,
+            "R": np.asarray(R_RL).tolist(),
+            "t": list(map(float, T_RL)),
+            "translation_unit": "m",
+        }),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _read_dataset_csv(out: Path) -> list[dict[str, str]]:
+    with (out / "projection.csv").open(encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
+def test_dataset_mode_minimal_no_media_no_png_no_remap(tmp_path, monkeypatch):
+    """Dataset dir with only calib + projection_points.csv runs purely numerically without PNGs."""
+    ds = tmp_path / "ds_minimal"
+    ds.mkdir()
+    _dataset_calib(ds)
+    _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [
+        (0, "p_ok", *POINTS["a"]),
+        (0, "p_neg", 0.0, 0.0, -1.0),
+        (0, "p_oob", 5.0, 0.0, 1.0),
+    ])
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("dataset mode must not decode media, call remap, or encode PNGs")
+
+    monkeypatch.setattr(cv2, "imdecode", _forbid)
+    monkeypatch.setattr(cv2, "imread", _forbid)
+    monkeypatch.setattr(cv2, "remap", _forbid)
+    monkeypatch.setattr(cv2, "imencode", _forbid)
+
+    out = tmp_path / "ds_out"
+    res = CliRunner().invoke(app, ["check-projection", str(ds), "-o", str(out)])
+    assert res.exit_code == 0, res.output
+    assert [p.name for p in out.iterdir()] == ["projection.csv"]
+    assert "未核验实际媒体尺寸" in res.output
+    assert "未打开或解码" in res.output
+    assert "遮挡" in res.output
+
+    with (out / "projection.csv").open(encoding="utf-8") as fh:
+        reader = csv.DictReader(fh)
+        assert reader.fieldnames == ["frame_index", "input_status", *projection.COLUMNS]
+        rows = list(reader)
+    assert [(r["frame_index"], r["id"], r["input_status"]) for r in rows] == [
+        ("0", "p_neg", "present"),
+        ("0", "p_ok", "present"),
+        ("0", "p_oob", "present"),
+    ]
+    by_id = {r["id"]: r for r in rows}
+    R1, P1 = _rect_reference("radtan")
+    np.testing.assert_allclose(_uv(by_id["p_ok"], "raw"), _raw_reference(POINTS["a"], "radtan"), atol=1e-6)
+    np.testing.assert_allclose(_uv(by_id["p_ok"], "rect"), _rect_uv(POINTS["a"], R1, P1), atol=1e-6)
+    assert by_id["p_ok"]["raw_status"] == "ok"
+    assert by_id["p_ok"]["raw_offset_status"] == UNVERIFIED
+    assert by_id["p_ok"]["crop_offset_status"] == UNVERIFIED
+    assert by_id["p_neg"]["raw_status"] == "non_positive_depth"
+    assert by_id["p_neg"]["raw_u"] == ""
+    assert by_id["p_oob"]["raw_status"] == "out_of_bounds"
+    assert float(by_id["p_oob"]["raw_u"]) > W
+
+
+def test_dataset_mode_reused_ids_unsorted_labels_crop_and_threshold(tmp_path):
+    """Same ID across frames, numeric frame order (2 before 10), crop shift, and threshold check."""
+    ds = tmp_path / "ds_align"
+    ds.mkdir()
+    _dataset_calib(ds)
+    crop = (20, 15, 250, 180)
+    R1, P1 = _rect_reference("radtan")
+    raw_a = _raw_reference(POINTS["a"], "radtan")
+    crop_a = _rect_uv(POINTS["a"], R1, P1) - crop[:2]
+    crop_b = _rect_uv(POINTS["b"], R1, P1) - crop[:2]
+
+    # Construct a point strictly inside full rectified canvas (u=285) but outside crop [20, 270)
+    in_rect_out_crop = np.linalg.inv(P1[:, :3] @ R1) @ np.array([285.0, 120.0, 1.0])
+
+    _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [
+        (10, "same", *POINTS["b"]),
+        (2, "same", *POINTS["a"]),
+        (2, "oob_crop", *in_rect_out_crop.tolist()),
+    ])
+    # Deliberately unsorted labels in reverse frame order
+    _csv(ds / "projection_raw_labels.csv", "frame_index,id,u,v", [
+        (2, "same", raw_a[0] + 0.5, raw_a[1]),
+    ])
+    _csv(ds / "projection_rect_labels.csv", "frame_index,id,u,v", [
+        (10, "same", crop_b[0] + 3.0, crop_b[1]),
+        (2, "same", crop_a[0] + 0.5, crop_a[1]),
+    ])
+
+    out = tmp_path / "align_out"
+    res = CliRunner().invoke(
+        app,
+        [
+            "check-projection", str(ds),
+            "--crop", ",".join(map(str, crop)),
+            "--threshold", "1.5",
+            "-o", str(out),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    rows = _read_dataset_csv(out)
+    # Numeric frame order: 2 before 10; within frame 2, "oob_crop" before "same"
+    assert [(r["frame_index"], r["id"]) for r in rows] == [
+        ("2", "oob_crop"),
+        ("2", "same"),
+        ("10", "same"),
+    ]
+    # Frame 2 "same": within threshold on both raw and crop
+    r2 = rows[1]
+    assert r2["input_status"] == "present"
+    assert r2["raw_offset_status"] == "ok"
+    assert r2["crop_offset_status"] == "ok"
+    np.testing.assert_allclose(float(r2["crop_du"]), -0.5, atol=1e-5)
+    # Frame 10 "same": exceeded threshold on crop, unverified on raw
+    r10 = rows[2]
+    assert r10["raw_offset_status"] == UNVERIFIED
+    assert r10["crop_offset_status"] == "exceeded"
+    np.testing.assert_allclose(float(r10["crop_error"]), 3.0, atol=1e-5)
+    # Out-of-crop finite coordinates preserved (inside full rectified canvas, outside crop)
+    assert rows[0]["rect_status"] == "ok"
+    assert rows[0]["crop_status"] == "out_of_bounds"
+    np.testing.assert_allclose(float(rows[0]["crop_u"]), 285.0 - crop[0], atol=1e-5)
+
+
+def test_dataset_mode_missing_3d_via_manifest_and_label_only_keys(tmp_path):
+    """Manifest frames and label-only keys emit missing_3d; without manifest no gaps are inferred."""
+    ds = tmp_path / "ds_missing"
+    ds.mkdir()
+    _dataset_calib(ds)
+    _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [
+        (0, "p0", *POINTS["a"]),
+        (3, "p3", *POINTS["a"]),
+    ])
+    _csv(ds / "projection_raw_labels.csv", "frame_index,id,u,v", [
+        (1, "lbl_only", 100.0, 80.0),
+    ])
+
+    # Without projection_frames.csv: frame 2 must NOT be inferred
+    out_no_manifest = tmp_path / "no_manifest"
+    res0 = CliRunner().invoke(app, ["check-projection", str(ds), "-o", str(out_no_manifest)])
+    assert res0.exit_code == 0, res0.output
+    rows0 = _read_dataset_csv(out_no_manifest)
+    assert [(r["frame_index"], r["id"], r["input_status"]) for r in rows0] == [
+        ("0", "p0", "present"),
+        ("1", "lbl_only", "missing_3d"),
+        ("3", "p3", "present"),
+    ]
+    lbl_row = rows0[1]
+    assert float(lbl_row["raw_label_u"]) == 100.0
+    assert float(lbl_row["raw_label_v"]) == 80.0
+    assert lbl_row["raw_offset_status"] == "no_projection"
+    assert lbl_row["crop_offset_status"] == UNVERIFIED
+
+    # With projection_frames.csv: frame 2 IS emitted as missing_3d; frames 0, 1, 3 are not duplicated
+    _csv(ds / "projection_frames.csv", "frame_index", [(0,), (1,), (2,), (3,)])
+    out_with_manifest = tmp_path / "with_manifest"
+    res1 = CliRunner().invoke(app, ["check-projection", str(ds), "-o", str(out_with_manifest)])
+    assert res1.exit_code == 0, res1.output
+    rows1 = _read_dataset_csv(out_with_manifest)
+    assert [(r["frame_index"], r["id"], r["input_status"]) for r in rows1] == [
+        ("0", "p0", "present"),
+        ("1", "lbl_only", "missing_3d"),
+        ("2", "", "missing_3d"),
+        ("3", "p3", "present"),
+    ]
+    assert rows1[2]["raw_status"] == "missing_3d"
+    assert rows1[2]["raw_offset_status"] == UNVERIFIED
+    assert rows1[2]["crop_offset_status"] == UNVERIFIED
+
+
+def test_dataset_mode_missing_inputs_and_bad_csv_diagnostics(tmp_path):
+    """Missing points, empty combined inputs, duplicates, and invalid frame_index exit 1 with context."""
+    runner = CliRunner()
+
+    # Missing calibration
+    no_calib = tmp_path / "no_calib"
+    no_calib.mkdir()
+    _csv(no_calib / "projection_points.csv", "frame_index,id,x,y,z", [(0, "a", *POINTS["a"])])
+    res = runner.invoke(app, ["check-projection", str(no_calib), "-o", str(tmp_path / "o1")])
+    assert res.exit_code == 1
+    assert "标定" in res.output
+
+    # Missing points file
+    no_pts = tmp_path / "no_pts"
+    no_pts.mkdir()
+    _dataset_calib(no_pts)
+    res = runner.invoke(app, ["check-projection", str(no_pts), "-o", str(tmp_path / "o2")])
+    assert res.exit_code == 1
+    assert "projection_points.csv" in "".join(res.output.split())
+
+    # Valid headers but zero rows across all inputs
+    empty_ds = tmp_path / "empty_ds"
+    empty_ds.mkdir()
+    _dataset_calib(empty_ds)
+    _csv(empty_ds / "projection_points.csv", "frame_index,id,x,y,z", [])
+    _csv(empty_ds / "projection_frames.csv", "frame_index", [])
+    res = runner.invoke(app, ["check-projection", str(empty_ds), "-o", str(tmp_path / "o3")])
+    assert res.exit_code == 1
+    assert "为空" in res.output
+
+    bad_cases = [
+        ("projection_points.csv", "frame_index,id,x,y,z", [(0, "a", 0, 0, 1), (0, "a", 0, 0, 2)], "第 3 行"),
+        ("projection_points.csv", "frame_index,id,x,y,z", [(-1, "a", 0, 0, 1)], "第 2 行"),
+        ("projection_points.csv", "frame_index,id,x,y,z", [("1.5", "a", 0, 0, 1)], "第 2 行"),
+        ("projection_points.csv", "frame_index,id,x,y,z", [(0, "a", "bad", 0, 1)], "第 2 行"),
+        ("projection_frames.csv", "frame_index", [(0,), (0,)], "第 3 行"),
+        ("projection_frames.csv", "frame_index", [("abc",)], "第 2 行"),
+    ]
+    for i, (filename, header, rows, expected_line) in enumerate(bad_cases):
+        ds = tmp_path / f"bad_{i}"
+        ds.mkdir()
+        _dataset_calib(ds)
+        _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [(0, "ok", *POINTS["a"])])
+        _csv(ds / filename, header, rows)
+        res = runner.invoke(app, ["check-projection", str(ds), "-o", str(tmp_path / f"bo_{i}")])
+        assert res.exit_code == 1, (filename, rows, res.output)
+        flat = "".join(res.output.split())
+        assert filename in flat
+        assert "".join(expected_line.split()) in flat
+
+
+def test_dataset_mode_preserves_pngs_protects_inputs_and_legacy_missing_options(tmp_path):
+    """Directory mode only manages projection.csv, leaves existing PNGs intact, and keeps legacy CLI."""
+    ds = tmp_path / "ds_safe"
+    ds.mkdir()
+    _dataset_calib(ds)
+    pts_path = _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [(0, "a", *POINTS["a"])])
+    orig_pts_bytes = pts_path.read_bytes()
+
+    # Pre-existing PNGs in output dir must not conflict, be overwritten, or be removed
+    out = tmp_path / "out_with_pngs"
+    out.mkdir()
+    sentinel = b"SENTINEL_PNG_BYTES"
+    for name in ("rectified.png", "raw_overlay.png", "rectified_overlay.png"):
+        (out / name).write_bytes(sentinel)
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["check-projection", str(ds), "-o", str(out)])
+    assert res.exit_code == 0, res.output
+    assert (out / "projection.csv").is_file()
+    for name in ("rectified.png", "raw_overlay.png", "rectified_overlay.png"):
+        assert (out / name).read_bytes() == sentinel
+
+    # Overwriting existing projection.csv requires --overwrite
+    res_dup = runner.invoke(app, ["check-projection", str(ds), "-o", str(out)])
+    assert res_dup.exit_code == 1
+    res_ow = runner.invoke(app, ["check-projection", str(ds), "-o", str(out), "--overwrite"])
+    assert res_ow.exit_code == 0, res_ow.output
+    for name in ("rectified.png", "raw_overlay.png", "rectified_overlay.png"):
+        assert (out / name).read_bytes() == sentinel
+
+    # Reject symlinked projection.csv pointing at an input file
+    sym_out = tmp_path / "sym_out"
+    sym_out.mkdir()
+    (sym_out / "projection.csv").symlink_to(pts_path)
+    res_sym = runner.invoke(app, ["check-projection", str(ds), "-o", str(sym_out), "--overwrite"])
+    assert res_sym.exit_code == 1
+    assert pts_path.read_bytes() == orig_pts_bytes
+
+    # Stale lock rejects dataset mode
+    lock_out = tmp_path / "lock_out"
+    (lock_out / ".projection.lock").mkdir(parents=True)
+    res_lock = runner.invoke(app, ["check-projection", str(ds), "-o", str(lock_out)])
+    assert res_lock.exit_code == 1 and "占用" in res_lock.output
+
+    # Legacy image mode still requires --calib and --points
+    img = _image(tmp_path)
+    assert runner.invoke(app, ["check-projection", str(img)]).exit_code == 2
+    assert runner.invoke(app, ["check-projection", str(img), "--calib", str(ds / "calib.json")]).exit_code == 2
+
+
+@pytest.mark.parametrize(("filename", "payload", "expected_line"), [
+    # Exact acceptance repro case (LF)
+    ("projection_points.csv", b"frame_index,id,x,y,z\n2,tip,0,0,1\n3,\xff,0,0,1\n", "第3行"),
+    # BOM + CRLF + multiline quoted field before invalid byte
+    (
+        "projection_raw_labels.csv",
+        b'\xef\xbb\xbfframe_index,id,u,v\r\n1,"a\r\nb",10,20\r\n2,\xff,10,20\r\n',
+        "第4行",
+    ),
+    # Invalid byte inside a multiline quoted field (bare CR line endings)
+    (
+        "projection_rect_labels.csv",
+        b'frame_index,id,u,v\r1,"line1\r\xff",10,20\r',
+        "第3行",
+    ),
+    # Frames manifest bad UTF-8
+    ("projection_frames.csv", b"frame_index\n0\n1\n\xff\n", "第4行"),
+    # BOM immediately followed by newline and invalid byte
+    ("projection_points.csv", b"\xef\xbb\xbf\n\xff\n", "第2行"),
+    # Chunk boundary: trailing CR (byte 65535) split from LF (byte 65536) before bad UTF-8
+    (
+        "projection_points.csv",
+        b"frame_index,id,x,y,z\n0," + b"a" * (65535 - 29) + b",0,0,1\r\n1,\xff,0,0,1\n",
+        "第3行",
+    ),
+    # Chunk boundary: truncated multibyte UTF-8 byte (byte 65535) split before LF (byte 65536)
+    (
+        "projection_points.csv",
+        b"frame_index,id,x,y,z\n0," + b"a" * (65535 - 23) + b"\xc3\n1,ok,0,0,1\n",
+        "第2行",
+    ),
+])
+def test_dataset_mode_bad_utf8_reports_file_and_physical_line(
+    tmp_path, filename, payload, expected_line
+):
+    ds = tmp_path / "ds_utf8"
+    ds.mkdir()
+    _dataset_calib(ds)
+    _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [(0, "ok", *POINTS["a"])])
+    (ds / filename).write_bytes(payload)
+    out = tmp_path / "out_utf8"
+    res = CliRunner().invoke(app, ["check-projection", str(ds), "-o", str(out)])
+    assert res.exit_code == 1, res.output
+    flat = "".join(res.output.split())
+    assert filename in flat
+    assert expected_line in flat
+    assert "UTF-8" in flat
+    assert not out.exists()
+
+
+def test_dataset_mode_bom_multiline_header_lines_and_huge_frame_index(tmp_path):
+    runner = CliRunner()
+
+    # Valid BOM + multiline quoted field still works normally
+    ds_ok = tmp_path / "ds_ok"
+    ds_ok.mkdir()
+    _dataset_calib(ds_ok)
+    (ds_ok / "projection_points.csv").write_bytes(
+        b'\xef\xbb\xbfframe_index,id,x,y,z\n2,"tip\nend",0,0,1\n'
+    )
+    out_ok = tmp_path / "out_ok"
+    res_ok = runner.invoke(app, ["check-projection", str(ds_ok), "-o", str(out_ok)])
+    assert res_ok.exit_code == 0, res_ok.output
+    rows = _read_dataset_csv(out_ok)
+    assert len(rows) == 1 and rows[0]["frame_index"] == "2" and rows[0]["id"] == "tip\nend"
+
+    # Missing/duplicate header columns and empty file report line 1 in dataset mode
+    header_cases = [
+        ("projection_points.csv", b"frame_index,id,x,y\n", "缺少列"),
+        ("projection_points.csv", b"frame_index,id,x,y,z,x\n", "重复列名"),
+        ("projection_points.csv", b"", "缺少列"),
+        ("projection_frames.csv", b"frame_index,frame_index\n", "重复列名"),
+        ("projection_frames.csv", b"other\n", "缺少列"),
+    ]
+    for i, (filename, content, expected_msg) in enumerate(header_cases):
+        ds = tmp_path / f"hdr_{i}"
+        ds.mkdir()
+        _dataset_calib(ds)
+        _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [(0, "ok", *POINTS["a"])])
+        (ds / filename).write_bytes(content)
+        out = tmp_path / f"hdr_out_{i}"
+        res = runner.invoke(app, ["check-projection", str(ds), "-o", str(out)])
+        assert res.exit_code == 1, (filename, content, res.output)
+        flat = "".join(res.output.split())
+        assert filename in flat and "第1行" in flat and expected_msg in flat
+        assert not out.exists()
+
+    # Pure-digit frame_index exceeding Python int conversion limit reports file and line
+    huge = "9" * (sys.get_int_max_str_digits() + 1)
+    for filename, header, row in (
+        ("projection_points.csv", "frame_index,id,x,y,z", (huge, "a", 0, 0, 1)),
+        ("projection_frames.csv", "frame_index", (huge,)),
+    ):
+        ds = tmp_path / f"huge_{filename}"
+        ds.mkdir()
+        _dataset_calib(ds)
+        _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [(0, "ok", *POINTS["a"])])
+        _csv(ds / filename, header, [row])
+        out = tmp_path / f"huge_out_{filename}"
+        res = runner.invoke(app, ["check-projection", str(ds), "-o", str(out)])
+        assert res.exit_code == 1, (filename, res.output)
+        flat = "".join(res.output.split())
+        assert filename in flat and "第2行" in flat and "上限" in flat
+        assert not out.exists()
+
+
+def test_dataset_mode_row_view_counts_and_special_csv_ids(tmp_path):
+    """Dataset result row view, counts(), and CSV quoting match eager semantics on mixed inputs."""
+    ds = tmp_path / "ds_view"
+    ds.mkdir()
+    _dataset_calib(ds)
+    special_id = 'a,b"c\nd'
+    # Unsorted frames + special CSV chars + label-only key + manifest missing frame
+    _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [
+        (5, special_id, *POINTS["a"]),
+        (1, "neg", 0.0, 0.0, -1.0),
+    ])
+    _csv(ds / "projection_raw_labels.csv", "frame_index,id,u,v", [
+        (5, special_id, 100.0, 80.0),
+        (3, 'lbl,"only"', 120.0, 90.0),
+    ])
+    _csv(ds / "projection_frames.csv", "frame_index", [(1,), (2,), (3,), (5,)])
+
+    out = tmp_path / "out_view"
+    res = projection.check_dataset_projection(ds, out, crop=(10, 10, 260, 180), threshold=2.0)
+
+    assert len(res.rows) == 4
+    materialized = list(res.rows)
+    assert res.rows == materialized
+    assert res.rows[0] == materialized[0]
+    assert res.rows[-1] == materialized[-1]
+    assert res.rows[1:3] == materialized[1:3]
+    assert [(r["frame_index"], r["id"], r["input_status"]) for r in materialized] == [
+        (1, "neg", "present"),
+        (2, "", "missing_3d"),
+        (3, 'lbl,"only"', "missing_3d"),
+        (5, special_id, "present"),
+    ]
+    assert res.rows[1]["x"] is None
+    assert res.rows[2]["raw_label_u"] == 120.0
+    assert res.rows[2]["raw_offset_status"] == "no_projection"
+
+    # Precomputed status counts match manual iteration and return fresh copies
+    for col in (
+        "input_status", "raw_status", "rect_status",
+        "crop_status", "raw_offset_status", "crop_offset_status", "id",
+    ):
+        expected_counts = Counter(r[col] for r in materialized)
+        got_counts = res.counts(col)
+        assert got_counts == expected_counts
+        got_counts["mutated"] = 99
+        assert "mutated" not in res.counts(col)
+
+    # Round-trip CSV preserves special IDs with commas, quotes, and newlines
+    csv_rows = _read_dataset_csv(out)
+    assert [(r["frame_index"], r["id"], r["input_status"]) for r in csv_rows] == [
+        ("1", "neg", "present"),
+        ("2", "", "missing_3d"),
+        ("3", 'lbl,"only"', "missing_3d"),
+        ("5", special_id, "present"),
+    ]
+
+
+def test_dataset_mode_extreme_error_overflow_and_csv_escaping_roundtrip(tmp_path):
+    """Overflowing hypot error writes empty CSV cell matching API None; CR/LF/comma/quote IDs round-trip."""
+    ds = tmp_path / "ds_extreme"
+    ds.mkdir()
+    cam = {
+        "camera_model": "pinhole",
+        "distortion_model": "none",
+        "K": [[200.0, 0.0, 160.0], [0.0, 200.0, 120.0], [0.0, 0.0, 1.0]],
+        "D": [],
+    }
+    (ds / "calib.json").write_text(
+        json.dumps({
+            "resolution": [320, 240],
+            "left": cam,
+            "right": cam,
+            "R": np.eye(3).tolist(),
+            "t": [-0.12, 0.0, 0.0],
+            "translation_unit": "m",
+        }),
+        encoding="utf-8",
+    )
+
+    tricky_ids = [
+        'extreme,0',
+        'q"quote',
+        'bare\rcr',
+        'lf\nbreak',
+        'crlf\r\nbreak',
+    ]
+    _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [
+        (0, tricky_ids[0], 6.5e305, 6.5e305, 1.0),
+        (1, tricky_ids[1], 0.0, 0.0, 1.0),
+        (2, tricky_ids[2], 0.0, 0.0, 1.0),
+        (3, tricky_ids[3], 0.0, 0.0, 1.0),
+        (4, tricky_ids[4], 0.0, 0.0, 1.0),
+    ])
+    _csv(ds / "projection_raw_labels.csv", "frame_index,id,u,v", [
+        (0, tricky_ids[0], 160.0, 120.0),
+    ])
+    _csv(ds / "projection_rect_labels.csv", "frame_index,id,u,v", [
+        (0, tricky_ids[0], 160.0, 120.0),
+    ])
+
+    out = tmp_path / "out_extreme"
+    res = projection.check_dataset_projection(ds, out, threshold=2.0)
+
+    with (out / "projection.csv").open(encoding="utf-8", newline="") as handle:
+        csv_rows = list(csv.DictReader(handle))
+
+    assert len(csv_rows) == len(res.rows) == 5
+    # Exact overflow point contract: crop_error and raw_error overflow -> None in API and "" in CSV
+    api0 = res.rows[0]
+    csv0 = csv_rows[0]
+    assert api0["crop_status"] == "out_of_bounds"
+    assert api0["crop_offset_status"] == "exceeded"
+    assert api0["crop_error"] is None
+    assert api0["raw_error"] is None
+    assert csv0["crop_status"] == "out_of_bounds"
+    assert csv0["crop_offset_status"] == "exceeded"
+    assert csv0["crop_error"] == ""
+    assert csv0["raw_error"] == ""
+
+    # Every single column matches between CSV cells and API row serialization
+    for api_row, csv_row in zip(res.rows, csv_rows, strict=True):
+        for col in projection.DATASET_COLUMNS:
+            assert csv_row[col] == str(projection._cell(api_row[col])), (col, api_row[col], csv_row[col])
+
+    # Special IDs (comma, quote, bare CR, LF, CRLF) round-trip verbatim
+    assert [r["id"] for r in csv_rows] == tricky_ids
+    assert [r["id"] for r in res.rows] == tricky_ids

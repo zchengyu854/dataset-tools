@@ -216,7 +216,13 @@ def render_batch_terminal(batch: BatchAuditReport, console: Console | None = Non
 
 def render_projection_result(result: ProjectionResult, console: Console | None = None) -> None:
     con = console or Console()
-    table = make_table(f"投影检查（{len(result.rows)} 个点）", ["阶段", "状态统计"])
+    if result.mode == "dataset":
+        table = make_table(f"投影检查（{len(result.rows)} 条记录）", ["阶段", "状态统计"])
+        table.add_row(
+            "输入", ", ".join(f"{k}: {v}" for k, v in sorted(result.counts("input_status").items())) or "-"
+        )
+    else:
+        table = make_table(f"投影检查（{len(result.rows)} 个点）", ["阶段", "状态统计"])
     for label, column in (
         ("原图", "raw_status"),
         ("校正后裁剪前", "rect_status"),
@@ -227,4 +233,6 @@ def render_projection_result(result: ProjectionResult, console: Console | None =
         counts = result.counts(column)
         table.add_row(label, ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())) or "-")
     con.print(table)
+    for note in result.notes:
+        con.print(note, markup=False)
     con.print(f"输出目录: {result.output_dir}", markup=False)

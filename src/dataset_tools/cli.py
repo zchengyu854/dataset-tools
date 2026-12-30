@@ -107,33 +107,52 @@ def audit_cmd(
 
 @app.command("check-projection")
 def check_projection_cmd(
-    image: Annotated[Path, typer.Argument(exists=True, dir_okay=False, help="单帧原始左图")],
-    calib: Annotated[Path, typer.Option("--calib", exists=True, dir_okay=False, help="双目标定文件")],
-    points: Annotated[Path, typer.Option("--points", exists=True, dir_okay=False, help="左相机坐标系 3D 点表 id,x,y,z")],
-    raw_labels: Annotated[Path | None, typer.Option("--raw-labels", exists=True, dir_okay=False, help="原图标注表 id,u,v")] = None,
-    rect_labels: Annotated[Path | None, typer.Option("--rect-labels", exists=True, dir_okay=False, help="最终校正图标注表 id,u,v")] = None,
+    path: Annotated[Path, typer.Argument(exists=True, help="单帧原始左图或数据集目录")],
+    calib: Annotated[Path | None, typer.Option("--calib", exists=True, dir_okay=False, help="双目标定文件（目录模式可自动发现）")] = None,
+    points: Annotated[Path | None, typer.Option("--points", exists=True, dir_okay=False, help="3D 点表（图片模式 id,x,y,z；目录模式默认 projection_points.csv，含 frame_index）")] = None,
+    raw_labels: Annotated[Path | None, typer.Option("--raw-labels", exists=True, dir_okay=False, help="原图标注表（目录模式可选默认 projection_raw_labels.csv）")] = None,
+    rect_labels: Annotated[Path | None, typer.Option("--rect-labels", exists=True, dir_okay=False, help="最终校正图标注表（目录模式可选默认 projection_rect_labels.csv）")] = None,
     crop: Annotated[str | None, typer.Option("--crop", help="校正后裁剪 x0,y0,width,height（默认完整画布）")] = None,
     threshold: Annotated[float | None, typer.Option("--threshold", help="像素误差阈值，误差大于该值记为超差")] = None,
-    output: Annotated[Path | None, typer.Option("--output", "-o", help="输出目录（默认 ./audit_reports/<图像名>_projection）")] = None,
+    output: Annotated[Path | None, typer.Option("--output", "-o", help="输出目录（默认 ./audit_reports/<名称>_projection）")] = None,
     overwrite: Annotated[bool, typer.Option("--overwrite", help="覆盖本命令已有的输出文件")] = False,
     extrinsics: Annotated[Literal["auto", "T_rl", "T_lr"], typer.Option("--extrinsics", help="外参变换方向约定")] = "auto",
 ) -> None:
-    """将左相机坐标系下的 3D 点投影到原图和校正图，并与标注比较。"""
+    """将左相机坐标系下的 3D 点投影到原图和校正图，并与标注比较（支持单图或数据集目录）。"""
     import cv2
 
     from dataset_tools.analysis.stereo.config import AuditConfig
-    from dataset_tools.analysis.stereo.projection import check_projection, parse_crop
+    from dataset_tools.analysis.stereo.projection import (
+        check_dataset_projection,
+        check_projection,
+        parse_crop,
+    )
     from dataset_tools.report.stereo.terminal import render_projection_result
 
-    out = output or Path("audit_reports") / f"{image.stem}_projection"
+    cfg = AuditConfig(extrinsics_convention=extrinsics)
     try:
-        result = check_projection(
-            image, calib, points, out,
-            raw_labels=raw_labels, rect_labels=rect_labels,
-            crop=parse_crop(crop) if crop is not None else None,
-            threshold=threshold, overwrite=overwrite,
-            config=AuditConfig(extrinsics_convention=extrinsics),
-        )
+        parsed_crop = parse_crop(crop) if crop is not None else None
+        if path.is_dir():
+            out = output or Path("audit_reports") / f"{path.resolve().name}_projection"
+            result = check_dataset_projection(
+                path, out,
+                calib_path=calib, points_path=points,
+                raw_labels=raw_labels, rect_labels=rect_labels,
+                crop=parsed_crop, threshold=threshold,
+                overwrite=overwrite, config=cfg,
+            )
+        else:
+            if calib is None:
+                raise typer.BadParameter("图片模式必须指定 --calib", param_hint="--calib")
+            if points is None:
+                raise typer.BadParameter("图片模式必须指定 --points", param_hint="--points")
+            out = output or Path("audit_reports") / f"{path.stem}_projection"
+            result = check_projection(
+                path, calib, points, out,
+                raw_labels=raw_labels, rect_labels=rect_labels,
+                crop=parsed_crop, threshold=threshold,
+                overwrite=overwrite, config=cfg,
+            )
     except (OSError, ValueError, RuntimeError, cv2.error) as exc:
         console.print(f"[bold red]投影检查失败:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc

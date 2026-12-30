@@ -157,17 +157,39 @@ print(report.overall_status, report.calibration.baseline_m)
 
 ### 3D 点投影审计：`dtools check-projection`
 
+支持**单帧图片模式**（输出 CSV、两张叠图和一张校正图）与**数据集目录模式**（纯数值检查，只写 `projection.csv`，不打开或解码媒体文件）。
+
 ```bash
+# 单帧图片模式
 dtools check-projection left.png --calib calib.yaml --points points.csv \
   --raw-labels raw.csv --rect-labels rect.csv \
   --crop 20,10,251,181 --threshold 2 -o ./projection_out
+
+# 数据集目录模式（纯数值，不生成 PNG）
+dtools check-projection /path/to/dataset_dir -o ./projection_out
+# 可显式覆盖标定、点表或标注表，并支持 --crop / --threshold / --overwrite / --extrinsics
+dtools check-projection /path/to/dataset_dir --calib calib.yaml --points pts.csv \
+  --crop 20,10,251,181 --threshold 2 -o ./projection_out
 ```
 
-- `points.csv` 为左相机坐标系下的 `id,x,y,z`。可选的 `--raw-labels` 和 `--rect-labels` 为 `id,u,v`，分别对应原图和裁剪后的最终校正图。
-- 支持 `pinhole` 搭配 `none`、`zero`、`radtan`、`rational_polynomial`，以及 `fisheye+equidistant`。校正使用 `alpha=0` 或 `balance=0`。鱼眼只投影前半球。
-- 左右目标定分辨率必须相同，原图分辨率必须与左目标定一致。标定需满足正焦距、零斜切和有效旋转矩阵 `R`。`--crop` 是校正后的裁剪矩形 `x0,y0,width,height`，默认使用完整画布。
-- `projection.csv` 分别记录原图 `raw_*`、裁剪前校正图 `rect_*` 和裁剪后 `crop_*` 的坐标与状态。偏移为计算值减标注值，误差大于 `--threshold` 时记为 `exceeded`，缺少标注时记为 `偏移未验证`。
-- 同时输出 `rectified.png`、`raw_overlay.png` 和 `rectified_overlay.png`。输出文件已存在时会停止，可更换目录或加 `--overwrite`。
+最小数据集目录示例（无需图片或视频）：
+
+```text
+dataset_dir/
+├── calib.json                    # 或 camchain.yaml 等（沿用双目标定发现规则，可 --calib 覆盖）
+├── projection_points.csv         # 必需：frame_index,id,x,y,z（左相机坐标系，可 --points 覆盖）
+├── projection_raw_labels.csv     # 可选：frame_index,id,u,v（原图坐标，可 --raw-labels 覆盖）
+├── projection_rect_labels.csv    # 可选：frame_index,id,u,v（最终裁剪后校正图坐标，可 --rect-labels 覆盖）
+└── projection_frames.csv         # 可选：frame_index（声明需检查的帧清单）
+```
+
+- `points.csv`（图片模式）为左相机坐标系下的 `id,x,y,z`，可选的 `--raw-labels` 和 `--rect-labels` 为 `id,u,v`。数据集模式按 `(frame_index, id)` 严格对齐，`frame_index` 必须为零基非负整数，不同帧可复用同一 ID；同帧重复或格式非法时给出文件和行号诊断。
+- 数据集模式输出 `projection.csv` 以 `frame_index,input_status` 开头，后接与单图模式相同的投影列，并按数字 `frame_index`、再按 `id` 排序。正常点 `input_status=present`；仅出现在 `projection_frames.csv` 或标签表中的记录标记为 `input_status=missing_3d`（保留已有标签坐标）。未提供 `projection_frames.csv` 时只检查点表和标签实际出现的帧，不推断中间缺失帧。
+- 数据集模式只管理 `projection.csv`，不生成也不覆盖/清理输出目录中已有的 PNG。原图边界按左目标定分辨率判定，**不核验实际媒体尺寸、不推断缺失 3D 点、不检查遮挡**。
+- 两种模式共用数学与判定规则：支持 `pinhole` 搭配 `none`、`zero`、`radtan`、`rational_polynomial`，以及 `fisheye+equidistant`。校正使用 `alpha=0` 或 `balance=0`。鱼眼只投影前半球。
+- 左右目标定分辨率必须相同，图片模式下原图分辨率必须与左目标定一致。标定需满足正焦距、零斜切和有效旋转矩阵 `R`。`--crop` 是校正后的裁剪矩形 `x0,y0,width,height`，默认使用完整画布。
+- `projection.csv` 分别记录原图 `raw_*`、裁剪前校正图 `rect_*` 和裁剪后 `crop_*` 的坐标与状态，可算出的越界像素坐标也会保留。偏移为计算值减标注值，误差大于 `--threshold` 时记为 `exceeded`，缺少标注时记为 `偏移未验证`。
+- 图片模式同时输出 `rectified.png`、`raw_overlay.png` 和 `rectified_overlay.png`。目标输出文件已存在时会停止，可更换目录或加 `--overwrite`。
 - 发布期间会在输出目录创建 `.projection.lock`，同一目录的其他 `check-projection` 调用会立即报占用。若进程被强制终止，锁会保留。请先用 `pgrep -af 'check-projection|check_projection'` 并核对调用该 API 的脚本，确认没有相关进程在运行，再检查输出目录中 `.projection-*/backup/` 是否留有旧报告并按需恢复，最后删除 `.projection.lock`。
 
 ---
