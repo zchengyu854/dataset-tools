@@ -20,7 +20,7 @@
 
 | 命令 | 分类 | 用途 |
 | --- | --- | --- |
-| `dtools inspect` | 基础功能 | 秒级扫描任意文件/目录，仅读文件头与少量抽样，分类列举全部原始数据信息与参数，识别形态并推荐下一步命令 |
+| `dtools inspect` | 基础功能 | 秒级扫描任意文件/目录，仅读文件头与少量抽样，分类列举全部原始数据信息与参数，识别形态并推荐下一步命令；有投影相关文件时预检 `check-projection` 能否运行 |
 | `dtools audit` | 后续数据分析 | 双目视觉数据集 5 维体检（清单、标定/基线、视频/黑边、时间戳同步、原图 vs 校正图交互式 HTML 报告） |
 | `dtools check-projection` | 后续数据分析 | 将左相机坐标系下的 3D 点投影到原图和校正图，并与标注比较 |
 | `dtools lerobot inspect` | 后续数据分析 | LeRobot **v2.1 / v3.0** 统一体检与校验（默认抽检首/中/尾 3 条，`--all` 支持全量校验） |
@@ -38,6 +38,7 @@
 - **秒级探测**：基于 `os.scandir` 遍历，所有模态仅读取容器/文件头、Parquet Footer、NumPy Header 与同构分组首/中/尾抽样（默认 3 个），无需逐文件全量解码。
 - **客观边界**：只提示硬性读取/结构异常（`EMPTY_FILE` 0 字节空文件、`UNREADABLE_FILE` 文件头损坏、`GROUP_INCONSISTENT` 同组分辨率/编码/Schema/Shape 不一致），不做阈值化质检打分。
 - **全量可见**：未深度解析的扩展名（如 `.h5`、`.bag`、`.mcap`、`.pcd`、`.wav`、`.zip` 等）同样按扩展名列出数量、总大小、格式提示与路径示例，绝不静默遗漏。
+- **投影预检**：目录中有标定文件或 3D 投影表格时，自动判断能否运行 `dtools check-projection`，详见下文“3D 投影就绪检查”。
 
 ### 支持模态与提取参数一览
 
@@ -90,10 +91,79 @@ so100_pick_cube_v3/  直属 0 / 总计 3 文件 · 5.69 KB  (.parquet×1, .json�
 ╭─────────────────────────────────────────── 下一步建议 ───────────────────────────────────────────╮
 │ 展开完整列 Schema / 嵌套键 / 标定矩阵数值 / 样例行: 追加 -v 参数                                 │
 │ 可继续执行第二阶段专项分析:                                                                      │
-│   dtools lerobot inspect /path/to/so100_pick_cube_v3                                             │
-│   dtools lerobot convert /path/to/so100_pick_cube_v3                                             │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+dtools lerobot inspect /path/to/so100_pick_cube_v3
+dtools lerobot convert /path/to/so100_pick_cube_v3
 ```
+
+推荐命令在“下一步建议”框下方逐条输出，每条占一行，窄终端下也不会插入换行或边框，可直接复制执行。
+
+### 3D 投影就绪检查
+
+扫描目录时，只要发现标定文件（含命中标定规则但解析失败的文件）或 3D 投影相关表格，`dtools inspect` 就会自动预检能否运行 `dtools check-projection`，无需额外参数。无关目录和单文件输入不显示这部分内容。预检只读，不计算投影坐标，也不写输出文件。
+
+**文件识别**：按 3D 点表的列判断投影模式。推荐使用下表中的文件名并放在目录根部；其他文件名的 CSV 也会按表头列识别。
+
+| 输入 | 数据集目录模式 | 单帧图片模式 |
+| --- | --- | --- |
+| 3D 点表（必需） | `projection_points.csv`：`frame_index,id,x,y,z` | `points.csv`：`id,x,y,z`（不含 `frame_index`） |
+| 原图标注（可选） | `projection_raw_labels.csv`：`frame_index,id,u,v` | `raw.csv`：`id,u,v` |
+| 校正图标注（可选） | `projection_rect_labels.csv`：`frame_index,id,u,v` | `rect.csv`：`id,u,v` |
+| 帧清单（可选） | `projection_frames.csv`：`frame_index` | - |
+| 原始左图 | 不需要 | 必需。优先选文件名带左目标记的图片（如 `left.png`、`cam0.png`）；没有时取唯一一张未标记左右的图片 |
+| 双目标定（必需） | 沿用双目标定发现规则 | 沿用双目标定发现规则 |
+
+- 自定义文件名的标注表请在名称中带上 `raw` 或 `rect`，以便区分原图和校正图。单帧图片模式下，若只有一张未区分的标注表且没有其他原图标注表，会按原图标注处理。
+- 按表头识别只覆盖抽样到的表格（受 `--samples` 限制）。根目录下的四个 `projection_*.csv` 以及 `points.csv`、`raw.csv` 即使未被抽中也会检查；表格较多时可调大 `--samples`，以免漏掉 `rect.csv` 等其他表格。`projection.csv`、`rectified.png`、`raw_overlay.png`、`rectified_overlay.png` 视为输出产物，不参与识别。
+- 同一类表格或原始左图找到多个候选，或同时存在两种模式的点表时，预检会报告无法唯一确定。此时可手动执行 `dtools check-projection` 并显式指定文件。
+- 已识别的投影表格按各自角色单独比较一致性，点表与标注表列数不同不会触发 `GROUP_INCONSISTENT`。普通 CSV 仍按原规则检查。
+
+**检查内容**：
+
+- 标定：复用 `dtools check-projection` 的校验规则（相机与畸变模型、左右目分辨率、内参、外参和立体校正），报错原因与实际执行一致。标定文件存在但解析失败时，会列出该文件和解析失败原因。
+- 表格：检查表头和前 3 行数据，包括字段数、`frame_index`、空 `id`、重复记录以及坐标是否为数值。
+- 原始左图（仅单帧图片模式）：解码选中的图片，要求为 8 位且分辨率与左目标定一致。
+
+**结果**：
+
+- 可运行：显示模式和识别到的输入，并在“下一步建议”下方给出单行命令。目录模式下，自定义文件名的点表和标注表会自动带上 `--points`、`--raw-labels`、`--rect-labels`；单帧图片模式会带上 `--calib`、`--points` 和已识别的标注参数。复制后可直接执行，也可追加 `-o`、`--crop`、`--threshold` 等参数。
+- 暂不可运行：在“3D 投影未就绪原因”中分别列出“缺少”的输入和“不达标”的条件，不推荐投影命令。
+
+预检不扫描整张表。第 3 行之后的错误数据，以及目录模式下所有输入表都只有表头等情况，仍会在实际执行 `dtools check-projection` 时报告。
+
+```text
+            3D 投影就绪检查
+┏━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ 项目     ┃ 内容                      ┃
+┡━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
+│ 状态     │ 可运行（数据集目录模式）  │
+│ 双目标定 │ calib.json                │
+│ 3D 点表  │ projection_points.csv     │
+│ 原图标注 │ projection_raw_labels.csv │
+└──────────┴───────────────────────────┘
+╭───────────────────────────────── 下一步建议 ─────────────────────────────────╮
+│ 展开完整列 Schema / 嵌套键 / 标定矩阵数值 / 样例行: 追加 -v 参数             │
+│ 可继续执行第二阶段专项分析:                                                  │
+╰──────────────────────────────────────────────────────────────────────────────╯
+dtools check-projection /path/to/projection_dataset
+```
+
+```text
+     3D 投影就绪检查
+┏━━━━━━━━━━┳━━━━━━━━━━━━┓
+┃ 项目     ┃ 内容       ┃
+┡━━━━━━━━━━╇━━━━━━━━━━━━┩
+│ 状态     │ 暂不可运行 │
+│ 原始左图 │ left.png   │
+│ 3D 点表  │ points.csv │
+│ 原图标注 │ raw.csv    │
+└──────────┴────────────┘
+╭───────────────────────────── 3D 投影未就绪原因 ──────────────────────────────╮
+│ 缺少:                                                                        │
+│   · 缺少双目标定文件                                                         │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
 
 ### Python API（基础内容检测）
 
@@ -102,7 +172,23 @@ from dataset_tools import RawInspectConfig, inspect_raw_dataset
 
 report = inspect_raw_dataset("/path/to/raw_dataset", RawInspectConfig(max_depth=3))
 print(report.dataset_shape.dataset_type, report.total_files, report.elapsed_s)
+
+# 3D 投影就绪检查结果；未发现投影相关文件时为 None
+readiness = report.projection_readiness
+if readiness is not None:
+    print(readiness.ready, readiness.mode, readiness.suggested_command)
+    print(readiness.missing_items, readiness.issues)
 ```
+
+`report.projection_readiness` 的类型是 `dataset_tools.basic.ProjectionReadinessReport`：
+
+| 字段 | 说明 |
+| --- | --- |
+| `ready` | 是否可以运行 `dtools check-projection` |
+| `mode` | `dataset`、`image`，无法确定时为 `unknown` |
+| `calib_path` / `image_path` / `points_path` / `raw_labels_path` / `rect_labels_path` / `frames_path` | 识别到的输入路径（相对扫描目录），未识别到时为 `None` |
+| `missing_items` / `issues` | 缺少的输入 / 不达标的原因 |
+| `suggested_command` | 就绪时的推荐命令（同时加入 `report.dataset_shape.suggested_commands`），否则为 `None` |
 
 ---
 
@@ -157,7 +243,7 @@ print(report.overall_status, report.calibration.baseline_m)
 
 ### 3D 点投影审计：`dtools check-projection`
 
-支持**单帧图片模式**（输出 CSV、两张叠图和一张校正图）与**数据集目录模式**（纯数值检查，只写 `projection.csv`，不打开或解码媒体文件）。
+支持**单帧图片模式**（输出 CSV、两张叠图和一张校正图）与**数据集目录模式**（纯数值检查，只写 `projection.csv`，不打开或解码媒体文件）。不确定目录是否满足条件时，可先运行 `dtools inspect <目录>` 查看 3D 投影就绪检查结果。
 
 ```bash
 # 单帧图片模式
