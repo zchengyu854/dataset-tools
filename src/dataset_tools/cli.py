@@ -98,7 +98,7 @@ def audit_cmd(
     if batch:
         batch_report = audit_batch(path, config=cfg, write_reports=True)
         render_batch_terminal(batch_report, console=console)
-        _exit_if_fail(strict, batch_report.fail_count > 0)
+        _exit_if_fail(strict, batch_report.fail_count > 0 or batch_report.total_sequences == 0)
         return
     report = audit_dataset(path, config=cfg, write_reports=True)
     render_terminal_report(report, console=console)
@@ -175,6 +175,7 @@ def lerobot_convert_cmd(
             batch_report = convert_lerobot_batch(path, output_root=output, config=cfg)
             render_batch_convert_report(batch_report, console=console)
             _exit_if_fail(True, any(r.error is not None for r in batch_report.rows) or batch_report.fail_count > 0)
+            _exit_if_fail(strict, batch_report.total_datasets == 0)
             return
         report = convert_lerobot_dataset(path, output_dir=output, config=cfg)
     except Exception as exc:
@@ -216,12 +217,16 @@ def lerobot_inspect_cmd(
         sample_datasets=sample_datasets, check_all_datasets=check_all,
         decode_media=decode, profile=checks,
     )
-    if batch:
-        batch_report = inspect_lerobot_batch(path, config=cfg, output_json=output)
-        render_batch_inspect_report(batch_report, console=console)
-        _exit_if_fail(strict, batch_report.fail_count > 0)
-        return
-    report = inspect_lerobot_dataset(path, config=cfg, output_json=output)
+    try:
+        if batch:
+            batch_report = inspect_lerobot_batch(path, config=cfg, output_json=output)
+            render_batch_inspect_report(batch_report, console=console)
+            _exit_if_fail(strict, batch_report.fail_count > 0 or batch_report.discovered_datasets == 0)
+            return
+        report = inspect_lerobot_dataset(path, config=cfg, output_json=output)
+    except (OSError, ValueError) as exc:
+        console.print(f"[bold red]质检失败:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
     render_inspect_report(report, console=console)
     _exit_if_fail(strict, report.overall_status == Severity.FAIL)
 

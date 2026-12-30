@@ -1670,3 +1670,419 @@ def test_v21_jsonl_nonfinite_read_write_behavior(tmp_path: Path, bad_val: float)
         f.code == "EPISODES_STATS_INVALID" and f.severity == Severity.FAIL and "(line 1)" in f.message
         for f in rep.findings
     )
+
+
+def test_inspect_output_path_protection_symlinks_hardlinks_and_atomic_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Protect input datasets (including unsampled batch items) from report overwrites."""
+    import os
+
+    from dataset_tools.convert.lerobot.convert_io import write_json_atomic
+
+    _, ds = _v21_from_synthetic_v30(tmp_path, "protect_single", episode_lengths=[12, 12], video_keys=[])
+    info_path = ds / "meta" / "info.json"
+    orig_info_bytes = info_path.read_bytes()
+    orig_info_ino = info_path.stat().st_ino
+
+    ext_dir = tmp_path / "ext"
+    ext_dir.mkdir()
+    ext_sym_to_info = ext_dir / "sym_to_info.json"
+    ext_sym_to_info.symlink_to(info_path)
+    ext_sym_to_ds = ext_dir / "sym_to_ds"
+    ext_sym_to_ds.symlink_to(ds)
+    ext_real_out = ext_dir / "real_out.json"
+    ext_real_out.write_text('{"old": true}\n', encoding="utf-8")
+    inside_sym_to_ext = ds / "sym_to_ext.json"
+    inside_sym_to_ext.symlink_to(ext_real_out)
+    inside_sym_dir_to_ext = ds / "sym_dir_to_ext"
+    inside_sym_dir_to_ext.symlink_to(ext_dir)
+    ext_dangling_to_inside = ext_dir / "dangling_inside.json"
+    ext_dangling_to_inside.symlink_to(ds / "new_sub" / "report.json")
+
+    dangerous_targets = [
+        info_path,
+        ds / "report.json",
+        ds,
+        ext_sym_to_info,
+        ext_sym_to_ds / "meta" / "info.json",
+        inside_sym_to_ext,
+        inside_sym_dir_to_ext / "escaped.json",
+        ext_dangling_to_inside,
+        ext_dir,
+    ]
+    runner = CliRunner()
+    for target in dangerous_targets:
+        with pytest.raises(ValueError):
+            inspect_lerobot_dataset(ds, output_json=target)
+        res = runner.invoke(app, ["lerobot", "inspect", str(ds), "-o", str(target)])
+        assert res.exit_code == 1, (target, res.output)
+        assert "Traceback" not in res.output
+        assert info_path.read_bytes() == orig_info_bytes
+
+    # Trailing-slash string rejected at API level (Typer Path coerces trailing slashes away)
+    with pytest.raises(ValueError):
+        inspect_lerobot_dataset(ds, output_json=f"{ext_dir / 'trailing_slash'}/")
+
+    assert not (ds / "report.json").exists()
+    assert not (ds / "new_sub").exists()
+    assert ext_real_out.read_text(encoding="utf-8") == '{"old": true}\n'
+    assert not (ext_dir / "escaped.json").exists()
+
+    # Hardlink to source file: atomic os.replace swaps the entry without truncating source inode
+    ext_hardlink = ext_dir / "hardlink_to_info.json"
+    os.link(info_path, ext_hardlink)
+    assert ext_hardlink.stat().st_ino == orig_info_ino
+    res_hl = runner.invoke(app, ["lerobot", "inspect", str(ds), "-o", str(ext_hardlink)])
+    assert res_hl.exit_code == 0, res_hl.output
+    assert info_path.read_bytes() == orig_info_bytes
+    assert info_path.stat().st_ino == orig_info_ino
+    assert ext_hardlink.stat().st_ino != orig_info_ino
+    assert json.loads(ext_hardlink.read_text(encoding="utf-8"))["overall_status"] == "PASS"
+
+    # Existing external report & external symlink to external report remain writable
+    ext_sym_to_ext = ext_dir / "sym_to_ext.json"
+    ext_sym_to_ext.symlink_to(ext_real_out)
+    res_ext = runner.invoke(app, ["lerobot", "inspect", str(ds), "-o", str(ext_sym_to_ext)])
+    assert res_ext.exit_code == 0, res_ext.output
+    assert json.loads(ext_real_out.read_text(encoding="utf-8"))["overall_status"] == "PASS"
+
+    # Temp file cleanup when os.replace fails
+    atomic_target = ext_dir / "atomic_fail.json"
+    atomic_target.write_text('{"keep": 1}\n', encoding="utf-8")
+
+    def _boom_replace(_src: Path, _dst: Path) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", _boom_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        write_json_atomic(atomic_target, {"keep": 2})
+    assert atomic_target.read_text(encoding="utf-8") == '{"keep": 1}\n'
+    assert not list(ext_dir.glob(".atomic_fail.json.*.tmp"))
+    monkeypatch.undo()
+
+    # Batch protection covers ALL discovered datasets (including unsampled ds_01)
+    parent = tmp_path / "batch_protect"
+    info_bytes_map: dict[Path, bytes] = {}
+    for i in range(5):
+        _, b_ds = _v21_from_synthetic_v30(
+            tmp_path / f"bp_{i}", f"ds_{i:02d}", episode_lengths=[4, 4], video_keys=[]
+        )
+        dst_ds = parent / f"ds_{i:02d}"
+        dst_ds.parent.mkdir(parents=True, exist_ok=True)
+        b_ds.rename(dst_ds)
+        p = dst_ds / "meta" / "info.json"
+        info_bytes_map[p] = p.read_bytes()
+
+    unsampled_info = parent / "ds_01" / "meta" / "info.json"
+    unsampled_link = ext_dir / "link_unsampled.json"
+    unsampled_link.symlink_to(unsampled_info)
+
+    for bad_out in (
+        parent / "ds_00" / "meta" / "info.json",
+        unsampled_info,
+        unsampled_link,
+    ):
+        res_b = runner.invoke(app, ["lerobot", "inspect", str(parent), "--batch", "-o", str(bad_out)])
+        assert res_b.exit_code == 1, (bad_out, res_b.output)
+        assert "Traceback" not in res_b.output
+    for p, content in info_bytes_map.items():
+        assert p.read_bytes() == content
+
+    # Single dataset inspected with --batch also protects its own files
+    res_single_batch = runner.invoke(app, ["lerobot", "inspect", str(ds), "--batch", "-o", str(info_path)])
+    assert res_single_batch.exit_code == 1, res_single_batch.output
+    assert info_path.read_bytes() == orig_info_bytes
+
+    # Writing batch summary inside scan parent dir (outside datasets) is allowed
+    parent_summary = parent / "batch_summary.json"
+    res_ok = runner.invoke(app, ["lerobot", "inspect", str(parent), "--batch", "-o", str(parent_summary)])
+    assert res_ok.exit_code == 0, res_ok.output
+    assert json.loads(parent_summary.read_text(encoding="utf-8"))["inspected_datasets"] == 3
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "expected_code", "bad_line"),
+    [
+        ("meta/tasks.jsonl", "TASKS_FILE_INVALID", "[1, 2]\n"),
+        ("meta/tasks.jsonl", "TASKS_FILE_INVALID", '{"task": "missing index"}\n'),
+        ("meta/tasks.jsonl", "TASKS_FILE_INVALID", '{"task_index": true, "task": "x"}\n'),
+        ("meta/episodes.jsonl", "EPISODES_FILE_INVALID", "[1, 2]\n"),
+        ("meta/episodes.jsonl", "EPISODES_FILE_INVALID", '{"length": 6, "tasks": ["t"]}\n'),
+        ("meta/episodes.jsonl", "EPISODES_FILE_INVALID", '{"episode_index": true, "length": 6}\n'),
+        ("meta/episodes_stats.jsonl", "EPISODES_STATS_INVALID", "[1, 2, 3]\n"),
+        ("meta/episodes_stats.jsonl", "EPISODES_STATS_INVALID", "123\n"),
+        ("meta/episodes_stats.jsonl", "EPISODES_STATS_INVALID", '"abc"\n'),
+        ("meta/episodes_stats.jsonl", "EPISODES_STATS_INVALID", '{"stats": {"action": {}}}\n'),
+        ("meta/episodes_stats.jsonl", "EPISODES_STATS_INVALID", '{"episode_index": 0, "stats": "bad"}\n'),
+    ],
+)
+def test_v21_jsonl_non_object_and_invalid_fields_report_line_number(
+    tmp_path: Path, rel_path: str, expected_code: str, bad_line: str
+) -> None:
+    _, ds = _v21_from_synthetic_v30(tmp_path, "bad_obj", episode_lengths=[6, 6], video_keys=[])
+    target = ds / rel_path
+    first_line = target.read_text(encoding="utf-8").splitlines()[0]
+    target.write_text(f"{first_line}\n{bad_line}", encoding="utf-8")
+
+    out_json = tmp_path / "report.json"
+    runner = CliRunner()
+    res = runner.invoke(app, ["lerobot", "inspect", str(ds), "-o", str(out_json)])
+    assert res.exit_code == 0, res.output
+    res_strict = runner.invoke(app, ["lerobot", "inspect", str(ds), "--strict"])
+    assert res_strict.exit_code == 1
+
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["overall_status"] == "FAIL"
+    matched = [f for f in payload["findings"] if f["code"] == expected_code]
+    assert len(matched) == 1
+    assert matched[0]["severity"] == "FAIL"
+    assert matched[0]["detail"] == {}
+    assert rel_path in matched[0]["message"]
+    assert "(line 2)" in matched[0]["message"]
+
+
+@pytest.mark.parametrize("bad_length", ['"not_a_number"', "[10]", "{}", "true", "1.5", '""'])
+def test_v21_episodes_invalid_length_preserves_unsorted_line_number(
+    tmp_path: Path, bad_length: str
+) -> None:
+    _, ds = _v21_from_synthetic_v30(tmp_path, "bad_len", episode_lengths=[6, 6], video_keys=[])
+    ep_path = ds / "meta" / "episodes.jsonl"
+    lines = ep_path.read_text(encoding="utf-8").splitlines()
+    # Write unsorted so line 1 is episode_index=1 (valid) and line 2 is episode_index=0 (invalid length)
+    row1 = json.loads(lines[1])
+    row0 = json.loads(lines[0])
+    row0_text = json.dumps(row0).replace(f'"length": {row0["length"]}', f'"length": {bad_length}')
+    ep_path.write_text(f"{json.dumps(row1)}\n{row0_text}\n", encoding="utf-8")
+
+    out_json = tmp_path / "bad_len.json"
+    runner = CliRunner()
+    res = runner.invoke(app, ["lerobot", "inspect", str(ds), "-o", str(out_json)])
+    assert res.exit_code == 0, res.output
+    res_strict = runner.invoke(app, ["lerobot", "inspect", str(ds), "--strict"])
+    assert res_strict.exit_code == 1
+
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    matched = [f for f in payload["findings"] if f["code"] == "EPISODES_FILE_INVALID"]
+    assert len(matched) == 1
+    assert matched[0]["severity"] == "FAIL"
+    assert matched[0]["detail"] == {}
+    assert "meta/episodes.jsonl" in matched[0]["message"]
+    assert "(line 2)" in matched[0]["message"]
+
+
+@pytest.mark.parametrize("bad_bytes", [b"[1, 2]", b"123", b"\xff\xfe"])
+def test_info_json_non_object_and_invalid_utf8_export_fail_report(
+    tmp_path: Path, bad_bytes: bytes
+) -> None:
+    _, ds = _v21_from_synthetic_v30(tmp_path, "bad_info", episode_lengths=[6], video_keys=[])
+    (ds / "meta" / "info.json").write_bytes(bad_bytes)
+
+    out_json = tmp_path / "bad_info.json"
+    runner = CliRunner()
+    res = runner.invoke(app, ["lerobot", "inspect", str(ds), "-o", str(out_json)])
+    assert res.exit_code == 0, res.output
+    res_strict = runner.invoke(app, ["lerobot", "inspect", str(ds), "--strict"])
+    assert res_strict.exit_code == 1
+
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["overall_status"] == "FAIL"
+    assert payload["codebase_version"] == "unknown"
+    assert any(f["code"] == "INFO_JSON_INVALID" and f["severity"] == "FAIL" for f in payload["findings"])
+
+
+def test_batch_inspect_isolates_bad_metadata_and_unexpected_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dataset_tools.analysis.lerobot.pipeline as lerobot_pipeline
+
+    parent = tmp_path / "batch_mix"
+    names = ["01_stats_array", "02_bad_length", "03_bad_info", "04_healthy"]
+    for name in names:
+        _, ds = _v21_from_synthetic_v30(tmp_path / f"src_{name}", name, episode_lengths=[12, 12], video_keys=[])
+        dst = parent / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        ds.rename(dst)
+
+    # 01: array line in episodes_stats.jsonl
+    p1 = parent / "01_stats_array" / "meta" / "episodes_stats.jsonl"
+    p1.write_text(p1.read_text(encoding="utf-8").splitlines()[0] + "\n[1, 2, 3]\n", encoding="utf-8")
+    # 02: invalid length in episodes.jsonl
+    p2 = parent / "02_bad_length" / "meta" / "episodes.jsonl"
+    ep0 = json.loads(p2.read_text(encoding="utf-8").splitlines()[0])
+    ep0["length"] = "oops"
+    p2.write_text(json.dumps(ep0) + "\n", encoding="utf-8")
+    # 03: non-object info.json
+    (parent / "03_bad_info" / "meta" / "info.json").write_bytes(b"\xff\xfe")
+
+    out_json = tmp_path / "batch_mix_report.json"
+    runner = CliRunner()
+    res = runner.invoke(app, ["lerobot", "inspect", str(parent), "--batch", "--all", "-o", str(out_json)])
+    assert res.exit_code == 0, res.output
+    res_strict = runner.invoke(
+        app, ["lerobot", "inspect", str(parent), "--batch", "--all", "--strict"]
+    )
+    assert res_strict.exit_code == 1
+
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["inspected_datasets"] == 4
+    assert payload["fail_count"] == 3
+    assert payload["pass_count"] == 1
+    by_name = {r["dataset_name"]: r for r in payload["rows"]}
+    assert by_name["01_stats_array"]["status"] == "FAIL"
+    assert "EPISODES_STATS_INVALID" in by_name["01_stats_array"]["findings_summary"]
+    assert by_name["02_bad_length"]["status"] == "FAIL"
+    assert "EPISODES_FILE_INVALID" in by_name["02_bad_length"]["findings_summary"]
+    assert by_name["03_bad_info"]["status"] == "FAIL"
+    assert "INFO_JSON_INVALID" in by_name["03_bad_info"]["findings_summary"]
+    assert by_name["04_healthy"]["status"] == "PASS"
+
+    # Unexpected exception isolation
+    iso_parent = tmp_path / "iso_batch"
+    for name in ("01_boom", "02_ok"):
+        _, ds = _v21_from_synthetic_v30(tmp_path / f"iso_{name}", name, episode_lengths=[12], video_keys=[])
+        dst = iso_parent / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        ds.rename(dst)
+
+    orig_inspect = lerobot_pipeline.inspect_lerobot_dataset
+
+    def _boom_on_first(ds_dir: Path, config: InspectConfig | None = None, output_json=None):
+        if Path(ds_dir).name == "01_boom":
+            raise RuntimeError("boom")
+        return orig_inspect(ds_dir, config=config, output_json=output_json)
+
+    monkeypatch.setattr(lerobot_pipeline, "inspect_lerobot_dataset", _boom_on_first)
+    iso_json = tmp_path / "iso_report.json"
+    res_iso = runner.invoke(
+        app, ["lerobot", "inspect", str(iso_parent), "--batch", "--all", "-o", str(iso_json)]
+    )
+    assert res_iso.exit_code == 0, res_iso.output
+    res_iso_strict = runner.invoke(
+        app, ["lerobot", "inspect", str(iso_parent), "--batch", "--all", "--strict"]
+    )
+    assert res_iso_strict.exit_code == 1
+    iso_payload = json.loads(iso_json.read_text(encoding="utf-8"))
+    assert iso_payload["inspected_datasets"] == 2
+    assert iso_payload["fail_count"] == 1
+    assert iso_payload["pass_count"] == 1
+    iso_rows = {r["dataset_name"]: r for r in iso_payload["rows"]}
+    assert iso_rows["01_boom"]["findings_summary"] == "INSPECT_INTERNAL_ERROR"
+    assert iso_rows["02_ok"]["status"] == "PASS"
+
+
+@pytest.mark.parametrize("kind", ["empty", "unrelated_only"])
+def test_lerobot_empty_batch_cli_message_and_strict_exit(tmp_path: Path, kind: str) -> None:
+    root = tmp_path / f"empty_{kind}"
+    root.mkdir()
+    if kind == "unrelated_only":
+        (root / "notes.txt").write_text("not a dataset\n", encoding="utf-8")
+        (root / ".hidden").mkdir()
+        (root / ".hidden" / "x.txt").write_text("hidden\n", encoding="utf-8")
+
+    runner = CliRunner()
+    insp_json = tmp_path / f"insp_{kind}.json"
+    res_i0 = runner.invoke(app, ["lerobot", "inspect", str(root), "--batch", "-o", str(insp_json)])
+    assert res_i0.exit_code == 0, res_i0.output
+    assert "未发现可处理的 LeRobot 数据集" in res_i0.output
+    data = json.loads(insp_json.read_text(encoding="utf-8"))
+    assert data["discovered_datasets"] == 0
+    assert data["fail_count"] == 0
+
+    res_i1 = runner.invoke(
+        app, ["lerobot", "inspect", str(root), "--batch", "-o", str(insp_json), "--strict"]
+    )
+    assert res_i1.exit_code == 1, res_i1.output
+    assert "未发现可处理的 LeRobot 数据集" in res_i1.output
+    assert json.loads(insp_json.read_text(encoding="utf-8"))["fail_count"] == 0
+
+    conv_out = tmp_path / f"conv_{kind}"
+    res_c0 = runner.invoke(app, ["lerobot", "convert", str(root), "--batch", "-o", str(conv_out)])
+    assert res_c0.exit_code == 0, res_c0.output
+    assert "未发现可处理的 LeRobot 数据集" in res_c0.output
+    assert conv_out.is_dir()
+    assert list(conv_out.iterdir()) == []
+
+    conv_out_strict = tmp_path / f"conv_{kind}_strict"
+    res_c1 = runner.invoke(
+        app, ["lerobot", "convert", str(root), "--batch", "-o", str(conv_out_strict), "--strict"]
+    )
+    assert res_c1.exit_code == 1, res_c1.output
+    assert "未发现可处理的 LeRobot 数据集" in res_c1.output
+    assert conv_out_strict.is_dir()
+    assert list(conv_out_strict.iterdir()) == []
+
+
+def test_validate_output_path_symlink_roots_and_unsorted_valid_episodes(tmp_path: Path) -> None:
+    """Path precheck catches symlinked dataset roots/parents; unsorted valid episodes sort cleanly."""
+    from dataset_tools.convert.lerobot.convert_io import validate_inspect_output_path
+
+    real_parent = tmp_path / "real_parent"
+    real_ds = real_parent / "ds_real"
+    (real_ds / "meta").mkdir(parents=True)
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_parent)
+    leaf_link_parent = tmp_path / "links"
+    leaf_link_parent.mkdir()
+    leaf_sym_ds = leaf_link_parent / "ds_link"
+    leaf_sym_ds.symlink_to(real_ds)
+
+    # Both symlinked parent and symlinked leaf root must protect the resolved target directory
+    with pytest.raises(ValueError):
+        validate_inspect_output_path(real_ds / "meta" / "info.json", [leaf_sym_ds])
+    with pytest.raises(ValueError):
+        validate_inspect_output_path(real_ds / "meta" / "info.json", [sym_parent / "ds_real"])
+    safe = validate_inspect_output_path(tmp_path / "safe.json", [leaf_sym_ds, sym_parent / "ds_real"])
+    assert safe == (tmp_path / "safe.json").resolve()
+
+    # Unsorted valid episodes.jsonl still sorts episodes and lengths together
+    _, ds = _v21_from_synthetic_v30(tmp_path, "unsorted_ok", episode_lengths=[10, 14, 18], video_keys=[])
+    ep_path = ds / "meta" / "episodes.jsonl"
+    lines = ep_path.read_text(encoding="utf-8").splitlines()
+    ep_path.write_text(f"{lines[2]}\n{lines[0]}\n{lines[1]}\n", encoding="utf-8")
+    rep = inspect_lerobot_dataset(ds, InspectConfig(check_all_episodes=True))
+    assert rep.overall_status == Severity.PASS
+    assert [d.episode_index for d in rep.episode_details] == [0, 1, 2]
+    assert [d.expected_length for d in rep.episode_details] == [10, 14, 18]
+
+
+def test_validate_output_path_symlink_with_parent_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Protected roots containing symlink + '..' resolve symlinks before '..' traversal."""
+    from dataset_tools.convert.lerobot.convert_io import validate_inspect_output_path
+
+    real_child = tmp_path / "real" / "child"
+    real_data = tmp_path / "real" / "data"
+    real_child.mkdir(parents=True)
+    (real_data / "meta").mkdir(parents=True)
+    dotdot_name_ds = tmp_path / "ds..1"
+    (dotdot_name_ds / "meta").mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(real_child)
+
+    traversal_root = alias / ".." / "data"
+    target_info = real_data / "meta" / "info.json"
+
+    # Must reject writing into real/data when protected root uses alias/../data
+    with pytest.raises(ValueError, match="protected dataset directory"):
+        validate_inspect_output_path(target_info, [traversal_root])
+
+    # Trailing '..' after symlink resolves to real/ and also protects real/data
+    with pytest.raises(ValueError, match="protected dataset directory"):
+        validate_inspect_output_path(target_info, [alias / ".."])
+
+    # Lexical form (tmp_path/data) remains protected just like baseline
+    with pytest.raises(ValueError, match="protected dataset directory"):
+        validate_inspect_output_path(tmp_path / "data" / "meta" / "info.json", [traversal_root])
+
+    # Relative symlink + '..' root also resolves to real/data
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="protected dataset directory"):
+        validate_inspect_output_path(target_info, [Path("alias/../data")])
+
+    # Regular directory whose name contains '..' and external safe output both work
+    with pytest.raises(ValueError, match="protected dataset directory"):
+        validate_inspect_output_path(dotdot_name_ds / "meta" / "info.json", [dotdot_name_ds])
+    safe_out = tmp_path / "outside_report.json"
+    assert validate_inspect_output_path(safe_out, [traversal_root, dotdot_name_ds]) == safe_out.resolve()

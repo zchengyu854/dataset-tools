@@ -205,13 +205,24 @@ def audit_batch(
     batch_out.mkdir(parents=True, exist_ok=True)
 
     seq_dirs = discover_sequence_dirs(root)
+    seq_root = batch_out / "sequences"
+    seq_root_exists = seq_root.exists()
+    planned_outs: set[Path] = set()
+    plan: list[tuple[Path, Path]] = []
+    for seq_dir in seq_dirs:
+        rel_path = seq_dir.relative_to(root)
+        target_out = (seq_root / rel_path).resolve() if seq_root_exists else (seq_root / rel_path)
+        if target_out in planned_outs:
+            raise ValueError(f"Duplicate stereo batch report output directory: {target_out}")
+        planned_outs.add(target_out)
+        plan.append((seq_dir, target_out))
+
     rows: list[BatchSummaryRow] = []
     pass_c = warn_c = fail_c = 0
 
-    for seq_dir in seq_dirs:
-        rel_slug = seq_dir.relative_to(root).as_posix().replace("/", "__")
+    for seq_dir, target_out in plan:
         seq_cfg = cfg.model_copy(deep=True)
-        seq_cfg.output_dir = batch_out / rel_slug
+        seq_cfg.output_dir = target_out
         seq_report = audit_dataset(seq_dir, config=seq_cfg, write_reports=write_reports)
         if seq_report.overall_status == Severity.PASS:
             pass_c += 1

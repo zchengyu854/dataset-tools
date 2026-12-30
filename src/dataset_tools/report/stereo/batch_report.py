@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 from pathlib import Path
+from urllib.parse import quote
 
 from dataset_tools.analysis.stereo.models import BatchAuditReport, Severity
 from dataset_tools.report._common import html_esc as _esc
@@ -60,7 +61,7 @@ def render_batch_reports(batch: BatchAuditReport, out_dir: Path) -> None:
             if r.positive_disparity_ratio is not None
             else "-"
         )
-        href = _esc(r.report_html_rel)
+        href = _esc(quote(r.report_html_rel, safe="/"))
         thumb_uri = encode_image_data_uri(r.preview_image_path, max_width=420, jpeg_quality=82)
         if thumb_uri and r.report_html_rel:
             thumb_cell = f'<a href="{href}" title="点击查看原图/校正图完整报告"><img class="thumb" src="{thumb_uri}" alt="{_esc(r.dataset_name)}" /></a>'

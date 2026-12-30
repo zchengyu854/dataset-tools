@@ -40,7 +40,11 @@ from dataset_tools.analysis.lerobot.visual import (
 )
 from dataset_tools.common.findings import Findings, Severity
 from dataset_tools.common.sampling import select_sample_indices
-from dataset_tools.convert.lerobot.convert_io import read_jsonl
+from dataset_tools.convert.lerobot.convert_io import (
+    iter_jsonl,
+    validate_inspect_output_path,
+    write_json_atomic,
+)
 from dataset_tools.convert.lerobot.convert_v3_to_v2 import (
     _episode_length_from_record,
     load_v30_episode_records,
@@ -922,6 +926,38 @@ def _check_parquet_episode_table(
     return num_rows, ts_monotonic
 
 
+def _require_jsonl_object(row: Any, lineno: int) -> dict[str, Any]:
+    if not isinstance(row, dict):
+        raise TypeError(
+            f"row must be a JSON object, got {type(row).__name__} (line {lineno})"
+        )
+    return row
+
+
+def _parse_int_field(value: Any, name: str, lineno: int) -> int:
+    if type(value) is int:
+        return value
+    if isinstance(value, bool):
+        raise TypeError(f"{name} 不能为布尔值: {value!r} (line {lineno})")
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError(f"{name} 不是合法整数: {value!r} (line {lineno})")
+        try:
+            return int(text)
+        except ValueError as exc:
+            raise ValueError(f"{name} 不是合法整数: {value!r} (line {lineno})") from exc
+    raise TypeError(f"{name} 不是合法整数: {value!r} (line {lineno})")
+
+
+def _require_int_field(row: dict[str, Any], name: str, lineno: int) -> int:
+    if name not in row:
+        raise KeyError(f"missing {name} (line {lineno})")
+    return _parse_int_field(row[name], name, lineno)
+
+
 def _inspect_v21(
     root: Path,
     info: dict[str, Any],
@@ -971,8 +1007,9 @@ def _inspect_v21(
         findings.fail("meta", "TASKS_FILE_MISSING", f"缺失任务清单文件: {V21_TASKS_PATH}")
     else:
         try:
-            for row in read_jsonl(tasks_path):
-                t_idx = int(row["task_index"])
+            for lineno, raw_row in iter_jsonl(tasks_path):
+                row = _require_jsonl_object(raw_row, lineno)
+                t_idx = _require_int_field(row, "task_index", lineno)
                 if t_idx in tasks_map:
                     findings.fail(
                         "meta", "DUPLICATE_TASK_INDEX",
@@ -997,14 +1034,31 @@ def _inspect_v21(
         return 0, 0, len(tasks_map), 0, [], []
 
     try:
-        episodes = read_jsonl(episodes_path)
-        episodes.sort(key=lambda r: int(r["episode_index"]))
+        episodes = []
+        lengths: list[int] = []
+        ep_keys: list[int] = []
+        in_order = True
+        prev_ep: int | None = None
+        for lineno, raw_row in iter_jsonl(episodes_path):
+            row = _require_jsonl_object(raw_row, lineno)
+            ep_idx = _require_int_field(row, "episode_index", lineno)
+            raw_len = row.get("length")
+            length = 0 if raw_len is None else _parse_int_field(raw_len, "length", lineno)
+            if prev_ep is not None and ep_idx < prev_ep:
+                in_order = False
+            prev_ep = ep_idx
+            ep_keys.append(ep_idx)
+            episodes.append(row)
+            lengths.append(length)
+        if not in_order:
+            order = sorted(range(len(ep_keys)), key=ep_keys.__getitem__)
+            episodes = [episodes[i] for i in order]
+            lengths = [lengths[i] for i in order]
     except (OSError, KeyError, TypeError, ValueError) as exc:
         findings.fail("meta", "EPISODES_FILE_INVALID", f"解析 {V21_EPISODES_PATH} 失败: {exc}")
         return 0, 0, len(tasks_map), 0, [], []
 
     total_episodes = len(episodes)
-    lengths = [int(r.get("length", 0) or 0) for r in episodes]
     ep_indices = _check_episode_index(findings, episodes, lengths, "meta/episodes.jsonl")
     total_frames = sum(lengths)
     _check_episode_lengths(findings, info, episodes, lengths, global_fps, "episodes.jsonl")
@@ -1018,11 +1072,13 @@ def _inspect_v21(
         findings.fail("stats", "EPISODES_STATS_MISSING", f"缺失统计量文件: {V21_EPISODES_STATS_PATH}")
     else:
         try:
-            for row in read_jsonl(stats_path):
+            for lineno, raw_row in iter_jsonl(stats_path):
+                row = _require_jsonl_object(raw_row, lineno)
+                ep_idx = _require_int_field(row, "episode_index", lineno)
                 stats = row.get("stats") or {}
                 if not isinstance(stats, dict):
-                    raise TypeError(f"episode {row['episode_index']} stats 不是对象")
-                stats_by_ep[int(row["episode_index"])] = stats
+                    raise TypeError(f"episode {ep_idx} stats 不是对象 (line {lineno})")
+                stats_by_ep[ep_idx] = stats
         except (OSError, KeyError, TypeError, ValueError) as exc:
             findings.fail(
                 "stats", "EPISODES_STATS_INVALID",
@@ -1825,6 +1881,7 @@ def inspect_lerobot_dataset(
     root = Path(dataset_dir).resolve()
     if not root.exists() or not root.is_dir():
         raise FileNotFoundError(f"Dataset directory does not exist: {root}")
+    out_path = validate_inspect_output_path(output_json, [root])
 
     findings = Findings()
     not_checked: dict[str, str] = {}
@@ -1834,7 +1891,11 @@ def inspect_lerobot_dataset(
     else:
         try:
             info = json.loads(info_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            if not isinstance(info, dict):
+                raise TypeError(
+                    f"meta/info.json 顶层必须是 JSON 对象，实际为 {type(info).__name__}"
+                )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
             findings.fail("meta", "INFO_JSON_INVALID", f"解析 meta/info.json 失败: {exc}")
     if findings:
         report = LeRobotInspectReport(
@@ -1845,7 +1906,7 @@ def inspect_lerobot_dataset(
             overall_status=Severity.FAIL,
             findings=findings,
         )
-        _maybe_write_json(report, output_json)
+        _maybe_write_json(report, out_path)
         return report
 
     version = str(info.get("codebase_version", "unknown"))
@@ -1909,16 +1970,11 @@ def inspect_lerobot_dataset(
         findings=findings,
         not_checked=not_checked,
     )
-    _maybe_write_json(report, output_json)
+    _maybe_write_json(report, out_path)
     return report
 
 
-def _maybe_write_json(report: LeRobotInspectReport, output_json: str | Path | None) -> None:
-    if output_json is None:
+def _maybe_write_json(report: LeRobotInspectReport, out_path: Path | None) -> None:
+    if out_path is None:
         return
-    out_path = Path(output_json).resolve()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(
-        json.dumps(report.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    write_json_atomic(out_path, report.model_dump(mode="json"))

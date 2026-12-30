@@ -141,6 +141,10 @@ def render_batch_inspect_report(
         )
     )
 
+    if batch.discovered_datasets == 0:
+        con.print("[yellow]未发现可处理的 LeRobot 数据集。[/yellow]")
+        return
+
     right = {"justify": "right"}
     t = make_table(
         None,
@@ -231,6 +235,10 @@ def render_batch_convert_report(
             border_style="cyan",
         )
     )
+
+    if batch.total_datasets == 0:
+        con.print("[yellow]未发现可处理的 LeRobot 数据集。[/yellow]")
+        return
 
     right = {"justify": "right"}
     t = make_table(

@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import orjson
 
@@ -32,21 +32,25 @@ _JSONL_ENCODER = json.JSONEncoder(ensure_ascii=False)
 _SKIPPABLE_LINE_PREFIXES = ("\x1e", "\ufeff")
 
 
-def read_jsonl(path: Path) -> list[Any]:
-    """Read a UTF-8 JSONL file using orjson, matching jsonlines reader semantics."""
-    rows: list[Any] = []
+def iter_jsonl(path: Path) -> Iterator[tuple[int, Any]]:
+    """Stream `(1-based lineno, parsed_value)` from a UTF-8 JSONL file using orjson."""
+    loads = orjson.loads
     with path.open("r", encoding="utf-8-sig") as fh:
         for lineno, line in enumerate(fh, 1):
             if line.startswith(_SKIPPABLE_LINE_PREFIXES):
                 line = line[1:]
             try:
-                value = orjson.loads(line)
+                value = loads(line)
             except ValueError as exc:
                 raise ValueError(f"line contains invalid json: {exc} (line {lineno})") from exc
             if value is None:
                 raise ValueError(f"line contains null value (line {lineno})")
-            rows.append(value)
-    return rows
+            yield lineno, value
+
+
+def read_jsonl(path: Path) -> list[Any]:
+    """Read a UTF-8 JSONL file using orjson, matching jsonlines reader semantics."""
+    return [value for _, value in iter_jsonl(path)]
 
 
 def write_jsonl(path: Path, rows: Iterable[Any]) -> None:
@@ -157,6 +161,122 @@ def update_video_feature_meta(
 
 def resolve_path(path: str | Path) -> Path:
     return Path(path).expanduser().resolve()
+
+
+def _ancestor_paths(path: Path) -> set[Path]:
+    return {path, *path.parents}
+
+
+def _matching_candidate(
+    root: Path,
+    candidate_ancestors: tuple[tuple[Path, set[Path]], ...],
+) -> Path | None:
+    for candidate, ancestors in candidate_ancestors:
+        if root in ancestors:
+            return candidate
+    return None
+
+
+def _refuse_protected_output(output_json: str | Path, candidate: Path, dataset_root: Path) -> NoReturn:
+    raise ValueError(
+        f"Refusing to write inspection report inside protected dataset directory: "
+        f"{output_json} (resolved: {candidate}, dataset: {dataset_root})"
+    )
+
+
+def validate_inspect_output_path(
+    output_json: str | Path | None,
+    protected_roots: Iterable[Path],
+) -> Path | None:
+    """Validate an inspect JSON output path against protected dataset roots."""
+    if output_json is None:
+        return None
+    raw_str = os.fspath(output_json)
+    if not raw_str or raw_str.endswith(os.sep) or (os.altsep and raw_str.endswith(os.altsep)):
+        raise ValueError(f"Output report path must be a file path, not a directory: {output_json}")
+    raw = Path(raw_str).expanduser()
+    if raw.name in ("", ".", ".."):
+        raise ValueError(f"Output report path must be a file path, not a directory: {output_json}")
+
+    raw_abs = Path(os.path.abspath(raw))
+    parent_resolved = raw.parent.resolve() / raw.name
+    full_resolved = raw.resolve()
+
+    if raw.is_dir() or full_resolved.is_dir():
+        raise ValueError(f"Output report path is a directory, not a file: {output_json}")
+
+    raw_ancestors = _ancestor_paths(raw_abs)
+    parent_ancestors = _ancestor_paths(parent_resolved)
+    full_ancestors = _ancestor_paths(full_resolved)
+    all_ancestors = raw_ancestors | parent_ancestors | full_ancestors
+    candidate_ancestors = (
+        (raw_abs, raw_ancestors),
+        (parent_resolved, parent_ancestors),
+        (full_resolved, full_ancestors),
+    )
+
+    parent_cache: dict[str, tuple[Path, bool]] = {}
+    is_posix = os.name == "posix"
+    islink = os.path.islink
+    abspath = os.path.abspath
+    split = os.path.split
+    fspath = os.fspath
+    for root_item in protected_roots:
+        root_path = root_item if isinstance(root_item, Path) else Path(root_item)
+        raw_root = fspath(root_path)
+        is_simple = root_path.is_absolute() and (
+            ".." not in raw_root or ".." not in root_path.parts
+        )
+        if is_simple and is_posix:
+            parent_str, name = split(raw_root)
+            if name:
+                cached = parent_cache.get(parent_str)
+                if cached is None:
+                    parent_path = root_path.parent
+                    parent_real = parent_path.resolve()
+                    cached = (parent_real, parent_real == parent_path)
+                    parent_cache[parent_str] = cached
+                parent_real, parent_unchanged = cached
+                joined = root_path if parent_unchanged else (parent_real / name)
+                r_resolved = joined.resolve() if islink(joined) else joined
+                if r_resolved is root_path:
+                    if root_path in all_ancestors:
+                        matched = _matching_candidate(root_path, candidate_ancestors) or full_resolved
+                        _refuse_protected_output(output_json, matched, root_path)
+                    continue
+                if root_path in raw_ancestors:
+                    _refuse_protected_output(output_json, raw_abs, root_path)
+                if r_resolved in all_ancestors:
+                    matched = _matching_candidate(r_resolved, candidate_ancestors) or full_resolved
+                    _refuse_protected_output(output_json, matched, r_resolved)
+                continue
+
+        r_lexical = root_path if is_simple else Path(abspath(root_path))
+        if r_lexical in raw_ancestors:
+            _refuse_protected_output(output_json, raw_abs, r_lexical)
+        r_resolved = root_path.resolve()
+        if r_resolved in all_ancestors:
+            matched = _matching_candidate(r_resolved, candidate_ancestors) or full_resolved
+            _refuse_protected_output(output_json, matched, r_resolved)
+
+    return full_resolved
+
+
+def write_json_atomic(path: Path, payload: Any) -> None:
+    """Write JSON atomically via a same-directory temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def assert_non_destructive_paths(src: Path, dst: Path) -> None:
