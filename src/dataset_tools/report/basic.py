@@ -464,12 +464,47 @@ def render_raw_inspect_report(
             t_an.add_row(f"[yellow]{escape(an.code)}[/yellow]", escape(an.path), escape(an.message))
         con.print(t_an)
 
-    # 15. Next-step Stage 2 Hints
+    # 15. 3D projection readiness (only when inspect found projection clues)
+    ready = report.projection_readiness
+    if ready is not None:
+        if ready.ready and ready.mode == "dataset":
+            status = "[bold green]可运行（数据集目录模式）[/bold green]"
+        elif ready.ready and ready.mode == "image":
+            status = "[bold green]可运行（单帧图片模式）[/bold green]"
+        else:
+            status = "[bold yellow]暂不可运行[/bold yellow]"
+        t_pr = _make_table("3D 投影就绪检查", ["项目", ("内容", fold)])
+        t_pr.add_row("状态", status)
+        for label, path in (
+            ("双目标定", ready.calib_path),
+            ("原始左图", ready.image_path),
+            ("3D 点表", ready.points_path),
+            ("原图标注", ready.raw_labels_path),
+            ("校正图标注", ready.rect_labels_path),
+            ("帧清单", ready.frames_path),
+        ):
+            if path:
+                t_pr.add_row(label, escape(path))
+        con.print(t_pr)
+        if not ready.ready:
+            reason_lines: list[str] = []
+            if ready.missing_items:
+                reason_lines.append("[bold]缺少:[/bold]")
+                reason_lines.extend(f"  · {escape(item)}" for item in ready.missing_items)
+            if ready.issues:
+                reason_lines.append("[bold]不达标:[/bold]")
+                reason_lines.extend(f"  · {escape(item)}" for item in ready.issues)
+            if reason_lines:
+                con.print(Panel("\n".join(reason_lines), title="3D 投影未就绪原因", border_style="yellow"))
+
+    # 16. Next-step Stage 2 Hints
     hint_lines: list[str] = []
     if not verbose:
         hint_lines.append("展开完整列 Schema / 嵌套键 / 标定矩阵数值 / 样例行: 追加 [bold]-v[/bold] 参数")
     if shape.suggested_commands:
         hint_lines.append("可继续执行第二阶段专项分析:")
-        hint_lines.extend(f"  [bold green]{escape(cmd)}[/bold green]" for cmd in shape.suggested_commands)
     if hint_lines:
         con.print(Panel("\n".join(hint_lines), title="下一步建议", border_style="dim"))
+    for cmd in shape.suggested_commands:
+        # Keep each recommended command as one logical line for copy-paste.
+        con.print(cmd, soft_wrap=True, markup=False, highlight=False)

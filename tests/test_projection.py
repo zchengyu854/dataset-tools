@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import threading
 from collections import Counter
@@ -395,12 +396,19 @@ def test_overwrite_never_replaces_inputs(tmp_path):
         check_projection(out / "raw_overlay.png", calib, points, out, overwrite=True)
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _flat_cli(text: str) -> str:
+    return "".join(_ANSI_RE.sub("", text).split())
+
+
 def _cli(image, calib, points, out, *extra):
     result = CliRunner().invoke(app, [
         "check-projection", str(image), "--calib", str(calib), "--points", str(points),
         "-o", str(out), *extra,
     ])
-    return result.exit_code, "".join(result.output.split())
+    return result.exit_code, _flat_cli(result.output)
 
 
 def _edit_calib(tmp: Path, mutate, name="bad.json") -> Path:
@@ -1051,7 +1059,7 @@ def test_dataset_mode_missing_inputs_and_bad_csv_diagnostics(tmp_path):
     _dataset_calib(no_pts)
     res = runner.invoke(app, ["check-projection", str(no_pts), "-o", str(tmp_path / "o2")])
     assert res.exit_code == 1
-    assert "projection_points.csv" in "".join(res.output.split())
+    assert "projection_points.csv" in _flat_cli(res.output)
 
     # Valid headers but zero rows across all inputs
     empty_ds = tmp_path / "empty_ds"
@@ -1079,7 +1087,7 @@ def test_dataset_mode_missing_inputs_and_bad_csv_diagnostics(tmp_path):
         _csv(ds / filename, header, rows)
         res = runner.invoke(app, ["check-projection", str(ds), "-o", str(tmp_path / f"bo_{i}")])
         assert res.exit_code == 1, (filename, rows, res.output)
-        flat = "".join(res.output.split())
+        flat = _flat_cli(res.output)
         assert filename in flat
         assert "".join(expected_line.split()) in flat
 
@@ -1177,7 +1185,7 @@ def test_dataset_mode_bad_utf8_reports_file_and_physical_line(
     out = tmp_path / "out_utf8"
     res = CliRunner().invoke(app, ["check-projection", str(ds), "-o", str(out)])
     assert res.exit_code == 1, res.output
-    flat = "".join(res.output.split())
+    flat = _flat_cli(res.output)
     assert filename in flat
     assert expected_line in flat
     assert "UTF-8" in flat
@@ -1217,7 +1225,7 @@ def test_dataset_mode_bom_multiline_header_lines_and_huge_frame_index(tmp_path):
         out = tmp_path / f"hdr_out_{i}"
         res = runner.invoke(app, ["check-projection", str(ds), "-o", str(out)])
         assert res.exit_code == 1, (filename, content, res.output)
-        flat = "".join(res.output.split())
+        flat = _flat_cli(res.output)
         assert filename in flat and "第1行" in flat and expected_msg in flat
         assert not out.exists()
 
@@ -1235,7 +1243,7 @@ def test_dataset_mode_bom_multiline_header_lines_and_huge_frame_index(tmp_path):
         out = tmp_path / f"huge_out_{filename}"
         res = runner.invoke(app, ["check-projection", str(ds), "-o", str(out)])
         assert res.exit_code == 1, (filename, res.output)
-        flat = "".join(res.output.split())
+        flat = _flat_cli(res.output)
         assert filename in flat and "第2行" in flat and "上限" in flat
         assert not out.exists()
 
@@ -1367,3 +1375,158 @@ def test_dataset_mode_extreme_error_overflow_and_csv_escaping_roundtrip(tmp_path
     # Special IDs (comma, quote, bare CR, LF, CRLF) round-trip verbatim
     assert [r["id"] for r in csv_rows] == tricky_ids
     assert [r["id"] for r in res.rows] == tricky_ids
+
+
+def _drop_right(data):
+    del data["right"]
+
+
+def _drop_extrinsics(data):
+    del data["R"]
+    del data["t"]
+
+
+def _zero_baseline(data):
+    data["t"] = [0.0, 0.0, 0.0]
+
+
+def _bad_distortion_count(data):
+    data["left"]["D"] = [0.1, 0.2]
+    data["right"]["D"] = [0.1, 0.2]
+
+
+def _nonzero_none_distortion(data):
+    data["left"]["distortion_model"] = "none"
+    data["right"]["distortion_model"] = "none"
+    data["left"]["D"] = [0.1, 0.0, 0.0, 0.0]
+    data["right"]["D"] = [0.1, 0.0, 0.0, 0.0]
+
+
+def _nonzero_zero_distortion(data):
+    data["left"]["distortion_model"] = "zero"
+    data["right"]["distortion_model"] = "zero"
+    data["left"]["D"] = [0.0, 0.2, 0.0, 0.0]
+    data["right"]["D"] = [0.0, 0.2, 0.0, 0.0]
+
+
+def _mismatch_camera_model(data):
+    data["right"]["camera_model"] = "fisheye"
+    data["right"]["distortion_model"] = "equidistant"
+    data["right"]["D"] = MODELS["equidistant"]
+
+
+def _nan_translation(data):
+    data["t"] = [math.nan, 0.0, 0.0]
+
+
+def _nan_rotation(data):
+    data["R"][0][0] = math.nan
+
+
+def _assert_projection_gate_matches(tmp_path, calib_path, expected):
+    image, points = _image(tmp_path), _points(tmp_path)
+    path_check = projection.validate_projection_calibration_path(calib_path)
+    report, findings = inspect_calibration(calib_path, AuditConfig())
+    report_check = projection.validate_projection_calibration_report(report, findings)
+    assert path_check.ok is False
+    assert path_check.reason
+    assert all(token in path_check.reason for token in expected), path_check.reason
+    if report is None or not report_check.ok:
+        assert report_check.reason == path_check.reason
+    with pytest.raises(ValueError) as image_exc:
+        check_projection(image, calib_path, points, tmp_path / "img_out")
+    ds = tmp_path / "ds_gate"
+    ds.mkdir()
+    copied = ds / Path(calib_path).name
+    copied.write_bytes(Path(calib_path).read_bytes())
+    _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [(0, "a", *POINTS["a"])])
+    with pytest.raises(ValueError) as dataset_exc:
+        projection.check_dataset_projection(ds, tmp_path / "ds_out", calib_path=copied)
+    assert str(image_exc.value) == path_check.reason
+    assert str(dataset_exc.value) == path_check.reason
+    return path_check
+
+
+def test_valid_calibration_gate_matches_check_projection(tmp_path):
+    image, points = _image(tmp_path), _points(tmp_path)
+    for model in ("none", "zero", "radtan", "rational_polynomial", "equidistant"):
+        calib = _calib(tmp_path, model, camera="fisheye" if model == "equidistant" else "pinhole")
+        path_check = projection.validate_projection_calibration_path(calib)
+        image_check = projection.validate_projection_calibration_path(calib, size=(W, H))
+        report, findings = inspect_calibration(calib, AuditConfig())
+        report_check = projection.validate_projection_calibration_report(report, findings)
+        assert path_check.ok and image_check.ok and report_check.ok
+        assert path_check.reason is None and report_check.reason is None
+        assert path_check.calib is not None and path_check.P1 is not None
+        assert path_check.size == (W, H) and image_check.size == (W, H)
+        rect = projection.validate_projection_rectification(path_check.calib, (W, H))
+        assert rect.ok and rect.R1 is not None
+        check_projection(image, calib, points, tmp_path / f"ok_{model}")
+
+
+@pytest.mark.parametrize(("mutate", "expected"), [
+    (None, ["不支持的相机模型"]),
+    (_resize_right, ["左右目标定分辨率不同", "320x240", "640x480"]),
+    (_shear, ["外参 R 不是有效旋转矩阵"]),
+    (_reflect, ["外参 R 不是有效旋转矩阵"]),
+    (_zero_baseline, ["基线长度接近 0"]),
+    (_drop_right, ["解析失败", "left/right"]),
+    (_drop_extrinsics, ["缺少左右目外参"]),
+    (_bad_distortion_count, ["畸变系数数量无效"]),
+    (_nonzero_none_distortion, ["畸变系数非零"]),
+    (_nonzero_zero_distortion, ["畸变系数非零"]),
+    (_mismatch_camera_model, ["左右相机模型不一致"]),
+    (_nan_translation, ["基线长度接近 0"]),
+    (_nan_rotation, ["外参含非有限值"]),
+    (_set_k(0, 0, 0.0), ["fx"]),
+    (_set_k(1, 1, -5.0), ["fy"]),
+    (_set_k(0, 1, 0.5), ["斜切"]),
+    (_set_k(2, 2, 2.0), ["K"]),
+    (_set_k(0, 1, math.nan), ["非有限值"]),
+])
+def test_extracted_calibration_gate_matches_check_projection(tmp_path, mutate, expected):
+    if mutate is None:
+        calib = _calib(tmp_path, "none", camera="double_sphere")
+    else:
+        calib = _edit_calib(tmp_path, mutate)
+    _assert_projection_gate_matches(tmp_path, calib, expected)
+
+
+def test_parse_error_gate_matches_check_projection(tmp_path):
+    calib = tmp_path / "broken.json"
+    calib.write_text("{", encoding="utf-8")
+    _assert_projection_gate_matches(tmp_path, calib, ["标定文件解析失败", "broken.json"])
+
+
+def test_report_gate_rejects_missing_stereo_cameras(tmp_path):
+    report, findings = inspect_calibration(_calib(tmp_path), AuditConfig())
+    report.right = None
+    checked = projection.validate_projection_calibration_report(report, findings)
+    assert checked.ok is False
+    assert checked.reason == "标定文件缺少左右相机内参"
+
+
+def test_rectification_gate_matches_check_projection(tmp_path, monkeypatch):
+    original = projection._rectification
+
+    def shifted(calib, size):
+        K1, D1, R1, P1 = original(calib, size)
+        P1 = P1.copy()
+        P1[0, 3] = 5.0
+        return K1, D1, R1, P1
+
+    monkeypatch.setattr(projection, "_rectification", shifted)
+    calib = _calib(tmp_path)
+    path_check = projection.validate_projection_calibration_path(calib)
+    assert path_check.ok is False
+    assert path_check.reason and "参考原点" in path_check.reason
+    with pytest.raises(ValueError) as image_exc:
+        check_projection(_image(tmp_path), calib, _points(tmp_path), tmp_path / "img_out")
+    ds = tmp_path / "ds_rect"
+    ds.mkdir()
+    _dataset_calib(ds)
+    _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [(0, "a", *POINTS["a"])])
+    with pytest.raises(ValueError) as dataset_exc:
+        projection.check_dataset_projection(ds, tmp_path / "ds_out")
+    assert str(image_exc.value) == path_check.reason
+    assert str(dataset_exc.value) == path_check.reason

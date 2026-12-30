@@ -5,6 +5,7 @@ from dataset_tools.basic.models import (
     DatasetShapeHint,
     InspectAnomaly,
     ModalityCategory,
+    ProjectionReadinessReport,
     RawDatasetInspectReport,
     RawInspectConfig,
 )
@@ -16,6 +17,7 @@ __all__ = [
     "DatasetShapeHint",
     "InspectAnomaly",
     "ModalityCategory",
+    "ProjectionReadinessReport",
     "RawDatasetInspectReport",
     "RawInspectConfig",
     "inspect_raw_dataset",

@@ -2,23 +2,54 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
+import pty
+import re
+import shlex
+import struct
+import subprocess
+import sys
+import termios
+from io import StringIO
 from pathlib import Path
 from time import perf_counter
 
+import cv2
 import numpy as np
 import openpyxl
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 import yaml
 from PIL import Image
+from rich.console import Console
 from test_stereo_audit import _write_mp4
 from typer.testing import CliRunner
 
 from dataset_tools import RawInspectConfig, inspect_raw_dataset
+from dataset_tools.analysis.stereo.projection import check_dataset_projection, check_projection
 from dataset_tools.basic.models import ModalityCategory
 from dataset_tools.basic.probes import probe_video_fast
 from dataset_tools.cli import app
+from dataset_tools.report.basic import render_raw_inspect_report
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _plain(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def _flat(text: str) -> str:
+    return re.sub(r"[\s│┃|]+", "", _plain(text))
+
+
+def _render_plain(report) -> str:
+    buf = StringIO()
+    render_raw_inspect_report(report, console=Console(file=buf, color_system=None, width=120))
+    return buf.getvalue()
 
 
 def _write_kalibr_yaml(path: Path, width: int = 320, height: int = 240, baseline: float = 0.12) -> None:
@@ -403,20 +434,22 @@ def test_cli_inspect_default_and_verbose(tmp_path: Path):
 
     res_default = runner.invoke(app, ["inspect", str(ds)])
     assert res_default.exit_code == 0, res_default.output
-    assert "Raw Dataset Basic Inspection" in res_default.output
-    assert "内容分类汇总" in res_default.output
-    assert "其他 / 未解析文件清单" in res_default.output
-    assert "-v" in res_default.output
+    default_out = _plain(res_default.output)
+    assert "Raw Dataset Basic Inspection" in default_out
+    assert "内容分类汇总" in default_out
+    assert "其他 / 未解析文件清单" in default_out
+    assert "-v" in default_out
 
     res_verbose = runner.invoke(app, ["inspect", str(ds), "-v"])
     assert res_verbose.exit_code == 0, res_verbose.output
-    assert "fx=280.0" in res_verbose.output
-    assert "列定义:" in res_verbose.output
-    assert "前几行样本:" in res_verbose.output
-    assert "min=0.0" in res_verbose.output
-    assert "list[str](len=2)" in res_verbose.output
-    assert "[shared]" in res_verbose.output
-    assert "[1]" in res_verbose.output
+    verbose_out = _plain(res_verbose.output)
+    assert "fx=280.0" in verbose_out
+    assert "列定义:" in verbose_out
+    assert "前几行样本:" in verbose_out
+    assert "min=0.0" in verbose_out
+    assert "list[str](len=2)" in verbose_out
+    assert "[shared]" in verbose_out
+    assert "[1]" in verbose_out
 
     # Verify LeRobot feature names=[...] is not stripped by Rich markup
     lr_dir = tmp_path / "lr_cli"
@@ -439,7 +472,7 @@ def test_cli_inspect_default_and_verbose(tmp_path: Path):
     )
     res_lr = runner.invoke(app, ["inspect", str(lr_dir)])
     assert res_lr.exit_code == 0, res_lr.output
-    assert "names=[j1, j2]" in res_lr.output
+    assert "names=[j1, j2]" in _plain(res_lr.output)
 
 
 # ---------------------------------------------------------------------------
@@ -1317,3 +1350,407 @@ def test_r3_merge_fallback_preserves_collapsed_middle_sample(tmp_path: Path):
     assert grp.file_count == 9
     # Sorted: [a0, a1, a2, a3, a4, a5, a6, timestamps_a, timestamps_b] -> indices [0, 4, 8]
     assert [s.relative_path for s in grp.sampled] == ["a0.csv", "a4.csv", "timestamps_b.csv"]
+
+
+# ---------------------------------------------------------------------------
+# 3D projection readiness: inspect report, CLI, and check-projection口径
+# ---------------------------------------------------------------------------
+
+_PROJ_W, _PROJ_H = 320, 240
+_PROJ_K = [[200.0, 0.0, 160.0], [0.0, 200.0, 120.0], [0.0, 0.0, 1.0]]
+
+
+def _write_proj_calib(path: Path, *, camera: str = "pinhole", model: str = "none", **overrides) -> Path:
+    cam = {"camera_model": camera, "distortion_model": model, "K": _PROJ_K, "D": []}
+    data = {
+        "resolution": [_PROJ_W, _PROJ_H],
+        "left": dict(cam),
+        "right": dict(cam),
+        "R": np.eye(3).tolist(),
+        "t": [-0.12, 0.0, 0.0],
+        "translation_unit": "m",
+    }
+    data.update(overrides)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def _write_u8_image(path: Path, size: tuple[int, int] = (_PROJ_W, _PROJ_H)) -> Path:
+    cv2.imwrite(str(path), np.full((size[1], size[0], 3), 80, dtype=np.uint8))
+    return path
+
+
+def _run_suggested_command(command: str, out: Path) -> None:
+    args = shlex.split(command)
+    assert args[0] == "dtools"
+    result = CliRunner().invoke(app, [*args[1:], "-o", str(out)])
+    assert result.exit_code == 0, result.output
+    assert (out / "projection.csv").is_file()
+
+
+def test_inspect_projection_dataset_ready_and_command_runs(tmp_path: Path):
+    ds = _dataset_mode_dir(tmp_path / "projection_dataset")
+    _write_proj_calib(ds / "calib.json")
+    (ds / "projection_raw_labels.csv").write_text(
+        "frame_index,id,u,v\n0,p,160.0,120.0\n", encoding="utf-8"
+    )
+    report = inspect_raw_dataset(ds)
+    ready = report.projection_readiness
+    assert ready is not None
+    assert ready.ready is True
+    assert ready.mode == "dataset"
+    assert ready.calib_path == "calib.json"
+    assert ready.points_path == "projection_points.csv"
+    assert ready.suggested_command is not None
+    assert "dtools check-projection" in ready.suggested_command
+    assert ready.suggested_command in report.dataset_shape.suggested_commands
+    assert not any(a.code == "GROUP_INCONSISTENT" for a in report.anomalies)
+
+    text = _render_plain(report)
+    assert "3D 投影就绪检查" in text
+    assert "可运行（数据集目录模式）" in text
+    assert "projection_points.csv" in text
+    assert ready.suggested_command.replace(" ", "") in _flat(text)
+
+    cli = CliRunner().invoke(app, ["inspect", str(ds)])
+    assert cli.exit_code == 0, cli.output
+    cli_out = _plain(cli.output)
+    assert "3D 投影就绪检查" in cli_out
+    assert "可运行（数据集目录模式）" in cli_out
+    assert "dtools check-projection" in cli_out
+    assert ready.suggested_command.replace(" ", "") in _flat(cli.output)
+
+    _run_suggested_command(ready.suggested_command, tmp_path / "ds_out")
+
+
+def test_inspect_projection_image_missing_calib_and_ready(tmp_path: Path):
+    demo = _image_mode_dir(tmp_path / "projection_demo")
+    missing = inspect_raw_dataset(demo)
+    ready = missing.projection_readiness
+    assert ready is not None
+    assert ready.ready is False
+    assert ready.mode == "image"
+    assert ready.image_path == "left.png"
+    assert ready.points_path == "points.csv"
+    assert ready.raw_labels_path == "raw.csv"
+    assert "缺少双目标定文件" in ready.missing_items
+    assert ready.suggested_command is None
+    assert not any(a.code == "GROUP_INCONSISTENT" for a in missing.anomalies)
+    text = _render_plain(missing)
+    assert "3D 投影就绪检查" in text
+    assert "暂不可运行" in text
+    assert "缺少双目标定文件" in text
+    assert "left.png" in text and "points.csv" in text and "raw.csv" in text
+
+    cli = CliRunner().invoke(app, ["inspect", str(demo)])
+    assert cli.exit_code == 0, cli.output
+    cli_out = _plain(cli.output)
+    assert "暂不可运行" in cli_out
+    assert "缺少双目标定文件" in cli_out
+
+    _write_proj_calib(demo / "calib.json")
+    complete = inspect_raw_dataset(demo)
+    ok = complete.projection_readiness
+    assert ok is not None and ok.ready is True and ok.mode == "image"
+    assert ok.suggested_command is not None
+    assert "--calib" in ok.suggested_command
+    assert "--points" in ok.suggested_command
+    assert "--raw-labels" in ok.suggested_command
+    ready_text = _render_plain(complete)
+    assert "可运行（单帧图片模式）" in ready_text
+    assert ok.suggested_command.replace(" ", "") in _flat(ready_text)
+    _run_suggested_command(ok.suggested_command, tmp_path / "img_out")
+
+
+def _image_mode_dir(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    _write_u8_image(root / "left.png")
+    (root / "points.csv").write_text("id,x,y,z\np,0.0,0.0,1.0\n", encoding="utf-8")
+    (root / "raw.csv").write_text("id,u,v\np,160.0,120.0\n", encoding="utf-8")
+    return root
+
+
+def _dataset_mode_dir(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "projection_points.csv").write_text(
+        "frame_index,id,x,y,z\n0,p,0.0,0.0,1.0\n", encoding="utf-8"
+    )
+    return root
+
+
+@pytest.mark.parametrize(
+    ("kind", "mutate"),
+    [
+        ("dataset", "double_sphere"),
+        ("dataset", "resolution"),
+        ("dataset", "bad_R"),
+        ("image", "uint16"),
+        ("image", "size_mismatch"),
+    ],
+)
+def test_inspect_projection_invalid_reasons_match_check_projection(tmp_path: Path, kind: str, mutate: str):
+    ds = tmp_path / f"{kind}_{mutate}"
+    if kind == "dataset":
+        _dataset_mode_dir(ds)
+    else:
+        _image_mode_dir(ds)
+    calib = ds / "calib.json"
+    if mutate == "double_sphere":
+        _write_proj_calib(calib, camera="double_sphere")
+    elif mutate == "resolution":
+        _write_proj_calib(calib)
+        data = json.loads(calib.read_text(encoding="utf-8"))
+        data["right"] = dict(data["right"])
+        data["right"]["resolution"] = [640, 480]
+        # generic JSON uses top-level resolution for both unless cameras carry their own
+        data["left"] = dict(data["left"])
+        data["left"]["resolution"] = [_PROJ_W, _PROJ_H]
+        calib.write_text(json.dumps(data), encoding="utf-8")
+    elif mutate == "bad_R":
+        bad_r = np.eye(3)
+        bad_r[0, 0] = 1.2
+        _write_proj_calib(calib, R=bad_r.tolist())
+    else:
+        _write_proj_calib(calib)
+        if mutate == "uint16":
+            cv2.imwrite(str(ds / "left.png"), np.full((_PROJ_H, _PROJ_W), 1000, dtype=np.uint16))
+        elif mutate == "size_mismatch":
+            _write_u8_image(ds / "left.png", (160, 120))
+
+    report = inspect_raw_dataset(ds)
+    ready = report.projection_readiness
+    assert ready is not None
+    assert ready.ready is False
+    assert ready.issues
+    inspect_reason = ready.issues[0]
+
+    if kind == "dataset":
+        with pytest.raises(ValueError) as exc:
+            check_dataset_projection(ds, tmp_path / "bad_ds_out", calib_path=calib)
+    else:
+        with pytest.raises(ValueError) as exc:
+            check_projection(ds / "left.png", calib, ds / "points.csv", tmp_path / "bad_img_out")
+    assert inspect_reason == str(exc.value)
+    text = _render_plain(report)
+    assert "暂不可运行" in text
+    assert inspect_reason in text
+
+
+def test_inspect_unrelated_dirs_hide_projection_and_keep_csv_contract(tmp_path: Path):
+    ordinary = tmp_path / "ordinary_csv"
+    ordinary.mkdir()
+    (ordinary / "a.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (ordinary / "b.csv").write_text("a,b,c\n1,2,3\n", encoding="utf-8")
+    ordinary_rep = inspect_raw_dataset(ordinary)
+    assert ordinary_rep.projection_readiness is None
+    assert any(
+        a.code == "GROUP_INCONSISTENT" and a.message == "同组表格不一致: 列数不一致: [2, 3]"
+        for a in ordinary_rep.anomalies
+    )
+    ordinary_text = _render_plain(ordinary_rep)
+    assert "3D 投影就绪检查" not in ordinary_text
+    assert "GROUP_INCONSISTENT" in ordinary_text
+
+    lerobot = tmp_path / "lerobot_plain"
+    (lerobot / "meta").mkdir(parents=True)
+    (lerobot / "meta" / "info.json").write_text(
+        json.dumps(
+            {
+                "codebase_version": "v3.0",
+                "robot_type": "so100",
+                "fps": 30,
+                "total_episodes": 1,
+                "total_frames": 10,
+                "total_tasks": 1,
+                "features": {"observation.state": {"dtype": "float32", "shape": [2], "names": ["j1", "j2"]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    lr_rep = inspect_raw_dataset(lerobot)
+    assert lr_rep.projection_readiness is None
+    lr_text = _render_plain(lr_rep)
+    assert "3D 投影就绪检查" not in lr_text
+    cli = CliRunner().invoke(app, ["inspect", str(lerobot)])
+    assert cli.exit_code == 0, cli.output
+    assert "3D 投影就绪检查" not in _plain(cli.output)
+
+
+def _render_width(report, width: int) -> str:
+    buf = StringIO()
+    render_raw_inspect_report(report, console=Console(file=buf, color_system=None, width=width))
+    return buf.getvalue()
+
+
+def _extract_check_projection_command(text: str) -> str:
+    hits = [
+        line.strip()
+        for line in _plain(text).replace("\r", "").splitlines()
+        if line.strip().startswith("dtools check-projection")
+    ]
+    assert len(hits) == 1, text
+    command = hits[0]
+    assert "│" not in command and "╭" not in command and "╮" not in command
+    return command
+
+
+def _venv_bin() -> Path:
+    return Path(sys.executable).parent
+
+
+def _dtools_bin() -> str:
+    candidate = _venv_bin() / "dtools"
+    return str(candidate) if candidate.is_file() else "dtools"
+
+
+def _tool_env(*, columns: str | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
+    env["PATH"] = str(_venv_bin()) + os.pathsep + env.get("PATH", "")
+    env.pop("FORCE_COLOR", None)
+    if columns is not None:
+        env["COLUMNS"] = columns
+        env["LINES"] = "24"
+    return env
+
+
+def _bash_run_suggested(command: str, out: Path) -> None:
+    proc = subprocess.run(
+        ["bash", "-c", f"{command} -o {shlex.quote(str(out))}"],
+        env=_tool_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (out / "projection.csv").is_file()
+
+
+def _pty_inspect(path: Path, width: int = 80) -> str:
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, width, 0, 0))
+    proc = subprocess.Popen(
+        [_dtools_bin(), "inspect", str(path)],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=_tool_env(columns=str(width)),
+        close_fds=True,
+    )
+    os.close(slave)
+    chunks: list[bytes] = []
+    while True:
+        try:
+            data = os.read(master, 8192)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    os.close(master)
+    assert proc.wait() == 0
+    return b"".join(chunks).decode("utf-8", "replace")
+
+
+def test_inspect_projection_80col_command_is_copyable(tmp_path: Path):
+    ds = _dataset_mode_dir(tmp_path / "projection dataset with spaces")
+    _write_proj_calib(ds / "calib.json")
+    report = inspect_raw_dataset(ds)
+    ready = report.projection_readiness
+    assert ready is not None and ready.ready and ready.suggested_command
+    rendered = _render_width(report, 80)
+    extracted = _extract_check_projection_command(rendered)
+    assert extracted == ready.suggested_command
+    _bash_run_suggested(extracted, tmp_path / "ds80_out")
+
+    cli = subprocess.run(
+        [_dtools_bin(), "inspect", str(ds)],
+        env=_tool_env(columns="80"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli.returncode == 0, cli.stdout + cli.stderr
+    cli_cmd = _extract_check_projection_command(cli.stdout)
+    assert cli_cmd == ready.suggested_command
+    _bash_run_suggested(cli_cmd, tmp_path / "ds80_cli_out")
+
+    pty_cmd = _extract_check_projection_command(_pty_inspect(ds, 80))
+    assert pty_cmd == ready.suggested_command
+    _bash_run_suggested(pty_cmd, tmp_path / "ds80_pty_out")
+
+    img = _image_mode_dir(tmp_path / "img path's [demo]")
+    _write_proj_calib(img / "calib.json")
+    image_report = inspect_raw_dataset(img)
+    image_ready = image_report.projection_readiness
+    assert image_ready is not None and image_ready.ready and image_ready.suggested_command
+    image_cmd = _extract_check_projection_command(_render_width(image_report, 80))
+    assert image_cmd == image_ready.suggested_command
+    _bash_run_suggested(image_cmd, tmp_path / "img80_out")
+    image_pty_cmd = _extract_check_projection_command(_pty_inspect(img, 80))
+    assert image_pty_cmd == image_ready.suggested_command
+    _bash_run_suggested(image_pty_cmd, tmp_path / "img80_pty_out")
+
+
+def test_inspect_projection_bad_sample_row_and_empty_points_match_check_projection(tmp_path: Path):
+    bad = _dataset_mode_dir(tmp_path / "bad_row")
+    _write_proj_calib(bad / "calib.json")
+    (bad / "projection_points.csv").write_text(
+        "frame_index,id,x,y,z\n0,a,oops,0,1\n", encoding="utf-8"
+    )
+    bad_report = inspect_raw_dataset(bad)
+    bad_ready = bad_report.projection_readiness
+    assert bad_ready is not None and bad_ready.ready is False
+    assert bad_ready.suggested_command is None
+    with pytest.raises(ValueError) as bad_exc:
+        check_dataset_projection(bad, tmp_path / "bad_row_out", calib_path=bad / "calib.json")
+    assert bad_ready.issues[0] == str(bad_exc.value)
+    assert "不是数值: 'oops'" in bad_ready.issues[0]
+    assert "暂不可运行" in _render_plain(bad_report)
+
+    empty = _dataset_mode_dir(tmp_path / "empty_points")
+    _write_proj_calib(empty / "calib.json")
+    (empty / "projection_points.csv").write_bytes(b"")
+    empty_report = inspect_raw_dataset(empty)
+    empty_ready = empty_report.projection_readiness
+    assert empty_ready is not None and empty_ready.ready is False
+    with pytest.raises(ValueError) as empty_exc:
+        check_dataset_projection(empty, tmp_path / "empty_out", calib_path=empty / "calib.json")
+    assert empty_ready.issues[0] == str(empty_exc.value)
+    assert empty_ready.issues[0] == "projection_points.csv 第 1 行缺少列: frame_index, id, x, y, z"
+    assert "无法读取表头" not in "".join(empty_ready.issues)
+
+    image_empty = _image_mode_dir(tmp_path / "empty_image_points")
+    _write_proj_calib(image_empty / "calib.json")
+    (image_empty / "points.csv").write_bytes(b"")
+    image_report = inspect_raw_dataset(image_empty)
+    image_ready = image_report.projection_readiness
+    assert image_ready is not None and image_ready.ready is False
+    with pytest.raises(ValueError) as image_exc:
+        check_projection(
+            image_empty / "left.png",
+            image_empty / "calib.json",
+            image_empty / "points.csv",
+            tmp_path / "empty_img_out",
+        )
+    assert image_ready.issues[0] == str(image_exc.value)
+    assert image_ready.issues[0] == "points.csv 缺少列: id, x, y, z"
+
+
+def test_inspect_projection_corrupt_calib_matches_check_projection(tmp_path: Path):
+    ds = _dataset_mode_dir(tmp_path / "bad_calib")
+    (ds / "calib.json").write_text("{invalid json", encoding="utf-8")
+    report = inspect_raw_dataset(ds)
+    ready = report.projection_readiness
+    assert ready is not None and ready.ready is False
+    assert ready.calib_path == "calib.json"
+    assert "缺少双目标定文件" not in ready.missing_items
+    with pytest.raises(ValueError) as exc:
+        check_dataset_projection(ds, tmp_path / "bad_calib_out")
+    assert ready.issues[0] == str(exc.value)
+    assert ready.issues[0].startswith("标定文件解析失败 (calib.json):")
+    text = _render_plain(report)
+    assert "calib.json" in text
+    assert "缺少双目标定文件" not in text
+    assert ready.issues[0] in text

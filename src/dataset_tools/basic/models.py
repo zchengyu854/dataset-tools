@@ -336,6 +336,22 @@ class DatasetShapeHint(BaseModel):
     lerobot_summary: LeRobotMetaSummary | None = None
 
 
+class ProjectionReadinessReport(BaseModel):
+    """Whether a directory can run dtools check-projection, and why."""
+
+    ready: bool
+    mode: Literal["dataset", "image", "unknown"]
+    calib_path: str | None = None
+    image_path: str | None = None
+    points_path: str | None = None
+    raw_labels_path: str | None = None
+    rect_labels_path: str | None = None
+    frames_path: str | None = None
+    missing_items: list[str] = Field(default_factory=list)
+    issues: list[str] = Field(default_factory=list)
+    suggested_command: str | None = None
+
+
 class RawDatasetInspectReport(BaseModel):
     target_name: str
     target_path: str
@@ -361,3 +377,4 @@ class RawDatasetInspectReport(BaseModel):
     text_groups: list[TextGroupReport] = Field(default_factory=list)
     other_groups: list[OtherFileGroupInfo] = Field(default_factory=list)
     anomalies: list[InspectAnomaly] = Field(default_factory=list)
+    projection_readiness: ProjectionReadinessReport | None = None

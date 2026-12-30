@@ -39,12 +39,13 @@ from dataset_tools.basic.probes import (
     TABULAR_PROBE_ERRORS,
     TEXT_PROBE_ERRORS,
     VIDEO_PROBE_ERRORS,
+    calibration_summary_from_report,
     check_image_group_consistency,
     check_numpy_group_consistency,
     check_structured_group_consistency,
     check_tabular_group_consistency,
     check_video_group_consistency,
-    probe_calibration_fast,
+    inspect_calibration_parsed,
     probe_image_fast,
     probe_numpy_fast,
     probe_structured_fast,
@@ -53,6 +54,10 @@ from dataset_tools.basic.probes import (
     probe_timestamp_with_prefix,
     probe_video_fast,
     tabular_is_pure_timestamps,
+)
+from dataset_tools.basic.projection_readiness import (
+    assess_projection_readiness,
+    projection_tabular_role,
 )
 from dataset_tools.basic.scanner import ScannedFile, ScannedGroup, extension_hint, scan_target
 from dataset_tools.common.sampling import select_sample_indices
@@ -168,6 +173,22 @@ def _record_inconsistencies(
         anomalies.append(InspectAnomaly(code="GROUP_INCONSISTENT", path=f"{directory}/*{extension}", message=f"{prefix}: {msg}"))
 
 
+def _tabular_consistency_by_projection_role(sampled: list[TabularFileInfo]) -> list[str]:
+    """Keep ordinary CSV groups intact, and compare projection roles separately."""
+    ordinary: list[TabularFileInfo] = []
+    by_role: dict[str, list[TabularFileInfo]] = defaultdict(list)
+    for info in sampled:
+        role = projection_tabular_role(info.relative_path, [col.name for col in info.columns])
+        if role is None:
+            ordinary.append(info)
+        else:
+            by_role[role].append(info)
+    issues = check_tabular_group_consistency(ordinary)
+    for items in by_role.values():
+        issues.extend(check_tabular_group_consistency(items))
+    return issues
+
+
 def _probe_groups[TFile, TGroup: BaseGroupReport](
     groups: list[ScannedGroup],
     *,
@@ -223,6 +244,7 @@ def inspect_raw_dataset(path: str | Path, config: RawInspectConfig | None = None
     prefetched_by_path: dict[str, FilePrefix] = {}
 
     calibrations: list[CalibrationSummaryInfo] = []
+    parsed_calibrations: dict[str, tuple[Any, Any]] = {}
     timestamps: list[TimestampSummaryInfo] = []
     fallback_files: list[ScannedFile] = list(scan.overflow_files)
 
@@ -237,7 +259,9 @@ def inspect_raw_dataset(path: str | Path, config: RawInspectConfig | None = None
 
     # 1. Specialize calibration and filename-matched timestamp candidates
     for sf in scan.calib_candidates:
-        cal_info = probe_calibration_fast(sf.abs_path, sf.relative_path, sf.size_bytes)
+        cal, findings = inspect_calibration_parsed(sf.abs_path)
+        parsed_calibrations[str(sf.abs_path.resolve())] = (cal, findings)
+        cal_info = calibration_summary_from_report(cal, sf.relative_path, sf.size_bytes)
         if cal_info is not None:
             calibrations.append(cal_info)
             _add_cat_stat(ModalityCategory.CALIBRATION, sf.extension, 1, sf.size_bytes)
@@ -351,7 +375,7 @@ def inspect_raw_dataset(path: str | Path, config: RawInspectConfig | None = None
                 tgrp.sampled = remaining_sampled
                 if tgrp.file_count <= 0:
                     continue
-        inconsistencies = check_tabular_group_consistency(tgrp.sampled)
+        inconsistencies = _tabular_consistency_by_projection_role(tgrp.sampled)
         _record_inconsistencies(anomalies, tgrp.directory, tgrp.extension, "同组表格不一致", inconsistencies)
         tgrp.inconsistencies = inconsistencies
         kept_tabular.append(tgrp)
@@ -394,6 +418,22 @@ def inspect_raw_dataset(path: str | Path, config: RawInspectConfig | None = None
         video_groups=probed[ModalityCategory.VIDEO], image_groups=probed[ModalityCategory.IMAGE],
         calibrations=calibrations, parsed_json_cache=parsed_json_cache, anomalies=anomalies,
     )
+    projection_readiness, _ = assess_projection_readiness(
+        root=scan.root if scan.input_kind == "directory" else target.parent,
+        input_kind=scan.input_kind,
+        calibrations=calibrations,
+        parsed_calibrations=parsed_calibrations,
+        calib_candidate_paths=[sf.abs_path for sf in scan.calib_candidates],
+        tabular_groups=probed[ModalityCategory.TABULAR],
+        image_groups=probed[ModalityCategory.IMAGE],
+    )
+    if (
+        projection_readiness is not None
+        and projection_readiness.ready
+        and projection_readiness.suggested_command
+        and projection_readiness.suggested_command not in shape_hint.suggested_commands
+    ):
+        shape_hint.suggested_commands.append(projection_readiness.suggested_command)
 
     return RawDatasetInspectReport(
         target_name=target.name, target_path=str(target),
@@ -409,4 +449,5 @@ def inspect_raw_dataset(path: str | Path, config: RawInspectConfig | None = None
         numpy_groups=probed[ModalityCategory.NUMPY], calibrations=calibrations,
         timestamps=timestamps, text_groups=probed[ModalityCategory.TEXT],
         other_groups=other_groups, anomalies=anomalies,
+        projection_readiness=projection_readiness,
     )

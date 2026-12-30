@@ -278,54 +278,153 @@ def _read_image(path: Path) -> np.ndarray:
     return image
 
 
-def _load_calibration(path: Path, config: AuditConfig) -> CalibrationReport:
-    calib, findings = inspect_calibration(path, config)
+@dataclass(frozen=True)
+class ProjectionCalibrationCheck:
+    """Structured projection-calibration gate result for inspect and check-projection."""
+
+    ok: bool
+    reason: str | None = None
+    calib: CalibrationReport | None = None
+    size: tuple[int, int] | None = None
+    K1: np.ndarray | None = field(default=None, repr=False, compare=False)
+    D1: np.ndarray | None = field(default=None, repr=False, compare=False)
+    R1: np.ndarray | None = field(default=None, repr=False, compare=False)
+    P1: np.ndarray | None = field(default=None, repr=False, compare=False)
+
+
+def _calibration_reject(
+    reason: str, calib: CalibrationReport | None = None
+) -> ProjectionCalibrationCheck:
+    return ProjectionCalibrationCheck(ok=False, reason=reason, calib=calib)
+
+
+def validate_projection_calibration_report(
+    calib: CalibrationReport | None,
+    findings: Sequence[Any],
+) -> ProjectionCalibrationCheck:
+    """Check a parsed calibration report against the projection gates. No file I/O."""
     if calib is None:
-        raise ValueError(findings[0].message)
+        return _calibration_reject(findings[0].message)
     if calib.left is None or calib.right is None:
-        raise ValueError("标定文件缺少左右相机内参")
+        return _calibration_reject("标定文件缺少左右相机内参", calib)
     for cam in (calib.left, calib.right):
         model = (cam.camera_model, cam.distortion_model)
         sizes = _DISTORTION_SIZES.get(model)
         if sizes is None:
-            raise ValueError(f"不支持的相机模型 {model[0]}+{model[1]}（{cam.name}）")
+            return _calibration_reject(
+                f"不支持的相机模型 {model[0]}+{model[1]}（{cam.name}）", calib
+            )
         if len(cam.D) not in sizes:
-            raise ValueError(f"{cam.name} 的 {model[1]} 畸变系数数量无效: {len(cam.D)}")
+            return _calibration_reject(
+                f"{cam.name} 的 {model[1]} 畸变系数数量无效: {len(cam.D)}", calib
+            )
         if model[1] in {"none", "zero"} and any(cam.D):
-            raise ValueError(f"{cam.name} 声明为 {model[1]} 畸变，但畸变系数非零")
+            return _calibration_reject(
+                f"{cam.name} 声明为 {model[1]} 畸变，但畸变系数非零", calib
+            )
         K = np.asarray(cam.K if cam._raw_K is None else cam._raw_K, float)
         if not np.isfinite(K).all() or not np.isfinite(cam.D).all():
-            raise ValueError(f"{cam.name} 的内参或畸变系数含非有限值")
+            return _calibration_reject(f"{cam.name} 的内参或畸变系数含非有限值", calib)
         for label, focal in (("fx", K[0, 0]), ("fy", K[1, 1])):
             if focal <= 0:
-                raise ValueError(f"{cam.name} 的焦距 {label} 必须为正，收到 {focal:g}")
+                return _calibration_reject(
+                    f"{cam.name} 的焦距 {label} 必须为正，收到 {focal:g}", calib
+                )
         if K[0, 1] != 0:
-            raise ValueError(f"{cam.name} 的内参矩阵 K 含非零斜切系数 {K[0, 1]:g}")
+            return _calibration_reject(
+                f"{cam.name} 的内参矩阵 K 含非零斜切系数 {K[0, 1]:g}", calib
+            )
         if K[1, 0] != 0 or K[2, 0] != 0 or K[2, 1] != 0 or K[2, 2] != 1:
-            raise ValueError(f"{cam.name} 的内参矩阵 K 形式无效: {K.tolist()}")
+            return _calibration_reject(
+                f"{cam.name} 的内参矩阵 K 形式无效: {K.tolist()}", calib
+            )
     left, right = calib.left, calib.right
     if left.camera_model != right.camera_model:
-        raise ValueError("左右相机模型不一致")
+        return _calibration_reject("左右相机模型不一致", calib)
     if (left.width, left.height) != (right.width, right.height):
-        raise ValueError(
+        return _calibration_reject(
             f"左右目标定分辨率不同: {left.name} {left.width}x{left.height}, "
-            f"{right.name} {right.width}x{right.height}"
+            f"{right.name} {right.width}x{right.height}",
+            calib,
         )
     if calib.R is None or calib.t is None:
-        raise ValueError("标定文件缺少左右目外参 R/t")
+        return _calibration_reject("标定文件缺少左右目外参 R/t", calib)
     failure = next((f for f in findings if f.severity == Severity.FAIL), None)
     if failure is not None:
-        raise ValueError(failure.message)
+        return _calibration_reject(failure.message, calib)
     if not np.isfinite(calib.R).all() or not np.isfinite(calib.t).all():
-        raise ValueError("标定外参含非有限值")
+        return _calibration_reject("标定外参含非有限值", calib)
     R = np.asarray(calib.R, float).reshape(3, 3)
     det = float(np.linalg.det(R))
     if not (
         np.allclose(R.T @ R, np.eye(3), rtol=0, atol=1e-4)
         and np.isclose(det, 1.0, rtol=0, atol=1e-4)
     ):
-        raise ValueError(f"外参 R 不是有效旋转矩阵（需满足 RᵀR≈I 且 det(R)≈+1，det(R)={det:.6g}）")
-    return calib
+        return _calibration_reject(
+            f"外参 R 不是有效旋转矩阵（需满足 RᵀR≈I 且 det(R)≈+1，det(R)={det:.6g}）",
+            calib,
+        )
+    return ProjectionCalibrationCheck(ok=True, calib=calib)
+
+
+def validate_projection_rectification(
+    calib: CalibrationReport, size: tuple[int, int]
+) -> ProjectionCalibrationCheck:
+    """Run stereo rectification and check R1/P1 gates used by projection."""
+    K1, D1, R1, P1 = _rectification(calib, size)
+    for name, matrix in (("R1", R1), ("P1", P1)):
+        if not np.isfinite(matrix).all():
+            return _calibration_reject(f"校正矩阵 {name} 含非有限值", calib)
+    if P1[0, 0] <= 0 or P1[1, 1] <= 0:
+        return _calibration_reject(
+            f"校正矩阵 P1 的焦距无效: fx={P1[0, 0]:g}, fy={P1[1, 1]:g}", calib
+        )
+    if not np.allclose(P1[:, 3], 0, rtol=0, atol=1e-9):
+        return _calibration_reject(
+            f"左目投影矩阵 P1 不满足参考原点约定，第四列为 {P1[:, 3].tolist()}",
+            calib,
+        )
+    return ProjectionCalibrationCheck(
+        ok=True, calib=calib, size=size, K1=K1, D1=D1, R1=R1, P1=P1
+    )
+
+
+def validate_projection_calibration_path(
+    path: str | Path,
+    config: AuditConfig | None = None,
+    *,
+    size: tuple[int, int] | None = None,
+) -> ProjectionCalibrationCheck:
+    """Load a calibration file and apply the same gates as check-projection.
+
+    ``size`` defaults to the left-camera calibration resolution (dataset mode).
+    Pass the raw left-image size for single-image mode after the resolution check.
+    """
+    calib, findings = inspect_calibration(Path(path), config or AuditConfig())
+    checked = validate_projection_calibration_report(calib, findings)
+    if not checked.ok or checked.calib is None or checked.calib.left is None:
+        return checked
+    rect_size = size if size is not None else (checked.calib.left.width, checked.calib.left.height)
+    rectified = validate_projection_rectification(checked.calib, rect_size)
+    if not rectified.ok:
+        return rectified
+    return ProjectionCalibrationCheck(
+        ok=True,
+        calib=checked.calib,
+        size=rect_size,
+        K1=rectified.K1,
+        D1=rectified.D1,
+        R1=rectified.R1,
+        P1=rectified.P1,
+    )
+
+
+def _load_calibration(path: Path, config: AuditConfig) -> CalibrationReport:
+    calib, findings = inspect_calibration(path, config)
+    checked = validate_projection_calibration_report(calib, findings)
+    if not checked.ok or checked.calib is None:
+        raise ValueError(checked.reason)
+    return checked.calib
 
 
 def _rectification(
@@ -867,15 +966,16 @@ def _validate_threshold(threshold: float | None) -> None:
 def _prepare_rectification(
     calib: CalibrationReport, size: tuple[int, int]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    K1, D1, R1, P1 = _rectification(calib, size)
-    for name, matrix in (("R1", R1), ("P1", P1)):
-        if not np.isfinite(matrix).all():
-            raise ValueError(f"校正矩阵 {name} 含非有限值")
-    if P1[0, 0] <= 0 or P1[1, 1] <= 0:
-        raise ValueError(f"校正矩阵 P1 的焦距无效: fx={P1[0, 0]:g}, fy={P1[1, 1]:g}")
-    if not np.allclose(P1[:, 3], 0, rtol=0, atol=1e-9):
-        raise ValueError(f"左目投影矩阵 P1 不满足参考原点约定，第四列为 {P1[:, 3].tolist()}")
-    return K1, D1, R1, P1
+    checked = validate_projection_rectification(calib, size)
+    if (
+        not checked.ok
+        or checked.K1 is None
+        or checked.D1 is None
+        or checked.R1 is None
+        or checked.P1 is None
+    ):
+        raise ValueError(checked.reason)
+    return checked.K1, checked.D1, checked.R1, checked.P1
 
 
 def _projection_row_values(

@@ -783,8 +783,14 @@ def probe_numpy_fast(path: Path, rel_path: str, size_bytes: int, *, collect_deta
 # ---------------------------------------------------------------------------
 
 
-def probe_calibration_fast(path: Path, rel_path: str, size_bytes: int) -> CalibrationSummaryInfo | None:
-    cal, _ = inspect_calibration(path, AuditConfig())
+def inspect_calibration_parsed(path: Path) -> tuple[Any, Any]:
+    """Parse a calibration file once and keep findings for later projection gates."""
+    return inspect_calibration(path, AuditConfig())
+
+
+def calibration_summary_from_report(
+    cal: Any, rel_path: str, size_bytes: int
+) -> CalibrationSummaryInfo | None:
     if cal is None:
         return None
 
@@ -813,6 +819,11 @@ def probe_calibration_fast(path: Path, rel_path: str, size_bytes: int) -> Calibr
         t=[round(float(x), 6) for x in cal.t] if cal.t else None,
         rectifiable=cal.rectifiable, rectify_backend=cal.rectify_backend,
     )
+
+
+def probe_calibration_fast(path: Path, rel_path: str, size_bytes: int) -> CalibrationSummaryInfo | None:
+    cal, _ = inspect_calibration_parsed(path)
+    return calibration_summary_from_report(cal, rel_path, size_bytes)
 
 
 def tabular_is_pure_timestamps(info: TabularFileInfo) -> bool:
