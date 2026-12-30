@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1130,3 +1131,109 @@ def test_dataset_mode_preserves_pngs_protects_inputs_and_legacy_missing_options(
     img = _image(tmp_path)
     assert runner.invoke(app, ["check-projection", str(img)]).exit_code == 2
     assert runner.invoke(app, ["check-projection", str(img), "--calib", str(ds / "calib.json")]).exit_code == 2
+
+
+@pytest.mark.parametrize(("filename", "payload", "expected_line"), [
+    # Exact acceptance repro case (LF)
+    ("projection_points.csv", b"frame_index,id,x,y,z\n2,tip,0,0,1\n3,\xff,0,0,1\n", "第3行"),
+    # BOM + CRLF + multiline quoted field before invalid byte
+    (
+        "projection_raw_labels.csv",
+        b'\xef\xbb\xbfframe_index,id,u,v\r\n1,"a\r\nb",10,20\r\n2,\xff,10,20\r\n',
+        "第4行",
+    ),
+    # Invalid byte inside a multiline quoted field (bare CR line endings)
+    (
+        "projection_rect_labels.csv",
+        b'frame_index,id,u,v\r1,"line1\r\xff",10,20\r',
+        "第3行",
+    ),
+    # Frames manifest bad UTF-8
+    ("projection_frames.csv", b"frame_index\n0\n1\n\xff\n", "第4行"),
+    # BOM immediately followed by newline and invalid byte
+    ("projection_points.csv", b"\xef\xbb\xbf\n\xff\n", "第2行"),
+    # Chunk boundary: trailing CR (byte 65535) split from LF (byte 65536) before bad UTF-8
+    (
+        "projection_points.csv",
+        b"frame_index,id,x,y,z\n0," + b"a" * (65535 - 29) + b",0,0,1\r\n1,\xff,0,0,1\n",
+        "第3行",
+    ),
+    # Chunk boundary: truncated multibyte UTF-8 byte (byte 65535) split before LF (byte 65536)
+    (
+        "projection_points.csv",
+        b"frame_index,id,x,y,z\n0," + b"a" * (65535 - 23) + b"\xc3\n1,ok,0,0,1\n",
+        "第2行",
+    ),
+])
+def test_dataset_mode_bad_utf8_reports_file_and_physical_line(
+    tmp_path, filename, payload, expected_line
+):
+    ds = tmp_path / "ds_utf8"
+    ds.mkdir()
+    _dataset_calib(ds)
+    _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [(0, "ok", *POINTS["a"])])
+    (ds / filename).write_bytes(payload)
+    out = tmp_path / "out_utf8"
+    res = CliRunner().invoke(app, ["check-projection", str(ds), "-o", str(out)])
+    assert res.exit_code == 1, res.output
+    flat = "".join(res.output.split())
+    assert filename in flat
+    assert expected_line in flat
+    assert "UTF-8" in flat
+    assert not out.exists()
+
+
+def test_dataset_mode_bom_multiline_header_lines_and_huge_frame_index(tmp_path):
+    runner = CliRunner()
+
+    # Valid BOM + multiline quoted field still works normally
+    ds_ok = tmp_path / "ds_ok"
+    ds_ok.mkdir()
+    _dataset_calib(ds_ok)
+    (ds_ok / "projection_points.csv").write_bytes(
+        b'\xef\xbb\xbfframe_index,id,x,y,z\n2,"tip\nend",0,0,1\n'
+    )
+    out_ok = tmp_path / "out_ok"
+    res_ok = runner.invoke(app, ["check-projection", str(ds_ok), "-o", str(out_ok)])
+    assert res_ok.exit_code == 0, res_ok.output
+    rows = _read_dataset_csv(out_ok)
+    assert len(rows) == 1 and rows[0]["frame_index"] == "2" and rows[0]["id"] == "tip\nend"
+
+    # Missing/duplicate header columns and empty file report line 1 in dataset mode
+    header_cases = [
+        ("projection_points.csv", b"frame_index,id,x,y\n", "缺少列"),
+        ("projection_points.csv", b"frame_index,id,x,y,z,x\n", "重复列名"),
+        ("projection_points.csv", b"", "缺少列"),
+        ("projection_frames.csv", b"frame_index,frame_index\n", "重复列名"),
+        ("projection_frames.csv", b"other\n", "缺少列"),
+    ]
+    for i, (filename, content, expected_msg) in enumerate(header_cases):
+        ds = tmp_path / f"hdr_{i}"
+        ds.mkdir()
+        _dataset_calib(ds)
+        _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [(0, "ok", *POINTS["a"])])
+        (ds / filename).write_bytes(content)
+        out = tmp_path / f"hdr_out_{i}"
+        res = runner.invoke(app, ["check-projection", str(ds), "-o", str(out)])
+        assert res.exit_code == 1, (filename, content, res.output)
+        flat = "".join(res.output.split())
+        assert filename in flat and "第1行" in flat and expected_msg in flat
+        assert not out.exists()
+
+    # Pure-digit frame_index exceeding Python int conversion limit reports file and line
+    huge = "9" * (sys.get_int_max_str_digits() + 1)
+    for filename, header, row in (
+        ("projection_points.csv", "frame_index,id,x,y,z", (huge, "a", 0, 0, 1)),
+        ("projection_frames.csv", "frame_index", (huge,)),
+    ):
+        ds = tmp_path / f"huge_{filename}"
+        ds.mkdir()
+        _dataset_calib(ds)
+        _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [(0, "ok", *POINTS["a"])])
+        _csv(ds / filename, header, [row])
+        out = tmp_path / f"huge_out_{filename}"
+        res = runner.invoke(app, ["check-projection", str(ds), "-o", str(out)])
+        assert res.exit_code == 1, (filename, res.output)
+        flat = "".join(res.output.split())
+        assert filename in flat and "第2行" in flat and "上限" in flat
+        assert not out.exists()

@@ -157,7 +157,7 @@ print(report.overall_status, report.calibration.baseline_m)
 
 ### 3D 点投影审计：`dtools check-projection`
 
-支持**单帧图片模式**（输出 CSV 和三张叠图）与**数据集目录模式**（纯数值检查，只写 `projection.csv`，不打开或解码媒体文件）。
+支持**单帧图片模式**（输出 CSV、两张叠图和一张校正图）与**数据集目录模式**（纯数值检查，只写 `projection.csv`，不打开或解码媒体文件）。
 
 ```bash
 # 单帧图片模式

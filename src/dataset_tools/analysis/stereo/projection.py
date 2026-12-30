@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
 import io
 import math
@@ -169,25 +170,69 @@ def parse_crop(text: str) -> tuple[int, int, int, int]:
     return x0, y0, w, h
 
 
+def _advance_line_count(data: bytes, line: int, pending_cr: bool) -> tuple[int, bool]:
+    if not data:
+        return line, pending_cr
+    if pending_cr and data.startswith(b"\n"):
+        data = data[1:]
+    if not data:
+        return line, False
+    crlf = data.count(b"\r\n")
+    line += data.count(b"\n") + data.count(b"\r") - crlf
+    return line, data.endswith(b"\r")
+
+
+def _find_utf8_error(path: Path) -> tuple[int, UnicodeDecodeError]:
+    decoder = codecs.getincrementaldecoder("utf-8-sig")(errors="strict")
+    line = 1
+    pending_cr = False
+    with path.open("rb") as handle:
+        while chunk := handle.read(65536):
+            try:
+                decoder.decode(chunk, final=False)
+            except UnicodeDecodeError as exc:
+                line, _ = _advance_line_count(exc.object[: exc.start], line, pending_cr)
+                return line, exc
+            line, pending_cr = _advance_line_count(chunk, line, pending_cr)
+    try:
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError as exc:
+        return line, exc
+    raise RuntimeError(f"无法定位 {path.name} 的 UTF-8 解码错误")
+
+
+def _utf8_decode_error(path: Path) -> ValueError:
+    error_line, exc = _find_utf8_error(path)
+    return ValueError(f"{path.name} 第 {error_line} 行存在非法 UTF-8 编码: {exc.reason}")
+
+
 def _read_header(
-    reader: Any, path: Path, required: tuple[str, ...]
+    reader: Any, path: Path, required: tuple[str, ...], *, include_line: bool = False
 ) -> tuple[list[str], dict[str, int]]:
     header = [name.strip() for name in next(reader, [])]
+    header_line = 1
     if "" in header:
         raise ValueError(f"{path.name} 第 {reader.line_num} 行存在空列名")
     duplicates = [name for name, count in Counter(header).items() if count > 1]
     if duplicates:
-        raise ValueError(f"{path.name} 存在重复列名: {', '.join(duplicates)}")
+        location = f"第 {header_line} 行" if include_line else ""
+        raise ValueError(f"{path.name} {location}存在重复列名: {', '.join(duplicates)}")
     missing = [c for c in required if c not in header]
     if missing:
-        raise ValueError(f"{path.name} 缺少列: {', '.join(missing)}")
+        location = f"第 {header_line} 行" if include_line else ""
+        raise ValueError(f"{path.name} {location}缺少列: {', '.join(missing)}")
     return header, {c: header.index(c) for c in required}
 
 
 def _parse_frame_index(text: str, path: Path, line: int) -> int:
     if not text or not text.isascii() or not text.isdigit():
         raise ValueError(f"{path.name} 第 {line} 行 frame_index 必须是非负整数，收到 {text!r}")
-    return int(text)
+    try:
+        return int(text)
+    except ValueError as exc:
+        raise ValueError(
+            f"{path.name} 第 {line} 行 frame_index 超出整数转换上限: {exc}"
+        ) from None
 
 
 def _read_table(path: Path, columns: tuple[str, ...]) -> dict[str, np.ndarray]:
@@ -232,44 +277,49 @@ def _read_dataset_table(
     path: Path, columns: tuple[str, ...]
 ) -> dict[tuple[int, str], tuple[np.ndarray, int]]:
     table: dict[tuple[int, str], tuple[np.ndarray, int]] = {}
-    with path.open(newline="", encoding="utf-8-sig") as handle:
-        reader = csv.reader(handle, strict=True)
-        line = 1
-        try:
-            header, index = _read_header(reader, path, ("frame_index", "id", *columns))
-            while True:
-                line = reader.line_num + 1
-                row = next(reader, None)
-                if row is None:
-                    break
-                if not row:
-                    continue
-                if len(row) != len(header):
-                    raise ValueError(
-                        f"{path.name} 第 {line} 行有 {len(row)} 个字段，表头有 {len(header)} 列"
-                    )
-                frame_idx = _parse_frame_index(row[index["frame_index"]].strip(), path, line)
-                point_id = row[index["id"]].strip()
-                if not point_id:
-                    raise ValueError(f"{path.name} 第 {line} 行缺少 id")
-                key = (frame_idx, point_id)
-                if key in table:
-                    raise ValueError(
-                        f"{path.name} 第 {line} 行存在重复 (frame_index={frame_idx}, id={point_id})"
-                    )
-                values = []
-                for c in columns:
-                    text = row[index[c]].strip()
-                    try:
-                        values.append(float(text) if text else math.nan)
-                    except ValueError:
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as handle:
+            reader = csv.reader(handle, strict=True)
+            line = 1
+            try:
+                header, index = _read_header(
+                    reader, path, ("frame_index", "id", *columns), include_line=True
+                )
+                while True:
+                    line = reader.line_num + 1
+                    row = next(reader, None)
+                    if row is None:
+                        break
+                    if not row:
+                        continue
+                    if len(row) != len(header):
                         raise ValueError(
-                            f"{path.name} 第 {line} 行 (frame_index={frame_idx}, id={point_id}) "
-                            f"的 {c} 不是数值: {text!r}"
-                        ) from None
-                table[key] = (np.array(values, dtype=np.float64), line)
-        except csv.Error as exc:
-            raise ValueError(f"{path.name} 第 {line} 行 CSV 格式错误: {exc}") from None
+                            f"{path.name} 第 {line} 行有 {len(row)} 个字段，表头有 {len(header)} 列"
+                        )
+                    frame_idx = _parse_frame_index(row[index["frame_index"]].strip(), path, line)
+                    point_id = row[index["id"]].strip()
+                    if not point_id:
+                        raise ValueError(f"{path.name} 第 {line} 行缺少 id")
+                    key = (frame_idx, point_id)
+                    if key in table:
+                        raise ValueError(
+                            f"{path.name} 第 {line} 行存在重复 (frame_index={frame_idx}, id={point_id})"
+                        )
+                    values = []
+                    for c in columns:
+                        text = row[index[c]].strip()
+                        try:
+                            values.append(float(text) if text else math.nan)
+                        except ValueError:
+                            raise ValueError(
+                                f"{path.name} 第 {line} 行 (frame_index={frame_idx}, id={point_id}) "
+                                f"的 {c} 不是数值: {text!r}"
+                            ) from None
+                    table[key] = (np.array(values, dtype=np.float64), line)
+            except csv.Error as exc:
+                raise ValueError(f"{path.name} 第 {line} 行 CSV 格式错误: {exc}") from None
+    except UnicodeDecodeError:
+        raise _utf8_decode_error(path) from None
     return table
 
 
@@ -277,30 +327,33 @@ def _read_frames_file(path: Path | None) -> set[int]:
     if path is None:
         return set()
     frames: set[int] = set()
-    with path.open(newline="", encoding="utf-8-sig") as handle:
-        reader = csv.reader(handle, strict=True)
-        line = 1
-        try:
-            header, index = _read_header(reader, path, ("frame_index",))
-            while True:
-                line = reader.line_num + 1
-                row = next(reader, None)
-                if row is None:
-                    break
-                if not row:
-                    continue
-                if len(row) != len(header):
-                    raise ValueError(
-                        f"{path.name} 第 {line} 行有 {len(row)} 个字段，表头有 {len(header)} 列"
-                    )
-                frame_idx = _parse_frame_index(row[index["frame_index"]].strip(), path, line)
-                if frame_idx in frames:
-                    raise ValueError(
-                        f"{path.name} 第 {line} 行存在重复 frame_index={frame_idx}"
-                    )
-                frames.add(frame_idx)
-        except csv.Error as exc:
-            raise ValueError(f"{path.name} 第 {line} 行 CSV 格式错误: {exc}") from None
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as handle:
+            reader = csv.reader(handle, strict=True)
+            line = 1
+            try:
+                header, index = _read_header(reader, path, ("frame_index",), include_line=True)
+                while True:
+                    line = reader.line_num + 1
+                    row = next(reader, None)
+                    if row is None:
+                        break
+                    if not row:
+                        continue
+                    if len(row) != len(header):
+                        raise ValueError(
+                            f"{path.name} 第 {line} 行有 {len(row)} 个字段，表头有 {len(header)} 列"
+                        )
+                    frame_idx = _parse_frame_index(row[index["frame_index"]].strip(), path, line)
+                    if frame_idx in frames:
+                        raise ValueError(
+                            f"{path.name} 第 {line} 行存在重复 frame_index={frame_idx}"
+                        )
+                    frames.add(frame_idx)
+            except csv.Error as exc:
+                raise ValueError(f"{path.name} 第 {line} 行 CSV 格式错误: {exc}") from None
+    except UnicodeDecodeError:
+        raise _utf8_decode_error(path) from None
     return frames
 
 
