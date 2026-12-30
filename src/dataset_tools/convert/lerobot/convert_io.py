@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import orjson
 
@@ -163,18 +163,25 @@ def resolve_path(path: str | Path) -> Path:
     return Path(path).expanduser().resolve()
 
 
-def _ancestor_strings(path: Path) -> set[str]:
-    return {str(path), *(str(p) for p in path.parents)}
+def _ancestor_paths(path: Path) -> set[Path]:
+    return {path, *path.parents}
 
 
 def _matching_candidate(
-    root: str,
-    candidate_ancestors: tuple[tuple[Path, set[str]], ...],
+    root: Path,
+    candidate_ancestors: tuple[tuple[Path, set[Path]], ...],
 ) -> Path | None:
     for candidate, ancestors in candidate_ancestors:
         if root in ancestors:
             return candidate
     return None
+
+
+def _refuse_protected_output(output_json: str | Path, candidate: Path, dataset_root: Path) -> NoReturn:
+    raise ValueError(
+        f"Refusing to write inspection report inside protected dataset directory: "
+        f"{output_json} (resolved: {candidate}, dataset: {dataset_root})"
+    )
 
 
 def validate_inspect_output_path(
@@ -198,9 +205,9 @@ def validate_inspect_output_path(
     if raw.is_dir() or full_resolved.is_dir():
         raise ValueError(f"Output report path is a directory, not a file: {output_json}")
 
-    raw_ancestors = _ancestor_strings(raw_abs)
-    parent_ancestors = _ancestor_strings(parent_resolved)
-    full_ancestors = _ancestor_strings(full_resolved)
+    raw_ancestors = _ancestor_paths(raw_abs)
+    parent_ancestors = _ancestor_paths(parent_resolved)
+    full_ancestors = _ancestor_paths(full_resolved)
     all_ancestors = raw_ancestors | parent_ancestors | full_ancestors
     candidate_ancestors = (
         (raw_abs, raw_ancestors),
@@ -208,38 +215,49 @@ def validate_inspect_output_path(
         (full_resolved, full_ancestors),
     )
 
-    parent_cache: dict[str, str] = {}
+    parent_cache: dict[str, tuple[Path, bool]] = {}
+    is_posix = os.name == "posix"
     islink = os.path.islink
-    realpath = os.path.realpath
     abspath = os.path.abspath
     split = os.path.split
-    join = os.path.join
     fspath = os.fspath
-    sep = os.sep
     for root_item in protected_roots:
-        r_str = fspath(root_item)
-        if r_str.startswith(sep) and "/." not in r_str and "//" not in r_str:
-            r_abs = r_str.rstrip(sep) or sep
-        else:
-            r_abs = abspath(r_str)
-        if r_abs in raw_ancestors:
-            raise ValueError(
-                f"Refusing to write inspection report inside protected dataset directory: "
-                f"{output_json} (resolved: {raw_abs}, dataset: {r_abs})"
-            )
-        parent_dir, name = split(r_abs)
-        parent_real = parent_cache.get(parent_dir)
-        if parent_real is None:
-            parent_real = realpath(parent_dir)
-            parent_cache[parent_dir] = parent_real
-        joined = join(parent_real, name) if name else parent_real
-        r_resolved = realpath(joined) if islink(joined) else joined
+        root_path = root_item if isinstance(root_item, Path) else Path(root_item)
+        raw_root = fspath(root_path)
+        is_simple = root_path.is_absolute() and (
+            ".." not in raw_root or ".." not in root_path.parts
+        )
+        if is_simple and is_posix:
+            parent_str, name = split(raw_root)
+            if name:
+                cached = parent_cache.get(parent_str)
+                if cached is None:
+                    parent_path = root_path.parent
+                    parent_real = parent_path.resolve()
+                    cached = (parent_real, parent_real == parent_path)
+                    parent_cache[parent_str] = cached
+                parent_real, parent_unchanged = cached
+                joined = root_path if parent_unchanged else (parent_real / name)
+                r_resolved = joined.resolve() if islink(joined) else joined
+                if r_resolved is root_path:
+                    if root_path in all_ancestors:
+                        matched = _matching_candidate(root_path, candidate_ancestors) or full_resolved
+                        _refuse_protected_output(output_json, matched, root_path)
+                    continue
+                if root_path in raw_ancestors:
+                    _refuse_protected_output(output_json, raw_abs, root_path)
+                if r_resolved in all_ancestors:
+                    matched = _matching_candidate(r_resolved, candidate_ancestors) or full_resolved
+                    _refuse_protected_output(output_json, matched, r_resolved)
+                continue
+
+        r_lexical = root_path if is_simple else Path(abspath(root_path))
+        if r_lexical in raw_ancestors:
+            _refuse_protected_output(output_json, raw_abs, r_lexical)
+        r_resolved = root_path.resolve()
         if r_resolved in all_ancestors:
             matched = _matching_candidate(r_resolved, candidate_ancestors) or full_resolved
-            raise ValueError(
-                f"Refusing to write inspection report inside protected dataset directory: "
-                f"{output_json} (resolved: {matched}, dataset: {r_resolved})"
-            )
+            _refuse_protected_output(output_json, matched, r_resolved)
 
     return full_resolved
 

@@ -2044,3 +2044,45 @@ def test_validate_output_path_symlink_roots_and_unsorted_valid_episodes(tmp_path
     assert rep.overall_status == Severity.PASS
     assert [d.episode_index for d in rep.episode_details] == [0, 1, 2]
     assert [d.expected_length for d in rep.episode_details] == [10, 14, 18]
+
+
+def test_validate_output_path_symlink_with_parent_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Protected roots containing symlink + '..' resolve symlinks before '..' traversal."""
+    from dataset_tools.convert.lerobot.convert_io import validate_inspect_output_path
+
+    real_child = tmp_path / "real" / "child"
+    real_data = tmp_path / "real" / "data"
+    real_child.mkdir(parents=True)
+    (real_data / "meta").mkdir(parents=True)
+    dotdot_name_ds = tmp_path / "ds..1"
+    (dotdot_name_ds / "meta").mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(real_child)
+
+    traversal_root = alias / ".." / "data"
+    target_info = real_data / "meta" / "info.json"
+
+    # Must reject writing into real/data when protected root uses alias/../data
+    with pytest.raises(ValueError, match="protected dataset directory"):
+        validate_inspect_output_path(target_info, [traversal_root])
+
+    # Trailing '..' after symlink resolves to real/ and also protects real/data
+    with pytest.raises(ValueError, match="protected dataset directory"):
+        validate_inspect_output_path(target_info, [alias / ".."])
+
+    # Lexical form (tmp_path/data) remains protected just like baseline
+    with pytest.raises(ValueError, match="protected dataset directory"):
+        validate_inspect_output_path(tmp_path / "data" / "meta" / "info.json", [traversal_root])
+
+    # Relative symlink + '..' root also resolves to real/data
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="protected dataset directory"):
+        validate_inspect_output_path(target_info, [Path("alias/../data")])
+
+    # Regular directory whose name contains '..' and external safe output both work
+    with pytest.raises(ValueError, match="protected dataset directory"):
+        validate_inspect_output_path(dotdot_name_ds / "meta" / "info.json", [dotdot_name_ds])
+    safe_out = tmp_path / "outside_report.json"
+    assert validate_inspect_output_path(safe_out, [traversal_root, dotdot_name_ds]) == safe_out.resolve()
