@@ -24,10 +24,18 @@ from dataset_tools.analysis.stereo.stereo_qa import (
     _stereo_rectify,
     _to_opencv_extrinsics,
 )
+from dataset_tools.common.discovery import discover_assets
 from dataset_tools.common.findings import Severity
 
 OUTPUT_FILES = ("projection.csv", "rectified.png", "raw_overlay.png", "rectified_overlay.png")
+DATASET_OUTPUT_FILES = ("projection.csv",)
+DEFAULT_POINTS_FILE = "projection_points.csv"
+DEFAULT_RAW_LABELS_FILE = "projection_raw_labels.csv"
+DEFAULT_RECT_LABELS_FILE = "projection_rect_labels.csv"
+DEFAULT_FRAMES_FILE = "projection_frames.csv"
 UNVERIFIED = "偏移未验证"
+INPUT_PRESENT = "present"
+INPUT_MISSING_3D = "missing_3d"
 
 _DISTORTION_SIZES = {
     ("pinhole", "none"): {0, 4, 5, 8, 12, 14},
@@ -46,6 +54,7 @@ COLUMNS = [
         for name in ("label_u", "label_v", "du", "dv", "error", "offset_status")
     ),
 ]
+DATASET_COLUMNS = ["frame_index", "input_status", *COLUMNS]
 
 
 @dataclass(frozen=True)
@@ -53,6 +62,9 @@ class ProjectionResult:
     output_dir: Path
     rows: list[dict[str, Any]]
     crop: tuple[int, int, int, int]
+    mode: str = "image"
+    calib_path: Path | None = None
+    notes: tuple[str, ...] = ()
 
     def counts(self, column: str) -> Counter[str]:
         return Counter(row[column] for row in self.rows)
@@ -157,22 +169,34 @@ def parse_crop(text: str) -> tuple[int, int, int, int]:
     return x0, y0, w, h
 
 
+def _read_header(
+    reader: Any, path: Path, required: tuple[str, ...]
+) -> tuple[list[str], dict[str, int]]:
+    header = [name.strip() for name in next(reader, [])]
+    if "" in header:
+        raise ValueError(f"{path.name} 第 {reader.line_num} 行存在空列名")
+    duplicates = [name for name, count in Counter(header).items() if count > 1]
+    if duplicates:
+        raise ValueError(f"{path.name} 存在重复列名: {', '.join(duplicates)}")
+    missing = [c for c in required if c not in header]
+    if missing:
+        raise ValueError(f"{path.name} 缺少列: {', '.join(missing)}")
+    return header, {c: header.index(c) for c in required}
+
+
+def _parse_frame_index(text: str, path: Path, line: int) -> int:
+    if not text or not text.isascii() or not text.isdigit():
+        raise ValueError(f"{path.name} 第 {line} 行 frame_index 必须是非负整数，收到 {text!r}")
+    return int(text)
+
+
 def _read_table(path: Path, columns: tuple[str, ...]) -> dict[str, np.ndarray]:
     table: dict[str, np.ndarray] = {}
     with path.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.reader(handle, strict=True)
         line = 1
         try:
-            header = [name.strip() for name in next(reader, [])]
-            if "" in header:
-                raise ValueError(f"{path.name} 第 {reader.line_num} 行存在空列名")
-            duplicates = [name for name, count in Counter(header).items() if count > 1]
-            if duplicates:
-                raise ValueError(f"{path.name} 存在重复列名: {', '.join(duplicates)}")
-            missing = [c for c in ("id", *columns) if c not in header]
-            if missing:
-                raise ValueError(f"{path.name} 缺少列: {', '.join(missing)}")
-            index = {c: header.index(c) for c in ("id", *columns)}
+            header, index = _read_header(reader, path, ("id", *columns))
             while True:
                 line = reader.line_num + 1
                 row = next(reader, None)
@@ -204,6 +228,82 @@ def _read_table(path: Path, columns: tuple[str, ...]) -> dict[str, np.ndarray]:
     return table
 
 
+def _read_dataset_table(
+    path: Path, columns: tuple[str, ...]
+) -> dict[tuple[int, str], tuple[np.ndarray, int]]:
+    table: dict[tuple[int, str], tuple[np.ndarray, int]] = {}
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.reader(handle, strict=True)
+        line = 1
+        try:
+            header, index = _read_header(reader, path, ("frame_index", "id", *columns))
+            while True:
+                line = reader.line_num + 1
+                row = next(reader, None)
+                if row is None:
+                    break
+                if not row:
+                    continue
+                if len(row) != len(header):
+                    raise ValueError(
+                        f"{path.name} 第 {line} 行有 {len(row)} 个字段，表头有 {len(header)} 列"
+                    )
+                frame_idx = _parse_frame_index(row[index["frame_index"]].strip(), path, line)
+                point_id = row[index["id"]].strip()
+                if not point_id:
+                    raise ValueError(f"{path.name} 第 {line} 行缺少 id")
+                key = (frame_idx, point_id)
+                if key in table:
+                    raise ValueError(
+                        f"{path.name} 第 {line} 行存在重复 (frame_index={frame_idx}, id={point_id})"
+                    )
+                values = []
+                for c in columns:
+                    text = row[index[c]].strip()
+                    try:
+                        values.append(float(text) if text else math.nan)
+                    except ValueError:
+                        raise ValueError(
+                            f"{path.name} 第 {line} 行 (frame_index={frame_idx}, id={point_id}) "
+                            f"的 {c} 不是数值: {text!r}"
+                        ) from None
+                table[key] = (np.array(values, dtype=np.float64), line)
+        except csv.Error as exc:
+            raise ValueError(f"{path.name} 第 {line} 行 CSV 格式错误: {exc}") from None
+    return table
+
+
+def _read_frames_file(path: Path | None) -> set[int]:
+    if path is None:
+        return set()
+    frames: set[int] = set()
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.reader(handle, strict=True)
+        line = 1
+        try:
+            header, index = _read_header(reader, path, ("frame_index",))
+            while True:
+                line = reader.line_num + 1
+                row = next(reader, None)
+                if row is None:
+                    break
+                if not row:
+                    continue
+                if len(row) != len(header):
+                    raise ValueError(
+                        f"{path.name} 第 {line} 行有 {len(row)} 个字段，表头有 {len(header)} 列"
+                    )
+                frame_idx = _parse_frame_index(row[index["frame_index"]].strip(), path, line)
+                if frame_idx in frames:
+                    raise ValueError(
+                        f"{path.name} 第 {line} 行存在重复 frame_index={frame_idx}"
+                    )
+                frames.add(frame_idx)
+        except csv.Error as exc:
+            raise ValueError(f"{path.name} 第 {line} 行 CSV 格式错误: {exc}") from None
+    return frames
+
+
 def _inside(uv: np.ndarray, size: tuple[int, int]) -> np.ndarray:
     w, h = size
     return (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
@@ -222,6 +322,24 @@ def _read_labels(
             raise ValueError(
                 f"{path.name} 中 ID {key} 的标注 ({uv[0]:g}, {uv[1]:g}) 无效或超出 {size[0]}x{size[1]}"
             )
+    return labels
+
+
+def _read_dataset_labels(
+    path: Path | None, size: tuple[int, int]
+) -> dict[tuple[int, str], np.ndarray]:
+    if path is None:
+        return {}
+    raw_labels = _read_dataset_table(path, ("u", "v"))
+    labels: dict[tuple[int, str], np.ndarray] = {}
+    for key, (uv, line) in raw_labels.items():
+        frame_idx, point_id = key
+        if not np.isfinite(uv).all() or not _inside(uv[None], size)[0]:
+            raise ValueError(
+                f"{path.name} 第 {line} 行 (frame_index={frame_idx}, id={point_id}) "
+                f"的标注 ({uv[0]:g}, {uv[1]:g}) 无效或超出 {size[0]}x{size[1]}"
+            )
+        labels[key] = uv
     return labels
 
 
@@ -318,12 +436,17 @@ def _overlay(image: np.ndarray, rows: list[dict[str, Any]], stage: str) -> np.nd
     return canvas
 
 
-def _check_outputs(out: Path, inputs: list[Path], overwrite: bool) -> None:
+def _check_outputs(
+    out: Path,
+    inputs: list[Path],
+    overwrite: bool,
+    output_files: tuple[str, ...] = OUTPUT_FILES,
+) -> None:
     if out.exists() and not out.is_dir():
         raise ValueError(f"输出路径不是目录: {out}")
     sources = {p.resolve() for p in inputs}
     conflicts = []
-    for name in OUTPUT_FILES:
+    for name in output_files:
         target = out / name
         if target.resolve() in sources:
             raise ValueError(f"输出文件会覆盖输入文件: {target}")
@@ -338,7 +461,11 @@ def _check_outputs(out: Path, inputs: list[Path], overwrite: bool) -> None:
 
 
 def _write_outputs(
-    out: Path, payloads: dict[str, bytes], inputs: list[Path], overwrite: bool
+    out: Path,
+    payloads: dict[str, bytes],
+    inputs: list[Path],
+    overwrite: bool,
+    output_files: tuple[str, ...] = OUTPUT_FILES,
 ) -> None:
     out.mkdir(parents=True, exist_ok=True)
     out = out.resolve()
@@ -350,7 +477,7 @@ def _write_outputs(
             f"输出目录 {out} 正被其他 check-projection 调用占用（锁 {lock} 已存在）"
         ) from None
     try:
-        _check_outputs(out, inputs, overwrite)
+        _check_outputs(out, inputs, overwrite, output_files=output_files)
         _publish_outputs(out, payloads)
     finally:
         lock.rmdir()
@@ -413,6 +540,201 @@ def _cell(value: Any) -> Any:
     return value
 
 
+def _validate_threshold(threshold: float | None) -> None:
+    if threshold is not None and not (math.isfinite(threshold) and threshold >= 0):
+        raise ValueError(f"误差阈值必须是非负有限值，收到 {threshold!r}")
+
+
+def _prepare_rectification(
+    calib: CalibrationReport, size: tuple[int, int]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    K1, D1, R1, P1 = _rectification(calib, size)
+    for name, matrix in (("R1", R1), ("P1", P1)):
+        if not np.isfinite(matrix).all():
+            raise ValueError(f"校正矩阵 {name} 含非有限值")
+    if P1[0, 0] <= 0 or P1[1, 1] <= 0:
+        raise ValueError(f"校正矩阵 P1 的焦距无效: fx={P1[0, 0]:g}, fy={P1[1, 1]:g}")
+    if not np.allclose(P1[:, 3], 0, rtol=0, atol=1e-9):
+        raise ValueError(f"左目投影矩阵 P1 不满足参考原点约定，第四列为 {P1[:, 3].tolist()}")
+    return K1, D1, R1, P1
+
+
+def _row_from_projection(
+    columns: list[str],
+    prefix: list[Any],
+    key: Any,
+    xyz: np.ndarray,
+    raw_uv: np.ndarray,
+    raw_status: Any,
+    rect_uv: np.ndarray,
+    rect_status: Any,
+    crop_uv: np.ndarray,
+    crop_status: Any,
+    raw_label: np.ndarray | None,
+    rect_label: np.ndarray | None,
+    threshold: float | None,
+) -> dict[str, Any]:
+    values: list[Any] = [
+        *prefix,
+        key,
+        *xyz,
+        raw_uv[0], raw_uv[1], raw_status,
+        rect_uv[0], rect_uv[1], rect_status,
+        crop_uv[0], crop_uv[1], crop_status,
+        *_offset(raw_uv, raw_label, threshold),
+        *_offset(crop_uv, rect_label, threshold),
+    ]
+    return {
+        c: None if isinstance(v, (float, np.floating)) and not math.isfinite(v) else v
+        for c, v in zip(columns, values, strict=True)
+    }
+
+
+def _serialize_csv(columns: list[str], rows: list[dict[str, Any]]) -> bytes:
+    text = io.StringIO()
+    writer = csv.writer(text, lineterminator="\n")
+    writer.writerow(columns)
+    writer.writerows([_cell(row[c]) for c in columns] for row in rows)
+    return text.getvalue().encode("utf-8")
+
+
+def _resolve_optional_file(explicit: str | Path | None, default: Path, label: str) -> Path | None:
+    if explicit is not None:
+        path = Path(explicit)
+        if not path.is_file():
+            raise FileNotFoundError(f"未找到{label}: {path}")
+        return path
+    if default.exists() or default.is_symlink():
+        if not default.is_file():
+            raise ValueError(f"{label}路径不是普通文件: {default}")
+        return default
+    return None
+
+
+def check_dataset_projection(
+    dataset_dir: str | Path,
+    output_dir: str | Path,
+    *,
+    calib_path: str | Path | None = None,
+    points_path: str | Path | None = None,
+    raw_labels: str | Path | None = None,
+    rect_labels: str | Path | None = None,
+    frames_path: str | Path | None = None,
+    crop: tuple[int, int, int, int] | None = None,
+    threshold: float | None = None,
+    overwrite: bool = False,
+    config: AuditConfig | None = None,
+) -> ProjectionResult:
+    """Numeric-only projection check for a dataset directory (writes only projection.csv)."""
+    root = Path(dataset_dir).resolve()
+    if not root.exists() or not root.is_dir():
+        raise FileNotFoundError(f"数据集目录不存在: {root}")
+    out = Path(output_dir)
+    _validate_threshold(threshold)
+
+    cfg = config or AuditConfig()
+    if calib_path is not None:
+        resolved_calib = Path(calib_path)
+        if not resolved_calib.is_file():
+            raise FileNotFoundError(f"未找到标定文件: {resolved_calib}")
+    else:
+        assets = discover_assets(root, cfg)
+        if assets.calib_path is None:
+            raise FileNotFoundError(
+                f"未在数据集目录 {root} 中找到双目标定文件（可用 --calib 手动指定）"
+            )
+        resolved_calib = assets.calib_path
+
+    resolved_points = Path(points_path) if points_path is not None else root / DEFAULT_POINTS_FILE
+    if not resolved_points.is_file():
+        raise FileNotFoundError(f"未找到 3D 点表文件: {resolved_points}")
+
+    resolved_raw = _resolve_optional_file(raw_labels, root / DEFAULT_RAW_LABELS_FILE, "原图标注表")
+    resolved_rect = _resolve_optional_file(
+        rect_labels, root / DEFAULT_RECT_LABELS_FILE, "最终校正图标注表"
+    )
+    resolved_frames = _resolve_optional_file(frames_path, root / DEFAULT_FRAMES_FILE, "帧清单表")
+
+    inputs = [
+        p
+        for p in (resolved_calib, resolved_points, resolved_raw, resolved_rect, resolved_frames)
+        if p is not None
+    ]
+    _check_outputs(out, inputs, overwrite, output_files=DATASET_OUTPUT_FILES)
+
+    calib = _load_calibration(resolved_calib, cfg)
+    size = (calib.left.width, calib.left.height)
+    box = _validate_crop(crop, size)
+    _, _, cw, ch = box
+
+    raw_points = _read_dataset_table(resolved_points, ("x", "y", "z"))
+    points = {key: xyz for key, (xyz, _) in raw_points.items()}
+    raw_ref = _read_dataset_labels(resolved_raw, size)
+    rect_ref = _read_dataset_labels(resolved_rect, (cw, ch))
+    manifest_frames = _read_frames_file(resolved_frames)
+
+    all_keys: set[tuple[int, str]] = set(points) | set(raw_ref) | set(rect_ref)
+    covered_frames = {frame_idx for frame_idx, _ in all_keys}
+    for frame_idx in manifest_frames - covered_frames:
+        all_keys.add((frame_idx, ""))
+    if not all_keys:
+        raise ValueError("没有可检查的帧或 3D 点（所有输入表均为空）")
+
+    ordered_keys = sorted(all_keys, key=lambda item: (item[0], item[1]))
+    present_keys = [k for k in ordered_keys if k in points]
+    present_idx = {k: i for i, k in enumerate(present_keys)}
+
+    K1, D1, R1, P1 = _prepare_rectification(calib, size)
+    xyz = np.array([points[k] for k in present_keys], dtype=np.float64).reshape(-1, 3)
+    fisheye = calib.rectify_backend == "opencv_fisheye"
+    raw = _project_raw(xyz, K1, D1, fisheye, size)
+    rect = _project_rect(xyz, R1, P1, size)
+    final = _crop_points(*rect, box)
+    nan_uv = np.array([math.nan, math.nan], dtype=np.float64)
+    empty_xyz = np.array([math.nan, math.nan, math.nan], dtype=np.float64)
+
+    rows = []
+    for key in ordered_keys:
+        frame_idx, point_id = key
+        idx = present_idx.get(key)
+        if idx is not None:
+            rows.append(_row_from_projection(
+                DATASET_COLUMNS, [frame_idx, INPUT_PRESENT], point_id,
+                xyz[idx],
+                raw[0][idx], raw[1][idx],
+                rect[0][idx], rect[1][idx],
+                final[0][idx], final[1][idx],
+                raw_ref.get(key), rect_ref.get(key),
+                threshold,
+            ))
+        else:
+            rows.append(_row_from_projection(
+                DATASET_COLUMNS, [frame_idx, INPUT_MISSING_3D], point_id,
+                empty_xyz,
+                nan_uv, INPUT_MISSING_3D,
+                nan_uv, INPUT_MISSING_3D,
+                nan_uv, INPUT_MISSING_3D,
+                raw_ref.get(key), rect_ref.get(key),
+                threshold,
+            ))
+
+    _write_outputs(
+        out,
+        {"projection.csv": _serialize_csv(DATASET_COLUMNS, rows)},
+        inputs,
+        overwrite,
+        output_files=DATASET_OUTPUT_FILES,
+    )
+    notes = (
+        f"原图边界按左目标定分辨率 ({size[0]}x{size[1]}) 判定，未核验实际媒体尺寸。",
+        "未打开或解码图片/视频，未推断缺失 3D 点，未检查遮挡。",
+        f"标定文件: {resolved_calib}",
+    )
+    return ProjectionResult(
+        out, rows, box, mode="dataset", calib_path=resolved_calib, notes=notes
+    )
+
+
 def check_projection(
     image_path: str | Path,
     calib_path: str | Path,
@@ -431,8 +753,7 @@ def check_projection(
     out = Path(output_dir)
     raw_path = Path(raw_labels) if raw_labels is not None else None
     rect_path = Path(rect_labels) if rect_labels is not None else None
-    if threshold is not None and not (math.isfinite(threshold) and threshold >= 0):
-        raise ValueError(f"误差阈值必须是非负有限值，收到 {threshold!r}")
+    _validate_threshold(threshold)
     inputs = [p for p in (image_path, calib_path, points_path, raw_path, rect_path) if p]
     _check_outputs(out, inputs, overwrite)
 
@@ -450,14 +771,7 @@ def check_projection(
     raw_ref = _read_labels(raw_path, points, size)
     rect_ref = _read_labels(rect_path, points, (cw, ch))
 
-    K1, D1, R1, P1 = _rectification(calib, size)
-    for name, matrix in (("R1", R1), ("P1", P1)):
-        if not np.isfinite(matrix).all():
-            raise ValueError(f"校正矩阵 {name} 含非有限值")
-    if P1[0, 0] <= 0 or P1[1, 1] <= 0:
-        raise ValueError(f"校正矩阵 P1 的焦距无效: fx={P1[0, 0]:g}, fy={P1[1, 1]:g}")
-    if not np.allclose(P1[:, 3], 0, rtol=0, atol=1e-9):
-        raise ValueError(f"左目投影矩阵 P1 不满足参考原点约定，第四列为 {P1[:, 3].tolist()}")
+    K1, D1, R1, P1 = _prepare_rectification(calib, size)
 
     ids = list(points)
     xyz = np.array([points[k] for k in ids], dtype=np.float64).reshape(-1, 3)
@@ -466,28 +780,25 @@ def check_projection(
     rect = _project_rect(xyz, R1, P1, size)
     final = _crop_points(*rect, box)
 
-    rows = []
-    for i, key in enumerate(ids):
-        values: list[Any] = [key, *xyz[i]]
-        for uv, status in (raw, rect, final):
-            values += [uv[i, 0], uv[i, 1], status[i]]
-        values += _offset(raw[0][i], raw_ref.get(key), threshold)
-        values += _offset(final[0][i], rect_ref.get(key), threshold)
-        rows.append({
-            c: None if isinstance(v, (float, np.floating)) and not math.isfinite(v) else v
-            for c, v in zip(COLUMNS, values, strict=True)
-        })
+    rows = [
+        _row_from_projection(
+            COLUMNS, [], key,
+            xyz[i],
+            raw[0][i], raw[1][i],
+            rect[0][i], rect[1][i],
+            final[0][i], final[1][i],
+            raw_ref.get(key), rect_ref.get(key),
+            threshold,
+        )
+        for i, key in enumerate(ids)
+    ]
 
     m1, m2 = _rectify_map(calib.rectify_backend, K1, D1, R1, P1, size)
     rectified = cv2.remap(image, m1, m2, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
     rectified = np.ascontiguousarray(rectified[y0:y0 + ch, x0:x0 + cw])
 
-    text = io.StringIO()
-    writer = csv.writer(text, lineterminator="\n")
-    writer.writerow(COLUMNS)
-    writer.writerows([_cell(row[c]) for c in COLUMNS] for row in rows)
     _write_outputs(out, {
-        "projection.csv": text.getvalue().encode("utf-8"),
+        "projection.csv": _serialize_csv(COLUMNS, rows),
         "rectified.png": _png(rectified),
         "raw_overlay.png": _png(_overlay(image, rows, "raw")),
         "rectified_overlay.png": _png(_overlay(rectified, rows, "crop")),
