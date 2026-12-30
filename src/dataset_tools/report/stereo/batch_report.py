@@ -3,15 +3,11 @@
 from __future__ import annotations
 
 import csv
-import html
 from pathlib import Path
 
 from dataset_tools.analysis.stereo.models import BatchAuditReport, Severity
+from dataset_tools.report._common import html_esc as _esc
 from dataset_tools.report.stereo.html_report import encode_image_data_uri
-
-
-def _esc(val: object) -> str:
-    return html.escape(str(val) if val is not None else "-")
 
 
 def render_batch_reports(batch: BatchAuditReport, out_dir: Path) -> None:

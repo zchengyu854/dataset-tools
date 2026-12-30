@@ -1542,3 +1542,131 @@ def test_inspect_declared_integer_dtype_matches(dtype: str) -> None:
 
     assert _declared_dtype_matches(dtype, pa.from_numpy_dtype(dtype))
     assert not _declared_dtype_matches(dtype, pa.float32())
+
+
+def test_v21_jsonl_utf8_bom_and_line_compat(tmp_path: Path) -> None:
+    """v2.1 metadata JSONL files with UTF-8 BOM inspect and convert cleanly."""
+    from dataset_tools.convert.lerobot.convert_io import read_jsonl
+
+    _, v21_dir = _v21_from_synthetic_v30(
+        tmp_path, "bom_v21", episode_lengths=[12, 12], video_keys=[]
+    )
+    for rel in ("meta/tasks.jsonl", "meta/episodes.jsonl", "meta/episodes_stats.jsonl"):
+        p = v21_dir / rel
+        p.write_bytes(b"\xef\xbb\xbf" + p.read_bytes())
+
+    report = inspect_lerobot_dataset(v21_dir, InspectConfig(check_all_episodes=True))
+    assert report.overall_status == Severity.PASS
+    assert report.findings == []
+    assert report.total_tasks == 2
+    assert report.total_episodes == 2
+
+    dst_v3 = tmp_path / "bom_to_v3"
+    conv = convert_lerobot_dataset(v21_dir, dst_v3, ConvertConfig(to_version="v3.0", verify_all=True))
+    assert conv.published is True
+    assert conv.overall_status == Severity.PASS
+
+    # Edge cases matching jsonlines reader: per-line BOM, RFC7464 RS, CR-only, BOM-only empty file
+    edge_file = tmp_path / "edge.jsonl"
+    edge_file.write_bytes(
+        b'\xef\xbb\xbf{"k": 1}\r\xef\xbb\xbf{"k": 2}\r\x1e{"k": 3}\r'
+    )
+    assert read_jsonl(edge_file) == [{"k": 1}, {"k": 2}, {"k": 3}]
+
+    empty_bom = tmp_path / "empty_bom.jsonl"
+    empty_bom.write_bytes(b"\xef\xbb\xbf")
+    assert read_jsonl(empty_bom) == []
+
+    bad_utf8 = tmp_path / "bad_utf8.jsonl"
+    bad_utf8.write_bytes(b'{"k": 1}\n\xff\xfe\n')
+    with pytest.raises(ValueError):
+        read_jsonl(bad_utf8)
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "expected_code"),
+    [
+        ("meta/tasks.jsonl", "TASKS_FILE_INVALID"),
+        ("meta/episodes.jsonl", "EPISODES_FILE_INVALID"),
+        ("meta/episodes_stats.jsonl", "EPISODES_STATS_INVALID"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("corrupt_line", "expected_substr"),
+    [
+        ("{broken-json\n", "(line 2)"),
+        ("\n", "(line 2)"),
+        ("null\n", "line contains null value (line 2)"),
+    ],
+)
+def test_v21_jsonl_invalid_line_diagnostics_and_null_line(
+    tmp_path: Path,
+    rel_path: str,
+    expected_code: str,
+    corrupt_line: str,
+    expected_substr: str,
+) -> None:
+    """Invalid, blank, or null JSONL lines report structured FAIL findings with 1-based line number."""
+    _, v21_dir = _v21_from_synthetic_v30(
+        tmp_path, "diag_v21", episode_lengths=[12, 12], video_keys=[]
+    )
+    target = v21_dir / rel_path
+    first_line = target.read_text(encoding="utf-8").splitlines()[0]
+    target.write_text(f"{first_line}\n{corrupt_line}", encoding="utf-8")
+
+    report = inspect_lerobot_dataset(v21_dir)
+    assert report.overall_status == Severity.FAIL
+    matched = [f for f in report.findings if f.code == expected_code]
+    assert len(matched) == 1
+    assert matched[0].severity == Severity.FAIL
+    assert matched[0].detail == {}
+    assert expected_substr in matched[0].message
+
+
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
+def test_v21_jsonl_nonfinite_read_write_behavior(tmp_path: Path, bad_val: float) -> None:
+    """write_jsonl preserves non-finite floats (not null) and read_jsonl/verify rejects them."""
+    from dataset_tools.convert.lerobot.convert_io import read_jsonl, write_jsonl
+
+    jsonl_path = tmp_path / "nonfinite.jsonl"
+    write_jsonl(jsonl_path, [{"ok": 1}, {"val": bad_val}])
+    raw = jsonl_path.read_text(encoding="utf-8")
+    assert "null" not in raw
+    with pytest.raises(ValueError, match=r"\(line 2\)"):
+        read_jsonl(jsonl_path)
+
+    # End-to-end v3.0 -> v2.1: non-finite episode stats must not be silently turned into null
+    src_v3 = _create_synthetic_v30_dataset(
+        tmp_path / "nonfinite_v3", episode_lengths=[12, 12], video_keys=[]
+    )
+    ep_pq = src_v3 / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
+    rows = pq.read_table(ep_pq).to_pylist()
+    rows[0]["stats/action/mean"] = [bad_val] * len(rows[0]["stats/action/mean"])
+    pq.write_table(pa.Table.from_pylist(rows), ep_pq)
+
+    dst_verified = tmp_path / "nonfinite_v21_verified"
+    conv_verified = convert_lerobot_dataset(src_v3, dst_verified, ConvertConfig(verify=True))
+    assert conv_verified.published is False
+    assert conv_verified.overall_status == Severity.FAIL
+    assert not dst_verified.exists()
+    codes = {f.code for f in conv_verified.findings}
+    assert "VERIFY_EPISODES_STATS_INVALID" in codes
+    assert "CONVERT_OUTPUT_UNPUBLISHED" in codes
+
+    with pytest.raises(ValueError, match="strict"):
+        convert_lerobot_dataset(
+            src_v3, tmp_path / "nonfinite_v21_strict", ConvertConfig(strict=True, verify=False)
+        )
+
+    dst_unverified = tmp_path / "nonfinite_v21_unverified"
+    conv_unverified = convert_lerobot_dataset(src_v3, dst_unverified, ConvertConfig(verify=False))
+    assert conv_unverified.published is True
+    stats_text = (dst_unverified / "meta" / "episodes_stats.jsonl").read_text(encoding="utf-8")
+    assert '"mean": [null' not in stats_text
+    assert '"mean":[null' not in stats_text
+    rep = inspect_lerobot_dataset(dst_unverified)
+    assert rep.overall_status == Severity.FAIL
+    assert any(
+        f.code == "EPISODES_STATS_INVALID" and f.severity == Severity.FAIL and "(line 1)" in f.message
+        for f in rep.findings
+    )

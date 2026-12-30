@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import base64
-import html
 from pathlib import Path
 
 import cv2
 
 from dataset_tools.analysis.stereo.models import AuditReport, Severity
-from dataset_tools.report.stereo.terminal import format_bytes
+from dataset_tools.report._common import format_bytes
+from dataset_tools.report._common import html_esc as _esc
 
 
 def encode_image_data_uri(
@@ -37,10 +37,6 @@ def encode_image_data_uri(
         return f"data:image/png;base64,{data}"
     data = base64.b64encode(buf.tobytes()).decode("ascii")
     return f"data:image/jpeg;base64,{data}"
-
-
-def _esc(val: object) -> str:
-    return html.escape(str(val) if val is not None else "-")
 
 
 def _pill(sev: Severity) -> str:

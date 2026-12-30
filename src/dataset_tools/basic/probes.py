@@ -860,12 +860,6 @@ def probe_timestamp_bounded(
     return info, err, (prefix.budget_used if prefix is not None else 0)
 
 
-def probe_timestamp_fast(path: Path, rel_path: str, size_bytes: int) -> tuple[TimestampSummaryInfo | None, str | None]:
-    """Compatibility wrapper returning `(info, error_msg)`."""
-    info, err, _ = probe_timestamp_bounded(path, rel_path, size_bytes)
-    return info, err
-
-
 # ---------------------------------------------------------------------------
 # 7. Plain Text Probe (bounded per-line & per-file budget, prefix reuse)
 # ---------------------------------------------------------------------------

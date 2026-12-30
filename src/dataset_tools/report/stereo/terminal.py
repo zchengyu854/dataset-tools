@@ -4,27 +4,11 @@ from __future__ import annotations
 
 from rich.console import Console
 from rich.panel import Panel
-from rich.table import Table
 
-from dataset_tools.analysis.stereo.models import AuditReport, BatchAuditReport, Severity
+from dataset_tools.analysis.stereo.models import AuditReport, BatchAuditReport
 from dataset_tools.analysis.stereo.projection import ProjectionResult
-
-
-def format_bytes(num_bytes: int) -> str:
-    size = float(num_bytes)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if size < 1024.0 or unit == "TB":
-            return f"{size:.2f} {unit}" if unit != "B" else f"{int(size)} B"
-        size /= 1024.0
-    return f"{num_bytes} B"
-
-
-def _badge(sev: Severity) -> str:
-    if sev == Severity.PASS:
-        return "[bold green]PASS[/bold green]"
-    if sev == Severity.WARN:
-        return "[bold yellow]WARN[/bold yellow]"
-    return "[bold red]FAIL[/bold red]"
+from dataset_tools.report._common import format_bytes, make_table
+from dataset_tools.report._common import severity_badge as _badge
 
 
 def render_terminal_report(report: AuditReport, console: Console | None = None) -> None:
@@ -42,11 +26,8 @@ def render_terminal_report(report: AuditReport, console: Console | None = None) 
 
     # 1. Inventory
     inv = report.inventory
-    t_inv = Table(title="1. 目录与文件清单", show_header=True, header_style="bold cyan")
-    t_inv.add_column("相对路径 / 目录")
-    t_inv.add_column("角色 / 说明")
-    t_inv.add_column("数量", justify="right")
-    t_inv.add_column("大小", justify="right")
+    right = {"justify": "right"}
+    t_inv = make_table("1. 目录与文件清单", ["相对路径 / 目录", "角色 / 说明", ("数量", right), ("大小", right)])
 
     for kf in inv.key_files:
         t_inv.add_row(kf.relative_path, f"[green]{kf.role}[/green]", "1", format_bytes(kf.size_bytes))
@@ -71,9 +52,7 @@ def render_terminal_report(report: AuditReport, console: Console | None = None) 
     con.print(t_inv)
 
     # 2. Calibration
-    t_cal = Table(title="2. 标定参数与基线", show_header=True, header_style="bold cyan")
-    t_cal.add_column("项目")
-    t_cal.add_column("值")
+    t_cal = make_table("2. 标定参数与基线", ["项目", "值"])
     cal = report.calibration
     if cal is None:
         t_cal.add_row("状态", "[red]未找到或解析失败[/red]")
@@ -100,14 +79,10 @@ def render_terminal_report(report: AuditReport, console: Console | None = None) 
     con.print(t_cal)
 
     # 3. Video
-    t_vid = Table(title="3. 左右视频与黑边检测", show_header=True, header_style="bold cyan")
-    t_vid.add_column("视角")
-    t_vid.add_column("布局")
-    t_vid.add_column("帧数", justify="right")
-    t_vid.add_column("单目分辨率")
-    t_vid.add_column("编码 / 像素格式")
-    t_vid.add_column("FPS / 时长")
-    t_vid.add_column("黑边 (上/下/左/右 px)")
+    t_vid = make_table(
+        "3. 左右视频与黑边检测",
+        ["视角", "布局", ("帧数", right), "单目分辨率", "编码 / 像素格式", "FPS / 时长", "黑边 (上/下/左/右 px)"],
+    )
     if report.video:
         for stream in (report.video.left, report.video.right):
             if stream is None:
@@ -131,13 +106,10 @@ def render_terminal_report(report: AuditReport, console: Console | None = None) 
     con.print(t_vid)
 
     # 4. Timestamps
-    t_ts = Table(title="4. 时间戳与同步检查", show_header=True, header_style="bold cyan")
-    t_ts.add_column("流 / 来源")
-    t_ts.add_column("单位")
-    t_ts.add_column("数量", justify="right")
-    t_ts.add_column("最小 / 中位 / 最大间隔 (ms)")
-    t_ts.add_column("倒退次数", justify="right")
-    t_ts.add_column("跳帧次数", justify="right")
+    t_ts = make_table(
+        "4. 时间戳与同步检查",
+        ["流 / 来源", "单位", ("数量", right), "最小 / 中位 / 最大间隔 (ms)", ("倒退次数", right), ("跳帧次数", right)],
+    )
     if report.timestamps:
         for s in (report.timestamps.left, report.timestamps.right):
             if s is None:
@@ -169,9 +141,7 @@ def render_terminal_report(report: AuditReport, console: Console | None = None) 
     # 5. Stereo QA
     qa = report.stereo_qa
     if qa is not None:
-        t_qa = Table(title="5. 双目校正与肉眼抽检指标", show_header=True, header_style="bold cyan")
-        t_qa.add_column("项目")
-        t_qa.add_column("值")
+        t_qa = make_table("5. 双目校正与肉眼抽检指标", ["项目", "值"])
         t_qa.add_row("抽检帧号", f"#{qa.selected_frame_index} ({qa.selection_reason})")
         t_qa.add_row("清晰度 / 亮度", f"Laplacian={qa.blur_score} / mean_gray={qa.mean_brightness}")
         if qa.metrics_alpha0:
@@ -191,10 +161,7 @@ def render_terminal_report(report: AuditReport, console: Console | None = None) 
 
     # Findings
     if report.findings:
-        t_f = Table(title="告警与诊断汇总", show_header=True, header_style="bold magenta")
-        t_f.add_column("级别")
-        t_f.add_column("模块")
-        t_f.add_column("说明")
+        t_f = make_table("告警与诊断汇总", ["级别", "模块", "说明"], header_style="bold magenta")
         for f in report.findings:
             t_f.add_row(_badge(f.severity), f.category, f.message)
         con.print(t_f)
@@ -217,15 +184,10 @@ def render_batch_terminal(batch: BatchAuditReport, console: Console | None = Non
         )
     )
 
-    t = Table(show_header=True, header_style="bold cyan")
-    t.add_column("序列")
-    t.add_column("状态")
-    t.add_column("标定 / 基线(m)")
-    t.add_column("分辨率 / 帧数(L/R)")
-    t.add_column("黑边")
-    t.add_column("时间戳 (倒退/跳帧)")
-    t.add_column("|Δy| / 正视差")
-    t.add_column("主要告警")
+    t = make_table(
+        None,
+        ["序列", "状态", "标定 / 基线(m)", "分辨率 / 帧数(L/R)", "黑边", "时间戳 (倒退/跳帧)", "|Δy| / 正视差", "主要告警"],
+    )
 
     for r in batch.rows:
         b = f"{r.baseline_m:.4f}" if r.baseline_m is not None else "-"
@@ -250,9 +212,7 @@ def render_batch_terminal(batch: BatchAuditReport, console: Console | None = Non
 
 def render_projection_result(result: ProjectionResult, console: Console | None = None) -> None:
     con = console or Console()
-    table = Table(title=f"投影检查（{len(result.rows)} 个点）", header_style="bold cyan")
-    table.add_column("阶段")
-    table.add_column("状态统计")
+    table = make_table(f"投影检查（{len(result.rows)} 个点）", ["阶段", "状态统计"])
     for label, column in (
         ("原图", "raw_status"),
         ("校正后裁剪前", "rect_status"),

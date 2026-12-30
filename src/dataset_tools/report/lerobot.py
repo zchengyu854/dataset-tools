@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from rich.console import Console
 from rich.panel import Panel
-from rich.table import Table
 
 from dataset_tools.common.findings import Finding, Severity
 from dataset_tools.convert.lerobot.schema import (
@@ -13,15 +12,8 @@ from dataset_tools.convert.lerobot.schema import (
     ConvertReport,
     LeRobotInspectReport,
 )
-
-
-def _badge(sev: Severity) -> str:
-    if sev == Severity.PASS:
-        return "[bold green]PASS[/bold green]"
-    if sev == Severity.WARN:
-        return "[bold yellow]WARN[/bold yellow]"
-    return "[bold red]FAIL[/bold red]"
-
+from dataset_tools.report._common import make_table
+from dataset_tools.report._common import severity_badge as _badge
 
 _RECURRING = {
     "FEATURE_DEAD_CHANNEL", "ACTION_FROZEN", "ACTION_IDLE", "ACTION_SATURATED", "ACTION_SPIKE",
@@ -74,9 +66,7 @@ def render_inspect_report(report: LeRobotInspectReport, console: Console | None 
         )
     )
 
-    t_meta = Table(title="1. 元数据概览", show_header=True, header_style="bold cyan")
-    t_meta.add_column("项目")
-    t_meta.add_column("值")
+    t_meta = make_table("1. 元数据概览", ["项目", "值"])
     t_meta.add_row("Codebase Version", report.codebase_version)
     t_meta.add_row("Robot Type / FPS", f"{report.robot_type or '-'} / {report.fps or '-'}")
     t_meta.add_row(
@@ -92,13 +82,11 @@ def render_inspect_report(report: LeRobotInspectReport, console: Console | None 
     con.print(t_meta)
 
     if report.episode_details:
-        t_ep = Table(title="2. Episode 抽检明细", show_header=True, header_style="bold cyan")
-        t_ep.add_column("Episode", justify="right")
-        t_ep.add_column("Length", justify="right")
-        t_ep.add_column("Parquet 行数", justify="right")
-        t_ep.add_column("时间戳单调")
-        t_ep.add_column("视频帧数 / 编码 / 分辨率")
-        t_ep.add_column("结果")
+        right = {"justify": "right"}
+        t_ep = make_table(
+            "2. Episode 抽检明细",
+            [("Episode", right), ("Length", right), ("Parquet 行数", right), "时间戳单调", "视频帧数 / 编码 / 分辨率", "结果"],
+        )
         for ep in report.episode_details:
             vid_parts = [
                 f"{vk}: {ep.video_frames.get(vk, '-')}f "
@@ -118,10 +106,7 @@ def render_inspect_report(report: LeRobotInspectReport, console: Console | None 
         con.print(t_ep)
 
     if report.findings:
-        t_f = Table(title="3. 告警与诊断汇总", show_header=True, header_style="bold magenta")
-        t_f.add_column("级别")
-        t_f.add_column("类别")
-        t_f.add_column("说明")
+        t_f = make_table("3. 告警与诊断汇总", ["级别", "类别", "说明"], header_style="bold magenta")
         for f, message in _display_findings(report.findings, len(report.sampled_episode_indices)):
             t_f.add_row(_badge(f.severity), f.category, message)
         con.print(t_f)
@@ -129,9 +114,7 @@ def render_inspect_report(report: LeRobotInspectReport, console: Console | None 
         con.print("[bold green]所有检查项均通过，未发现异常。[/bold green]")
 
     if report.not_checked:
-        t_n = Table(title="4. 未执行的检查", show_header=True, header_style="bold")
-        t_n.add_column("检查项")
-        t_n.add_column("原因")
+        t_n = make_table("4. 未执行的检查", ["检查项", "原因"], header_style="bold")
         for name, reason in report.not_checked.items():
             t_n.add_row(name, reason)
         con.print(t_n)
@@ -158,15 +141,11 @@ def render_batch_inspect_report(
         )
     )
 
-    t = Table(show_header=True, header_style="bold cyan")
-    t.add_column("数据集")
-    t.add_column("版本")
-    t.add_column("状态")
-    t.add_column("Episodes", justify="right")
-    t.add_column("Frames", justify="right")
-    t.add_column("视频数", justify="right")
-    t.add_column("抽检 Ep", justify="right")
-    t.add_column("主要告警")
+    right = {"justify": "right"}
+    t = make_table(
+        None,
+        ["数据集", "版本", "状态", ("Episodes", right), ("Frames", right), ("视频数", right), ("抽检 Ep", right), "主要告警"],
+    )
     for r in batch.rows:
         t.add_row(
             r.dataset_name,
@@ -199,12 +178,11 @@ def render_convert_report(report: ConvertReport, console: Console | None = None)
     )
 
     if report.video_stats:
-        t_v = Table(title="视频切分统计", show_header=True, header_style="bold cyan")
-        t_v.add_column("Video Key")
-        t_v.add_column("Episodes", justify="right")
-        t_v.add_column("无损拷贝 (copy)", justify="right")
-        t_v.add_column("帧精确重编码 (reencode)", justify="right")
-        t_v.add_column("输出编码")
+        right = {"justify": "right"}
+        t_v = make_table(
+            "视频切分统计",
+            ["Video Key", ("Episodes", right), ("无损拷贝 (copy)", right), ("帧精确重编码 (reencode)", right), "输出编码"],
+        )
         for vs in report.video_stats:
             t_v.add_row(
                 vs.video_key,
@@ -228,10 +206,7 @@ def render_convert_report(report: ConvertReport, console: Console | None = None)
         )
 
     if report.findings:
-        t_f = Table(title="告警与诊断汇总", show_header=True, header_style="bold magenta")
-        t_f.add_column("级别")
-        t_f.add_column("类别")
-        t_f.add_column("说明")
+        t_f = make_table("告警与诊断汇总", ["级别", "类别", "说明"], header_style="bold magenta")
         inspected = len(report.verification.sampled_episode_indices) if report.verification else 0
         for f, message in _display_findings(report.findings, inspected):
             t_f.add_row(_badge(f.severity), f.category, message)
@@ -257,14 +232,11 @@ def render_batch_convert_report(
         )
     )
 
-    t = Table(show_header=True, header_style="bold cyan")
-    t.add_column("数据集")
-    t.add_column("状态")
-    t.add_column("Episodes", justify="right")
-    t.add_column("Frames", justify="right")
-    t.add_column("耗时 (s)", justify="right")
-    t.add_column("输出路径")
-    t.add_column("说明")
+    right = {"justify": "right"}
+    t = make_table(
+        None,
+        ["数据集", "状态", ("Episodes", right), ("Frames", right), ("耗时 (s)", right), "输出路径", "说明"],
+    )
     for r in batch.rows:
         t.add_row(
             r.dataset_name,

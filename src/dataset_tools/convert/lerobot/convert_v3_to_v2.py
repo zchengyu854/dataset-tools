@@ -4,15 +4,12 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import time
 from collections import defaultdict
 from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-import jsonlines
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -20,14 +17,17 @@ import pyarrow.parquet as pq
 
 from dataset_tools.common.findings import Finding, Findings
 from dataset_tools.convert.lerobot.convert_io import (
-    assert_non_destructive_paths,
     build_convert_report,
-    cleanup_dir,
     copy_dataset_ancillary,
-    default_output_dir,
-    make_staging_dir,
-    resolve_path,
+    prepare_conversion_paths,
+    resolve_workers,
+    run_parallel,
+    staging_workspace,
+    strip_v3_episode_fields,
+    update_video_feature_meta,
     verify_and_publish,
+    write_info,
+    write_jsonl,
 )
 from dataset_tools.convert.lerobot.schema import (
     DEFAULT_CHUNK_SIZE,
@@ -37,12 +37,10 @@ from dataset_tools.convert.lerobot.schema import (
     V21_DATA_PATH_TEMPLATE,
     V21_EPISODES_PATH,
     V21_EPISODES_STATS_PATH,
-    V21_INFO_PATH,
     V21_TASKS_PATH,
     V21_VIDEO_PATH_TEMPLATE,
     V30_DATA_PATH_TEMPLATE,
     V30_EPISODES_DIR,
-    V30_INFO_PATH,
     V30_STATS_PATH,
     V30_TASKS_PATH,
     V30_VIDEO_PATH_TEMPLATE,
@@ -76,19 +74,6 @@ from dataset_tools.convert.lerobot.video import (
 )
 
 
-def load_info(root: Path) -> dict[str, Any]:
-    info_path = root / V30_INFO_PATH
-    if not info_path.is_file():
-        raise FileNotFoundError(f"LeRobot metadata file not found: {info_path}")
-    return json.loads(info_path.read_text(encoding="utf-8"))
-
-
-def write_info(info: dict[str, Any], root: Path) -> None:
-    info_path = root / V21_INFO_PATH
-    info_path.parent.mkdir(parents=True, exist_ok=True)
-    info_path.write_text(json.dumps(info, indent=4, ensure_ascii=False) + "\n", encoding="utf-8")
-
-
 def load_v30_episode_records(root: Path) -> list[dict[str, Any]]:
     """Load consolidated episode metadata rows from `meta/episodes/chunk-*/file-*.parquet`."""
     episodes_dir = root / V30_EPISODES_DIR
@@ -98,8 +83,7 @@ def load_v30_episode_records(root: Path) -> list[dict[str, Any]]:
 
     records: list[dict[str, Any]] = []
     for pq_path in pq_paths:
-        table = pq.read_table(pq_path)
-        records.extend(table.to_pylist())
+        records.extend(pq.read_table(pq_path).to_pylist())
 
     records.sort(key=lambda rec: int(rec["episode_index"]))
     return records
@@ -121,28 +105,22 @@ def load_v30_raw_tasks(root: Path) -> list[tuple[int, Any]]:
     if "task_index" not in cols:
         raise ValueError(f"Column 'task_index' not found in {tasks_path} (columns: {cols})")
 
-    # Identify task string column: explicit 'task', pandas index '__index_level_0__', or other string col
-    task_col: str | None = None
-    for candidate in ("task", "__index_level_0__", "index"):
-        if candidate in cols:
-            task_col = candidate
-            break
+    # Identify task string column: explicit 'task', pandas index '__index_level_0__', single extra col,
+    # or the column referenced in Arrow's embedded pandas index metadata (no pandas import needed).
+    task_col = next((c for c in ("task", "__index_level_0__", "index") if c in cols), None)
     if task_col is None:
         other_cols = [c for c in cols if c != "task_index"]
         if len(other_cols) == 1:
             task_col = other_cols[0]
-        else:
-            # Fallback to pandas metadata if present
-            df = table.to_pandas()
-            rows = [
-                (int(row["task_index"]), None if isinstance(idx, float) and math.isnan(idx) else idx)
-                for idx, row in df.iterrows()
-            ]
-            rows.sort(key=lambda pair: pair[0])
-            return rows
+        elif table.schema.metadata and b"pandas" in table.schema.metadata:
+            pmeta = json.loads(table.schema.metadata[b"pandas"].decode("utf-8"))
+            idx_cols = pmeta.get("index_columns") or []
+            task_col = next((c for c in idx_cols if isinstance(c, str) and c in cols), None)
+    if task_col is None:
+        raise ValueError(f"Cannot identify task column in {tasks_path} (columns: {cols})")
 
     rows = [
-        (int(idx), text)
+        (int(idx), None if isinstance(text, float) and math.isnan(text) else text)
         for idx, text in zip(
             table.column("task_index").to_pylist(), table.column(task_col).to_pylist(), strict=True
         )
@@ -155,11 +133,10 @@ def _convert_tasks(root: Path, new_root: Path) -> list[int]:
     tasks = [(idx, require_task_text(text, idx)) for idx, text in load_v30_raw_tasks(root)]
     if not tasks:
         raise ValueError(f"v3.0 tasks parquet is empty: {root / V30_TASKS_PATH}")
-    out_path = new_root / V21_TASKS_PATH
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with jsonlines.open(out_path, mode="w") as writer:
-        for task_index, task_text in tasks:
-            writer.write({"task_index": task_index, "task": task_text})
+    write_jsonl(
+        new_root / V21_TASKS_PATH,
+        ({"task_index": task_index, "task": task_text} for task_index, task_text in tasks),
+    )
     return [task_index for task_index, _ in tasks]
 
 
@@ -473,16 +450,11 @@ def _convert_videos(
                 )
             jobs.append((vk, src_path, specs, key_fps))
 
-    default_workers = min(4, os.cpu_count() or 1)
-    max_workers = max(1, cfg.workers if cfg.workers is not None else default_workers)
-
-    results_by_key: dict[str, list[SegmentSplitResult]] = defaultdict(list)
-
     def _run_job(
         job: tuple[str, Path, list[EpisodeVideoSpec], float | None],
     ) -> tuple[str, list[SegmentSplitResult]]:
         vk, src_path, specs, key_fps = job
-        res = split_video_file(
+        return vk, split_video_file(
             src_path,
             specs,
             mode=cfg.video_mode,
@@ -492,18 +464,10 @@ def _convert_videos(
             preset=cfg.preset,
             fps_override=key_fps,
         )
-        return vk, res
 
-    if max_workers == 1 or len(jobs) <= 1:
-        for job in jobs:
-            vk, res = _run_job(job)
-            results_by_key[vk].extend(res)
-    else:
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(jobs))) as executor:
-            futures = [executor.submit(_run_job, job) for job in jobs]
-            for fut in as_completed(futures):
-                vk, res = fut.result()
-                results_by_key[vk].extend(res)
+    results_by_key: dict[str, list[SegmentSplitResult]] = defaultdict(list)
+    for vk, res in run_parallel(_run_job, jobs, resolve_workers(cfg.workers)):
+        results_by_key[vk].extend(res)
 
     stats_list: list[VideoConversionStats] = []
     codec_updates: dict[str, tuple[str, str]] = {}
@@ -558,49 +522,28 @@ def _convert_episodes_metadata(
     missing_stats_episodes: list[int] = []
     stats_by_ep: dict[int, dict[str, Any]] = {}
     lengths: dict[int, int] = {}
+    episode_rows: list[dict[str, Any]] = []
+    stats_rows: list[dict[str, Any]] = []
 
-    with (
-        jsonlines.open(episodes_path, mode="w") as episodes_writer,
-        jsonlines.open(stats_path, mode="w") as stats_writer,
-    ):
-        for rec in sorted(episode_records, key=lambda r: int(r["episode_index"])):
-            ep_idx = int(rec["episode_index"])
-            legacy_episode = {
-                key: value
-                for key, value in rec.items()
-                if not key.startswith("data/")
-                and not key.startswith("videos/")
-                and not key.startswith("stats/")
-                and not key.startswith("meta/")
-                and key not in {"dataset_from_index", "dataset_to_index"}
-            }
+    for rec in sorted(episode_records, key=lambda r: int(r["episode_index"])):
+        ep_idx = int(rec["episode_index"])
+        legacy_episode = strip_v3_episode_fields(rec)
+        if legacy_episode.get("length") is None:
+            computed_len = _episode_length_from_record(rec)
+            if computed_len is not None:
+                legacy_episode["length"] = computed_len
+        episode_rows.append({key: to_serializable(val) for key, val in legacy_episode.items()})
 
-            if "length" not in legacy_episode or legacy_episode["length"] is None:
-                computed_len = _episode_length_from_record(rec)
-                if computed_len is not None:
-                    legacy_episode["length"] = computed_len
+        stats_flat = {k: v for k, v in rec.items() if k.startswith("stats/") and v is not None}
+        stats_nested = unflatten_dict(stats_flat).get("stats", {}) if stats_flat else {}
+        if not stats_nested:
+            missing_stats_episodes.append(ep_idx)
+        stats_by_ep[ep_idx] = stats_nested
+        lengths[ep_idx] = int(legacy_episode.get("length") or 0)
+        stats_rows.append({"episode_index": ep_idx, "stats": to_serializable(stats_nested)})
 
-            episodes_writer.write(
-                {key: to_serializable(val) for key, val in legacy_episode.items()}
-            )
-
-            stats_flat = {
-                key: rec[key]
-                for key in rec
-                if key.startswith("stats/") and rec[key] is not None
-            }
-            stats_nested = unflatten_dict(stats_flat).get("stats", {}) if stats_flat else {}
-            if not stats_nested:
-                missing_stats_episodes.append(ep_idx)
-            stats_by_ep[ep_idx] = stats_nested
-            lengths[ep_idx] = int(legacy_episode.get("length") or 0)
-
-            stats_writer.write(
-                {
-                    "episode_index": ep_idx,
-                    "stats": to_serializable(stats_nested),
-                }
-            )
+    write_jsonl(episodes_path, episode_rows)
+    write_jsonl(stats_path, stats_rows)
 
     if missing_stats_episodes:
         msg = (
@@ -678,21 +621,11 @@ def _build_v21_info(
             ft.pop("fps", None)
         elif key in codec_updates:
             new_codec, new_pix_fmt = codec_updates[key]
-            meta_key = "info" if isinstance(ft.get("info"), dict) else (
-                "video_info" if isinstance(ft.get("video_info"), dict) else "info"
-            )
-            ft_info = ft.setdefault(meta_key, {})
-            if isinstance(ft_info, dict):
-                ft_info["video.codec"] = new_codec
-                ft_info["video.pix_fmt"] = new_pix_fmt
+            update_video_feature_meta(ft, codec=new_codec, pix_fmt=new_pix_fmt)
 
     out["total_chunks"] = math.ceil(total_episodes / chunks_size) if total_episodes > 0 else 0
     out["total_videos"] = total_episodes * len(video_keys)
     return out
-
-
-def _copy_ancillary(root: Path, new_root: Path) -> None:
-    copy_dataset_ancillary(root, new_root, copy_stats=True)
 
 
 def convert_v30_to_v21(
@@ -703,23 +636,13 @@ def convert_v30_to_v21(
     """Convert a local LeRobot v3.0 dataset directory into a standard v2.1 dataset directory."""
     t0 = time.monotonic()
     cfg = config or ConvertConfig()
-    src = resolve_path(source_dir)
-    if not src.exists() or not src.is_dir():
-        raise FileNotFoundError(f"Source dataset directory does not exist: {src}")
-
-    info = load_info(src)
-    src_version = str(info.get("codebase_version", "unknown"))
-    if src_version != LEROBOT_V30:
-        raise ValueError(
-            f"Source dataset codebase_version is '{src_version}', expected '{LEROBOT_V30}'"
-        )
-
-    dst = resolve_path(output_dir) if output_dir is not None else default_output_dir(src, LEROBOT_V21)
-    assert_non_destructive_paths(src, dst)
-    if dst.exists() and not cfg.overwrite:
-        raise FileExistsError(
-            f"Output directory already exists: {dst} (pass --overwrite to replace)"
-        )
+    src, dst, info, src_version = prepare_conversion_paths(
+        source_dir,
+        output_dir,
+        expected_source_version=LEROBOT_V30,
+        target_version=LEROBOT_V21,
+        overwrite=cfg.overwrite,
+    )
 
     episode_records = load_v30_episode_records(src)
     if not episode_records:
@@ -735,14 +658,8 @@ def convert_v30_to_v21(
     data_template = info.get("data_path") or V30_DATA_PATH_TEMPLATE
     video_template = info.get("video_path") or V30_VIDEO_PATH_TEMPLATE
 
-    tmp_dir = make_staging_dir(dst)
     findings = Findings()
-    verification = None
-    published = False
-    total_frames = 0
-    total_tasks = 0
-    video_stats: list[VideoConversionStats] = []
-    try:
+    with staging_workspace(dst) as tmp_dir:
         check_convert_episode_tasks(findings, episode_records, strict=cfg.strict)
         task_indices = _convert_tasks(src, tmp_dir)
         total_tasks = len(task_indices)
@@ -762,18 +679,9 @@ def convert_v30_to_v21(
         )
         findings.extend(f_meta)
 
-        v21_info = _build_v21_info(info, episode_records, video_keys, codec_updates)
-        write_info(v21_info, tmp_dir)
-        _copy_ancillary(src, tmp_dir)
-
+        write_info(_build_v21_info(info, episode_records, video_keys, codec_updates), tmp_dir)
+        copy_dataset_ancillary(src, tmp_dir, copy_stats=True)
         verification, published = verify_and_publish(tmp_dir, dst, cfg, findings)
-        tmp_dir = None
-    except Exception:
-        cleanup_dir(tmp_dir)
-        tmp_dir = None
-        raise
-    finally:
-        cleanup_dir(tmp_dir)
 
     return build_convert_report(
         src=src,

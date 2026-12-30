@@ -7,9 +7,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from dataset_tools.common.findings import Severity
-from dataset_tools.convert.lerobot.convert_io import assert_batch_path_plan, resolve_path
+from dataset_tools.convert.lerobot.convert_io import (
+    assert_batch_path_plan,
+    load_info,
+    resolve_path,
+)
 from dataset_tools.convert.lerobot.convert_v2_to_v3 import convert_v21_to_v30
-from dataset_tools.convert.lerobot.convert_v3_to_v2 import convert_v30_to_v21, load_info
+from dataset_tools.convert.lerobot.convert_v3_to_v2 import convert_v30_to_v21
 from dataset_tools.convert.lerobot.schema import (
     LEROBOT_V21,
     LEROBOT_V30,
