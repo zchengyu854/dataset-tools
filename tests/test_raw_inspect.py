@@ -1481,7 +1481,7 @@ def _dataset_mode_dir(root: Path) -> Path:
 @pytest.mark.parametrize(
     ("kind", "mutate"),
     [
-        ("dataset", "double_sphere"),
+        ("dataset", "omni"),
         ("dataset", "resolution"),
         ("dataset", "bad_R"),
         ("image", "uint16"),
@@ -1495,8 +1495,8 @@ def test_inspect_projection_invalid_reasons_match_check_projection(tmp_path: Pat
     else:
         _image_mode_dir(ds)
     calib = ds / "calib.json"
-    if mutate == "double_sphere":
-        _write_proj_calib(calib, camera="double_sphere")
+    if mutate == "omni":
+        _write_proj_calib(calib, camera="omni")
     elif mutate == "resolution":
         _write_proj_calib(calib)
         data = json.loads(calib.read_text(encoding="utf-8"))
@@ -1754,3 +1754,253 @@ def test_inspect_projection_corrupt_calib_matches_check_projection(tmp_path: Pat
     assert "calib.json" in text
     assert "缺少双目标定文件" not in text
     assert ready.issues[0] in text
+
+
+_DS_XI, _DS_ALPHA = -0.18, 0.59
+_DS_FX = _DS_FY = 260.0
+
+
+def _kalibr_ds_dict(
+    *,
+    width: int = _PROJ_W,
+    height: int = _PROJ_H,
+    xi: float = _DS_XI,
+    alpha: float = _DS_ALPHA,
+    distortion: list[float] | None = None,
+    distortion_model: str = "none",
+    intrinsics: list[float] | None = None,
+) -> dict:
+    cam = {
+        "camera_model": "ds",
+        "distortion_model": distortion_model,
+        "intrinsics": list(intrinsics or [xi, alpha, _DS_FX, _DS_FY, width / 2.0, height / 2.0]),
+        "distortion_coeffs": [] if distortion is None else list(distortion),
+        "resolution": [width, height],
+    }
+    return {
+        "cam0": dict(cam),
+        "cam1": {
+            **cam,
+            "T_cn_cnm1": [
+                [1.0, 0.0, 0.0, -0.12],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        },
+    }
+
+
+def _write_kalibr_ds(path: Path, **kwargs) -> Path:
+    path.write_text(yaml.safe_dump(_kalibr_ds_dict(**kwargs)), encoding="utf-8")
+    return path
+
+
+def test_inspect_projection_double_sphere_ready_dataset_and_image(tmp_path: Path):
+    ds = _dataset_mode_dir(tmp_path / "ds_projection_dataset")
+    _write_kalibr_ds(ds / "camchain.yaml")
+    report = inspect_raw_dataset(ds)
+    ready = report.projection_readiness
+    assert ready is not None and ready.ready is True and ready.mode == "dataset"
+    assert ready.calib_path == "camchain.yaml"
+    assert ready.suggested_command is not None
+    assert "dtools check-projection" in ready.suggested_command
+    text = _render_plain(report)
+    assert "可运行（数据集目录模式）" in text
+    wide = _render_width(report, 200)
+    assert "可校正 / 后端" in wide and "是 (native_double_sphere)" in wide
+    assert "OpenCV 可校正" not in wide
+    _run_suggested_command(ready.suggested_command, tmp_path / "ds_ds_out")
+
+    img = _image_mode_dir(tmp_path / "ds_projection_image")
+    _write_kalibr_ds(img / "camchain.yaml")
+    image_report = inspect_raw_dataset(img)
+    image_ready = image_report.projection_readiness
+    assert image_ready is not None and image_ready.ready is True and image_ready.mode == "image"
+    assert image_ready.suggested_command is not None
+    assert "--calib" in image_ready.suggested_command
+    assert "--points" in image_ready.suggested_command
+    image_text = _render_plain(image_report)
+    assert "可运行（单帧图片模式）" in image_text
+    _run_suggested_command(image_ready.suggested_command, tmp_path / "ds_img_out")
+
+
+@pytest.mark.parametrize(
+    ("kind", "mutate"),
+    [
+        ("dataset", "alpha"),
+        ("dataset", "xi"),
+        ("dataset", "distortion"),
+        ("dataset", "param_count"),
+        ("image", "alpha"),
+    ],
+)
+def test_inspect_projection_invalid_double_sphere_matches_check_projection(
+    tmp_path: Path, kind: str, mutate: str
+):
+    root = tmp_path / f"{kind}_ds_{mutate}"
+    if kind == "dataset":
+        _dataset_mode_dir(root)
+    else:
+        _image_mode_dir(root)
+    kwargs: dict = {}
+    if mutate == "alpha":
+        kwargs["alpha"] = 1.2
+    elif mutate == "xi":
+        kwargs["xi"] = -1.0
+    elif mutate == "distortion":
+        kwargs["distortion"] = [0.1, 0.0, 0.0, 0.0]
+    else:
+        kwargs["intrinsics"] = [_DS_XI, _DS_ALPHA, _DS_FX, _DS_FY, _PROJ_W / 2.0]
+    calib = _write_kalibr_ds(root / "camchain.yaml", **kwargs)
+
+    report = inspect_raw_dataset(root)
+    ready = report.projection_readiness
+    assert ready is not None and ready.ready is False
+    assert ready.issues
+    inspect_reason = ready.issues[0]
+    assert "double_sphere 标定无效" in inspect_reason
+
+    if kind == "dataset":
+        with pytest.raises(ValueError) as exc:
+            check_dataset_projection(root, tmp_path / "bad_ds_ds_out", calib_path=calib)
+    else:
+        with pytest.raises(ValueError) as exc:
+            check_projection(root / "left.png", calib, root / "points.csv", tmp_path / "bad_ds_img_out")
+    assert inspect_reason == str(exc.value)
+    assert inspect_reason in _render_plain(report)
+
+
+def test_inspect_projection_double_sphere_80col_command_is_copyable(tmp_path: Path):
+    ds = _dataset_mode_dir(tmp_path / "ds projection with spaces")
+    _write_kalibr_ds(ds / "camchain.yaml")
+    report = inspect_raw_dataset(ds)
+    ready = report.projection_readiness
+    assert ready is not None and ready.ready and ready.suggested_command
+    extracted = _extract_check_projection_command(_render_width(report, 80))
+    assert extracted == ready.suggested_command
+    _bash_run_suggested(extracted, tmp_path / "ds80_ds_out")
+
+    cli = subprocess.run(
+        [_dtools_bin(), "inspect", str(ds)],
+        env=_tool_env(columns="80"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli.returncode == 0, cli.stdout + cli.stderr
+    cli_cmd = _extract_check_projection_command(cli.stdout)
+    assert cli_cmd == ready.suggested_command
+    _bash_run_suggested(cli_cmd, tmp_path / "ds80_ds_cli_out")
+
+    pty_cmd = _extract_check_projection_command(_pty_inspect(ds, 80))
+    assert pty_cmd == ready.suggested_command
+    _bash_run_suggested(pty_cmd, tmp_path / "ds80_ds_pty_out")
+
+
+_RECT_W, _RECT_H, _RECT_N = 64, 48, 2
+
+
+def _write_rectify_plain(root: Path, *, width: int = _RECT_W, height: int = _RECT_H) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    left = np.full((height, width, 3), 40, dtype=np.uint8)
+    right = np.full((height, width, 3), 90, dtype=np.uint8)
+    left[8:24, 8:24] = (20, 180, 220)
+    right[8:24, 12:28] = (20, 180, 220)
+    _write_mp4(root / "left.mp4", [left] * _RECT_N, fps=10)
+    _write_mp4(root / "right.mp4", [right] * _RECT_N, fps=10)
+    _write_kalibr_yaml(root / "camchain.yaml", width=width, height=height)
+    return root
+
+
+def _cli_plain(result) -> str:
+    return _plain(result.output + (result.stderr or ""))
+
+
+def test_cli_stereo_rectify_success_and_crop_valid_roi(tmp_path: Path):
+    src = _write_rectify_plain(tmp_path / "stereo_src")
+    out = tmp_path / "stereo_out"
+    result = CliRunner().invoke(app, ["stereo", "rectify", str(src), "-o", str(out)])
+    text = _cli_plain(result)
+    assert result.exit_code == 0, text
+    assert "Traceback" not in text
+    assert (out / "left_rectified.mp4").is_file()
+    assert (out / "right_rectified.mp4").is_file()
+    meta = json.loads((out / "rectify_metadata.json").read_text(encoding="utf-8"))
+    assert meta["roi_crop_applied"] is False
+    assert meta["frame_count"] == _RECT_N
+
+    crop_out = tmp_path / "stereo_crop_out"
+    cropped = CliRunner().invoke(
+        app, ["stereo", "rectify", str(src), "-o", str(crop_out), "--crop-valid-roi"]
+    )
+    crop_text = _cli_plain(cropped)
+    assert cropped.exit_code == 0, crop_text
+    crop_meta = json.loads((crop_out / "rectify_metadata.json").read_text(encoding="utf-8"))
+    assert crop_meta["roi_crop_applied"] is True
+    assert (crop_out / "left_rectified.mp4").is_file()
+
+
+def test_cli_stereo_rectify_friendly_errors(tmp_path: Path):
+    src = _write_rectify_plain(tmp_path / "stereo_err")
+    runner = CliRunner()
+
+    missing = runner.invoke(
+        app,
+        ["stereo", "rectify", str(src), "-o", str(tmp_path / "missing_out"), "--calib", "no_such_calib.yaml"],
+    )
+    missing_text = _cli_plain(missing)
+    assert missing.exit_code == 1, missing_text
+    assert "Traceback" not in missing_text
+    assert "双目校正失败" in missing_text
+
+    out = tmp_path / "exists_out"
+    first = runner.invoke(app, ["stereo", "rectify", str(src), "-o", str(out)])
+    assert first.exit_code == 0, _cli_plain(first)
+    again = runner.invoke(app, ["stereo", "rectify", str(src), "-o", str(out)])
+    again_text = _cli_plain(again)
+    assert again.exit_code == 1, again_text
+    assert "Traceback" not in again_text
+    assert "--overwrite" in again_text
+
+    bad_codec = runner.invoke(
+        app,
+        ["stereo", "rectify", str(src), "-o", str(tmp_path / "codec_out"), "--vcodec", "not_a_codec"],
+    )
+    codec_text = _cli_plain(bad_codec)
+    assert bad_codec.exit_code == 1, codec_text
+    assert "Traceback" not in codec_text
+    assert "编码器" in codec_text
+
+    small = tmp_path / "small_src"
+    small.mkdir()
+    frame = np.full((24, 32, 3), 50, dtype=np.uint8)
+    _write_mp4(small / "left.mp4", [frame] * _RECT_N, fps=10)
+    _write_mp4(small / "right.mp4", [frame] * _RECT_N, fps=10)
+    _write_kalibr_yaml(small / "camchain.yaml", width=_RECT_W, height=_RECT_H)
+    smaller = runner.invoke(app, ["stereo", "rectify", str(small), "-o", str(tmp_path / "small_out")])
+    small_text = _cli_plain(smaller)
+    assert smaller.exit_code == 1, small_text
+    assert "Traceback" not in small_text
+    assert "小于标定" in small_text
+
+    bad_layout = runner.invoke(
+        app, ["stereo", "rectify", str(src), "-o", str(tmp_path / "layout_out"), "--layout", "diagonal"]
+    )
+    layout_text = _cli_plain(bad_layout)
+    assert bad_layout.exit_code == 1, layout_text
+    assert "Traceback" not in layout_text
+
+    bad_alpha = runner.invoke(
+        app, ["stereo", "rectify", str(src), "-o", str(tmp_path / "alpha_out"), "--alpha", "1.5"]
+    )
+    alpha_text = _cli_plain(bad_alpha)
+    assert bad_alpha.exit_code == 1, alpha_text
+    assert "Traceback" not in alpha_text
+
+    bad_crf = runner.invoke(
+        app, ["stereo", "rectify", str(src), "-o", str(tmp_path / "crf_out"), "--crf", "99"]
+    )
+    crf_text = _cli_plain(bad_crf)
+    assert bad_crf.exit_code == 1, crf_text
+    assert "Traceback" not in crf_text

@@ -27,6 +27,27 @@ MIN_GROUP = 8
 MAX_SIGNAL_CHANNELS = 256
 _TRAJ_POINTS = 32
 
+# Per-channel near-frozen: at most one isolated moving diff on short episodes,
+# otherwise at most 0.1% of diffs, with a 32-frame floor against tiny clips.
+NEAR_FROZEN_FRAC = 0.999
+NEAR_FROZEN_MIN_FRAMES = 32
+NEAR_FROZEN_ATOL = 3e-4
+ALL_ZERO_ATOL = 1e-12
+DEAD_CHANNEL_ATOL = 1e-8  # same range limit as FEATURE_DEAD_CHANNEL
+
+# Dual-threshold ACTION_SPIKE helper. Absolute floor matches the previous
+# ACTION_SPIKE minimum; the ratio uses the median *nonzero* adjacent change so
+# repeated frames do not collapse the baseline to zero.
+SPIKE_ABS = 1.0
+SPIKE_RATIO = 50.0
+SPIKE_MIN_DELTA = 1e-12
+
+_FLAG_CHANNEL = re.compile(
+    r"(?:^|[._\-/])(?:mask|masks|valid|validity|flag|flags|is_valid)(?:$|[._\-/0-9])",
+    re.IGNORECASE,
+)
+_GRIPPER_CHANNEL = re.compile(r"gripper", re.IGNORECASE)
+
 _PLACEHOLDER = re.compile(
     r"(?:(?:test|testing|task|default|placeholder|sample|demo|todo|tbd|untitled|unknown|"
     r"none|null|nan|n/?a|na|dummy|foo|bar|asdf|x{2,}|测试|任务|默认|占位|未知|无)"
@@ -60,6 +81,116 @@ def channel_names(feature: Any) -> list[str] | None:
     if isinstance(names, list) and names and all(isinstance(n, str) for n in names):
         return names
     return None
+
+
+def _feature_names(feature: Any, width: int) -> list[str] | None:
+    names = channel_names(feature)
+    if names is not None and len(names) == width:
+        return names
+    return None
+
+
+def _flag_channel(name: str | None) -> bool:
+    return bool(name) and _FLAG_CHANNEL.search(name) is not None
+
+
+def _gripper_channel(name: str | None) -> bool:
+    return bool(name) and _GRIPPER_CHANNEL.search(name) is not None
+
+
+def _binary_toggle(col: np.ndarray) -> bool:
+    """True for 0/1 or -1/1 style toggles; other two-level steps stay in scope."""
+    if col.size < 4:
+        return False
+    finite = col[np.isfinite(col)]
+    if finite.size < 4:
+        return False
+    low, high = float(finite.min()), float(finite.max())
+    span = high - low
+    if span < 1e-3 or any(abs(v - round(v)) > 1e-3 or abs(v) > 1.001 for v in (low, high)):
+        return False
+    band = max(1e-6, 0.02 * span)
+    at_low = int(np.count_nonzero(finite - low <= band))
+    at_high = int(np.count_nonzero(high - finite <= band))
+    if at_low + at_high < finite.size:
+        return False
+    return min(at_low, at_high) > 1
+
+
+def _skip_stuck_channel(col: np.ndarray, name: str | None) -> bool:
+    return _flag_channel(name) or _gripper_channel(name) or _binary_toggle(col)
+
+
+def _as_matrix(mat: np.ndarray) -> np.ndarray | None:
+    arr = np.asarray(mat, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        return None
+    return arr
+
+
+def detect_action_spike(
+    mat: np.ndarray,
+    names: list[str] | None = None,
+    *,
+    abs_threshold: float = SPIKE_ABS,
+    ratio: float = SPIKE_RATIO,
+) -> dict[str, Any] | None:
+    """Return ACTION_SPIKE detail fields, or None when no channel exceeds both thresholds.
+
+    A channel is flagged only when its largest adjacent jump is above
+    ``abs_threshold`` *and* above ``ratio`` times the median nonzero adjacent
+    change. A flat channel with at most two nonzero diffs has a zero baseline,
+    so the relative condition holds. Binary toggles and gripper-named channels
+    are ignored. ``max_step`` is the largest
+    adjacent jump over every channel, matching the previous ACTION_SPIKE key.
+    """
+    view = _as_matrix(mat)
+    if view is None or len(view) < 3:
+        return None
+    mag = np.abs(np.diff(view, axis=0))
+    max_step = float(np.max(mag)) if mag.size else 0.0
+    width = view.shape[1]
+    labels = list(names) if names is not None and len(names) == width else None
+    hits: list[dict[str, Any]] = []
+    for c in range(width):
+        label = labels[c] if labels is not None else None
+        if _gripper_channel(label) or _binary_toggle(view[:, c]):
+            continue
+        jump = float(mag[:, c].max())
+        positive = mag[:, c][mag[:, c] > SPIKE_MIN_DELTA]
+        # A flat channel with one outlier has no baseline motion besides the spike.
+        if positive.size <= 2:
+            typical = 0.0
+        else:
+            typical = float(np.median(positive))
+        ratio_threshold = float(ratio) * typical
+        if jump > abs_threshold and jump > ratio_threshold:
+            hits.append({
+                "channel": c,
+                "name": labels[c] if labels is not None else str(c),
+                "jump": jump,
+                "typical": typical,
+                "abs_threshold": float(abs_threshold),
+                "ratio_threshold": ratio_threshold,
+            })
+    if not hits:
+        return None
+    hits.sort(key=lambda item: item["jump"], reverse=True)
+    shown = hits[:8]
+    worst = shown[0]
+    return {
+        "max_step": max_step,
+        "channels": [item["channel"] for item in shown],
+        "channel_names": [item["name"] for item in shown],
+        "jump": worst["jump"],
+        "jumps": [item["jump"] for item in shown],
+        "typical_step": worst["typical"],
+        "abs_threshold": worst["abs_threshold"],
+        "ratio_threshold": worst["ratio_threshold"],
+        "ratio": float(ratio),
+    }
 
 
 def _names_fit(feature: dict[str, Any], shape: list[int]) -> bool:
@@ -428,6 +559,65 @@ class SignalAudit:
     def _profile_error(self, key: str, reason: str) -> None:
         self.profile_errors.setdefault(key, reason)
 
+    def _scan_signal_health(
+        self, findings: Findings, ep: int, feature: str, mat: np.ndarray | None
+    ) -> None:
+        """Per-episode all-zero / near-frozen checks; independent of MIN_GROUP."""
+        view = None if mat is None else _as_matrix(mat)
+        if view is None or view.shape[1] > MAX_SIGNAL_CHANNELS:
+            return
+        if np.all(np.abs(view) <= ALL_ZERO_ATOL):
+            findings.warn(
+                "data",
+                "SIGNAL_ALL_ZERO",
+                f"Episode {ep}: {feature} 信号全为零",
+                detail={"episode_index": ep, "feature": feature},
+            )
+            return
+        n_diff = len(view) - 1
+        if len(view) < NEAR_FROZEN_MIN_FRAMES or n_diff <= 0:
+            return
+        names = _feature_names(self.features.get(feature), view.shape[1])
+        mag = np.abs(np.diff(view, axis=0))
+        allow = max(1, int(0.001 * n_diff))
+        span = np.ptp(view, axis=0)
+        frozen: list[int] = []
+        fracs: list[float] = []
+        for c in range(view.shape[1]):
+            # Constant channels are already reported as FEATURE_DEAD_CHANNEL.
+            if span[c] <= DEAD_CHANNEL_ATOL:
+                continue
+            label = names[c] if names is not None else None
+            if _skip_stuck_channel(view[:, c], label):
+                continue
+            scale = float(np.max(np.abs(view[:, c])))
+            tol = NEAR_FROZEN_ATOL + 1e-5 * scale
+            moving = np.flatnonzero(mag[:, c] > tol)
+            # One interior glitch is two adjacent diffs; treat that as one isolated change.
+            isolated = moving.size <= allow or (
+                moving.size == 2 and int(moving[1]) == int(moving[0]) + 1
+            )
+            if isolated:
+                frozen.append(c)
+                fracs.append(1.0 - moving.size / n_diff)
+        if not frozen:
+            return
+        shown = frozen[:8]
+        findings.warn(
+            "data",
+            "SIGNAL_NEAR_FROZEN",
+            f"Episode {ep}: {feature} 通道接近冻结 {shown[:5]}",
+            detail={
+                "episode_index": ep,
+                "feature": feature,
+                "channels": shown,
+                "channel_names": [
+                    names[c] if names is not None else str(c) for c in shown
+                ],
+                "near_zero_fraction": [round(fracs[i], 6) for i in range(len(shown))],
+            },
+        )
+
     def observe(
         self,
         findings: Findings,
@@ -474,6 +664,8 @@ class SignalAudit:
 
         action = mats.get("action")
         state = mats.get("observation.state")
+        self._scan_signal_health(findings, ep, "action", action)
+        self._scan_signal_health(findings, ep, "observation.state", state)
         primary = "action" if action is not None else "observation.state"
         mat = mats.get(primary)
         if mat is None or len(mat) < 3:
@@ -711,15 +903,33 @@ class SignalAudit:
         limit = np.maximum(8.0 * ref, 0.05 * span)
         limit[ref <= 0] = np.inf
         reported = {f.detail.get("episode_index") for f in findings if f.code == "ACTION_SPIKE"}
+        primary = "action" if "action" in self.features else "observation.state"
+        width = int(span.size)
+        names = _feature_names(self.features.get(primary), width)
+        step_limit = 8.0 * ref
+        span_limit = 0.05 * span
         for s in signals:
             if s.ep in reported:
                 continue
             chans = np.flatnonzero((s.glitch > limit) & ~s.discrete).tolist()
             if chans:
+                shown = chans[:8]
+                jumps = [float(s.glitch[c]) for c in shown]
+                worst = int(np.argmax(s.glitch[shown]))
                 findings.warn(
                     "data", "SIGNAL_GLITCH",
-                    f"Episode {s.ep}: 通道出现相对数据集异常的瞬时跳变 {chans[:5]}",
-                    detail={"episode_index": s.ep, "channels": chans[:8]},
+                    f"Episode {s.ep}: 通道出现相对数据集异常的瞬时跳变 {shown[:5]}",
+                    detail={
+                        "episode_index": s.ep,
+                        "channels": shown,
+                        "channel_names": [
+                            names[c] if names is not None else str(c) for c in shown
+                        ],
+                        "jump": jumps[worst],
+                        "jumps": jumps,
+                        "abs_threshold": float(span_limit[shown[worst]]),
+                        "ratio_threshold": float(step_limit[shown[worst]]),
+                    },
                 )
 
     def _finish_clipping(

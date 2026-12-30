@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 from fractions import Fraction
+from io import StringIO
 from pathlib import Path
 
 import av
@@ -11,12 +13,30 @@ import cv2
 import numpy as np
 import pytest
 import yaml
+from rich.console import Console
 from typer.testing import CliRunner
 
-from dataset_tools.analysis.stereo.config import AuditConfig, DatasetProfile
+from dataset_tools.analysis.stereo.config import AuditConfig, AuditThresholds, DatasetProfile
+from dataset_tools.analysis.stereo.models import AuditReport
 from dataset_tools.analysis.stereo.pipeline import audit_batch, audit_dataset
+from dataset_tools.analysis.stereo.rectify_core import (
+    DEFAULT_MIN_CELLS,
+    DEFAULT_MIN_MATCHES,
+    DEFAULT_P95_FAIL_PX,
+    DEFAULT_P95_WARN_PX,
+)
+from dataset_tools.analysis.stereo.stereo_qa import (
+    _build_rectify_maps,
+    _rectify_map,
+    _stereo_rectify,
+    _to_opencv_extrinsics,
+)
 from dataset_tools.cli import app
 from dataset_tools.common.findings import Severity
+from dataset_tools.report.stereo.html_report import render_html_report
+from dataset_tools.report.stereo.terminal import render_terminal_report
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _make_textured_stereo_pair(
@@ -294,7 +314,7 @@ def test_fisheye_and_double_sphere_and_kitti_and_inventory_aggregation(tmp_path:
     agg_dirs = [d for d in rep_fish.inventory.directories if d.relative_path == "extra_frames"]
     assert len(agg_dirs) == 1 and agg_dirs[0].aggregated and agg_dirs[0].file_count == 65
 
-    # 2. Kalibr Double Sphere extended model -> parsed cleanly, warns non-OpenCV rectifiable
+    # 2. Kalibr Double Sphere -> native rectification and QA metrics
     ds_ds = tmp_path / "seq_ds"
     ds_ds.mkdir()
     _write_mp4(ds_ds / "cam0.mp4", [l_img] * 4, fps=20)
@@ -322,13 +342,55 @@ def test_fisheye_and_double_sphere_and_kitti_and_inventory_aggregation(tmp_path:
         },
     }
     (ds_ds / "camchain.yaml").write_text(yaml.safe_dump(ds_calib), encoding="utf-8")
-    rep_ds = audit_dataset(ds_ds, config=AuditConfig(output_dir=tmp_path / "out_ds"))
+    out_ds = tmp_path / "out_ds"
+    rep_ds = audit_dataset(ds_ds, config=AuditConfig(output_dir=out_ds))
     assert rep_ds.calibration is not None
     assert rep_ds.calibration.camera_model == "double_sphere"
     assert rep_ds.calibration.left is not None and rep_ds.calibration.left.intrinsics_param_count == 6
-    assert not rep_ds.calibration.rectifiable
-    assert any(f.code == "CALIB_MODEL_NOT_OPENCV_RECTIFIABLE" for f in rep_ds.findings)
+    assert rep_ds.calibration.rectifiable
+    assert rep_ds.calibration.rectify_backend == "native_double_sphere"
+    assert not any(f.code == "CALIB_MODEL_NOT_OPENCV_RECTIFIABLE" for f in rep_ds.findings)
     assert rep_ds.stereo_qa is not None and rep_ds.stereo_qa.raw_image_path is not None
+    assert rep_ds.stereo_qa.rectified
+    assert rep_ds.stereo_qa.metrics_alpha0 is not None
+    assert (out_ds / "rect_alpha0.png").exists()
+    assert (out_ds / "rect_alpha1.png").exists()
+
+    # 3. Omni remains unsupported without a plugin
+    ds_omni = tmp_path / "seq_omni"
+    ds_omni.mkdir()
+    _write_mp4(ds_omni / "cam0.mp4", [l_img] * 4, fps=20)
+    _write_mp4(ds_omni / "cam1.mp4", [r_img] * 4, fps=20)
+    omni_calib = {
+        "cam0": {
+            "camera_model": "omni",
+            "distortion_model": "radtan",
+            "intrinsics": [0.8, 260.0, 260.0, 160.0, 120.0],
+            "distortion_coeffs": [0.0, 0.0, 0.0, 0.0],
+            "resolution": [320, 240],
+        },
+        "cam1": {
+            "camera_model": "omni",
+            "distortion_model": "radtan",
+            "intrinsics": [0.8, 260.0, 260.0, 160.0, 120.0],
+            "distortion_coeffs": [0.0, 0.0, 0.0, 0.0],
+            "resolution": [320, 240],
+            "T_cn_cnm1": [
+                [1.0, 0.0, 0.0, -0.10],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        },
+    }
+    (ds_omni / "camchain.yaml").write_text(yaml.safe_dump(omni_calib), encoding="utf-8")
+    rep_omni = audit_dataset(ds_omni, config=AuditConfig(output_dir=tmp_path / "out_omni"))
+    assert rep_omni.calibration is not None
+    assert rep_omni.calibration.camera_model == "omni"
+    assert not rep_omni.calibration.rectifiable
+    assert any(f.code == "CALIB_MODEL_NOT_OPENCV_RECTIFIABLE" for f in rep_omni.findings)
+    assert rep_omni.stereo_qa is not None and not rep_omni.stereo_qa.rectified
+    assert rep_omni.stereo_qa.raw_image_path is not None
 
 
 def test_batch_mode_and_cli_and_profile(tmp_path: Path) -> None:
@@ -596,3 +658,287 @@ def test_batch_html_href_percent_encodes_special_sequence_names(tmp_path: Path) 
     assert len(seen_targets) == len(seq_rels)
     assert all(count >= 2 for count in seen_targets.values())
 
+
+def _pad_stereo_pair(
+    left: np.ndarray, right: np.ndarray, pad_x: int, pad_y: int
+) -> tuple[np.ndarray, np.ndarray]:
+    def _pad(img: np.ndarray) -> np.ndarray:
+        h, w = img.shape[:2]
+        canvas = np.full((h + 2 * pad_y, w + 2 * pad_x, 3), 90, dtype=np.uint8)
+        canvas[pad_y : pad_y + h, pad_x : pad_x + w] = img
+        return canvas
+
+    return _pad(left), _pad(right)
+
+
+def _shift_vertical(img: np.ndarray, dy: int) -> np.ndarray:
+    out = np.full_like(img, 90)
+    if dy > 0:
+        out[dy:] = img[:-dy]
+    elif dy < 0:
+        out[:dy] = img[-dy:]
+    else:
+        out[:] = img
+    return out
+
+
+def _write_clean_pair(ds: Path, left: np.ndarray, right: np.ndarray, frames: int = 6) -> None:
+    ds.mkdir(parents=True, exist_ok=True)
+    _write_mp4(ds / "left.mp4", [left] * frames, fps=20)
+    _write_mp4(ds / "right.mp4", [right] * frames, fps=20)
+    (ds / "camchain.yaml").write_text(
+        yaml.safe_dump(_kalibr_radtan_yaml(baseline_m=0.12)), encoding="utf-8"
+    )
+
+
+def _terminal_text(report: AuditReport) -> str:
+    buf = StringIO()
+    render_terminal_report(
+        report, Console(file=buf, width=160, force_terminal=False, color_system=None)
+    )
+    return _ANSI.sub("", buf.getvalue())
+
+
+def test_align_threshold_defaults_match_rectify_core() -> None:
+    th = AuditThresholds()
+    assert th.align_min_matches == DEFAULT_MIN_MATCHES
+    assert th.align_min_cells == DEFAULT_MIN_CELLS
+    assert th.align_p95_warn_px == DEFAULT_P95_WARN_PX
+    assert th.align_p95_fail_px == DEFAULT_P95_FAIL_PX
+    assert callable(_to_opencv_extrinsics)
+    assert callable(_stereo_rectify)
+    assert callable(_rectify_map)
+    assert callable(_build_rectify_maps)
+
+
+def test_video_larger_than_calib_is_center_cropped(tmp_path: Path) -> None:
+    ds = tmp_path / "seq_crop"
+    left, right = _make_textured_stereo_pair(disparity_px=16, seed=91)
+    pad_l, pad_r = _pad_stereo_pair(left, right, pad_x=40, pad_y=30)
+    _write_clean_pair(ds, pad_l, pad_r)
+    out_dir = tmp_path / "out_crop"
+    report = audit_dataset(ds, config=AuditConfig(output_dir=out_dir))
+
+    assert report.video is not None
+    assert report.video.left is not None
+    assert report.video.left.eye_width == 400 and report.video.left.eye_height == 300
+    assert report.video.resolution_matches_calib is False
+    assert report.video.center_crop_box == [40, 30, 320, 240]
+    assert not any(f.code == "VIDEO_CALIB_RES_MISMATCH" for f in report.findings)
+    assert report.stereo_qa is not None and report.stereo_qa.rectified
+    assert report.stereo_qa.center_crop_box == [40, 30, 320, 240]
+    assert report.stereo_qa.metrics_alpha0 is not None
+    assert report.stereo_qa.common_valid_roi is not None
+    assert report.stereo_qa.common_valid_roi[2] > 0
+    html = (out_dir / "report.html").read_text(encoding="utf-8")
+    term = _terminal_text(report)
+    assert "中心裁剪" in html and "(40, 30, 320, 240)" in html
+    assert "中心裁剪" in term and "(40, 30, 320, 240)" in term
+
+
+def test_video_smaller_than_calib_is_mismatch_error(tmp_path: Path) -> None:
+    ds = tmp_path / "seq_small"
+    left, right = _make_textured_stereo_pair(width=240, height=180, disparity_px=12, seed=92)
+    ds.mkdir()
+    _write_mp4(ds / "left.mp4", [left] * 6, fps=20)
+    _write_mp4(ds / "right.mp4", [right] * 6, fps=20)
+    (ds / "camchain.yaml").write_text(
+        yaml.safe_dump(_kalibr_radtan_yaml(width=320, height=240, baseline_m=0.12)),
+        encoding="utf-8",
+    )
+    report = audit_dataset(ds, config=AuditConfig(output_dir=tmp_path / "out_small"))
+    assert report.video is not None
+    assert report.video.resolution_matches_calib is False
+    assert report.video.center_crop_box is None
+    assert any(f.code == "VIDEO_CALIB_RES_MISMATCH" and f.severity == Severity.FAIL for f in report.findings)
+    assert report.stereo_qa is not None and not report.stereo_qa.rectified
+    html = (tmp_path / "out_small" / "report.html").read_text(encoding="utf-8")
+    for text in (_terminal_text(report), html):
+        assert "无（分辨率不一致）" in text
+
+
+def test_zero_calib_size_does_not_crop(tmp_path: Path) -> None:
+    from dataset_tools.analysis.stereo.models import CalibrationReport, CameraIntrinsics
+    from dataset_tools.analysis.stereo.video import inspect_videos
+    from dataset_tools.common.discovery import discover_assets
+
+    ds = tmp_path / "seq_zero_calib"
+    left, right = _make_textured_stereo_pair(disparity_px=16, seed=93)
+    _write_clean_pair(ds, left, right)
+    cam = CameraIntrinsics(
+        name="cam0",
+        camera_model="pinhole",
+        distortion_model="radtan",
+        width=0,
+        height=0,
+        K=[[260.0, 0.0, 160.0], [0.0, 260.0, 120.0], [0.0, 0.0, 1.0]],
+        D=[0.0, 0.0, 0.0, 0.0],
+        intrinsics_param_count=4,
+        distortion_param_count=4,
+        total_param_count=8,
+    )
+    calib = CalibrationReport(left=cam, right=cam, rectifiable=True, rectify_backend="opencv_pinhole")
+    assets = discover_assets(ds, AuditConfig())
+    out = inspect_videos(assets, calib, AuditConfig())
+    assert out.report.center_crop_box is None
+    assert out.report.resolution_matches_calib is False
+    assert any(f.code == "VIDEO_CALIB_RES_MISMATCH" for f in out.findings)
+
+
+def test_grid_coverage_p95_and_three_verdicts(tmp_path: Path) -> None:
+    left, right = _make_textured_stereo_pair(disparity_px=16, seed=94)
+
+    ds_pass = tmp_path / "seq_pass"
+    _write_clean_pair(ds_pass, left, right)
+    rep_pass = audit_dataset(ds_pass, config=AuditConfig(output_dir=tmp_path / "out_pass"))
+    assert rep_pass.stereo_qa is not None and rep_pass.stereo_qa.metrics_alpha0 is not None
+    m_pass = rep_pass.stereo_qa.metrics_alpha0
+    assert m_pass.epipolar_err_p95_px is not None
+    assert m_pass.grid_coverage is not None and m_pass.grid_coverage >= 4
+    assert m_pass.alignment_verdict == "pass"
+    assert rep_pass.stereo_qa.alignment_verdict == "pass"
+    assert not any(f.code == "STEREO_ALIGNMENT_P95_WARN" for f in rep_pass.findings)
+
+    blank = np.full((240, 320, 3), 40, dtype=np.uint8)
+    ds_low = tmp_path / "seq_low"
+    _write_clean_pair(ds_low, blank, blank)
+    rep_low = audit_dataset(ds_low, config=AuditConfig(output_dir=tmp_path / "out_low"))
+    assert rep_low.stereo_qa is not None and rep_low.stereo_qa.metrics_alpha0 is not None
+    assert rep_low.stereo_qa.metrics_alpha0.alignment_verdict == "insufficient"
+    assert not any(f.code == "STEREO_ALIGNMENT_P95_WARN" for f in rep_low.findings)
+
+    ds_shift = tmp_path / "seq_shift"
+    _write_clean_pair(ds_shift, left, _shift_vertical(right, 20))
+    rep_shift = audit_dataset(ds_shift, config=AuditConfig(output_dir=tmp_path / "out_shift"))
+    assert rep_shift.stereo_qa is not None and rep_shift.stereo_qa.metrics_alpha0 is not None
+    verdict = rep_shift.stereo_qa.metrics_alpha0.alignment_verdict
+    assert verdict in {"warn", "fail", "insufficient"}
+    if verdict in {"warn", "fail"}:
+        median_fired = any(
+            f.code in {"STEREO_EPIPOLAR_ERROR_HIGH", "STEREO_EPIPOLAR_ERROR_WARN"}
+            for f in rep_shift.findings
+        )
+        p95_fired = any(f.code == "STEREO_ALIGNMENT_P95_WARN" for f in rep_shift.findings)
+        if median_fired:
+            assert not p95_fired
+        else:
+            assert p95_fired
+            assert all(
+                f.severity == Severity.WARN
+                for f in rep_shift.findings
+                if f.code == "STEREO_ALIGNMENT_P95_WARN"
+            )
+
+
+def test_p95_warn_finding_only_when_median_finding_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataset_tools.analysis.stereo import stereo_qa
+
+    ds = tmp_path / "seq_p95"
+    left, right = _make_textured_stereo_pair(disparity_px=16, seed=95)
+    _write_clean_pair(ds, left, right)
+
+    real = stereo_qa._match_and_measure
+
+    def _fake(rect_l, rect_r, alpha, p2_tx=None, image_size=None, align_thresholds=None):
+        metrics, pts_l, pts_r = real(
+            rect_l, rect_r, alpha, p2_tx=p2_tx, image_size=image_size, align_thresholds=align_thresholds
+        )
+        if metrics.epipolar_err_median_px is not None:
+            metrics.epipolar_err_median_px = 0.2
+            metrics.epipolar_err_p95_px = 8.0
+            metrics.alignment_verdict = "warn"
+            metrics.grid_coverage = 9
+            metrics.inlier_count = max(metrics.inlier_count, 12)
+        return metrics, pts_l, pts_r
+
+    monkeypatch.setattr(stereo_qa, "_match_and_measure", _fake)
+    report = audit_dataset(ds, config=AuditConfig(output_dir=tmp_path / "out_p95"))
+    codes = {f.code for f in report.findings}
+    assert "STEREO_EPIPOLAR_ERROR_WARN" not in codes
+    assert "STEREO_EPIPOLAR_ERROR_HIGH" not in codes
+    assert "STEREO_ALIGNMENT_P95_WARN" in codes
+    finding = next(f for f in report.findings if f.code == "STEREO_ALIGNMENT_P95_WARN")
+    assert finding.severity == Severity.WARN
+    assert "P95" in finding.message or "p95" in finding.message
+
+
+def test_terminal_and_html_show_alignment_fields(tmp_path: Path) -> None:
+    ds = tmp_path / "seq_render"
+    left, right = _make_textured_stereo_pair(disparity_px=16, seed=96)
+    _write_clean_pair(ds, left, right)
+    out_dir = tmp_path / "out_render"
+    report = audit_dataset(ds, config=AuditConfig(output_dir=out_dir))
+    assert report.stereo_qa is not None and report.stereo_qa.metrics_alpha0 is not None
+
+    term = _terminal_text(report)
+    html = (out_dir / "report.html").read_text(encoding="utf-8")
+    for blob in (term, html):
+        assert "中心裁剪" in blob
+        assert "共同有效 ROI" in blob
+        assert "4x3 网格覆盖" in blob
+        assert "P95" in blob
+        assert "通过" in blob
+    cover = report.stereo_qa.metrics_alpha0.grid_coverage
+    assert cover is not None
+    assert f"{cover}/12" in term
+    assert f"{cover}/12" in html
+    assert "可校正" in term
+
+    # Old report.json without the new fields must still load.
+    payload = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    payload["video"].pop("center_crop_box", None)
+    qa = payload["stereo_qa"]
+    for key in ("center_crop_box", "common_valid_roi", "grid_coverage", "alignment_verdict"):
+        qa.pop(key, None)
+    for metrics_key in ("metrics_alpha0", "metrics_alpha1"):
+        metrics = qa.get(metrics_key) or {}
+        metrics.pop("grid_coverage", None)
+        metrics.pop("alignment_verdict", None)
+    loaded = AuditReport.model_validate(payload)
+    assert loaded.video is not None and loaded.video.center_crop_box is None
+    assert loaded.stereo_qa is not None and loaded.stereo_qa.alignment_verdict is None
+    html_path = tmp_path / "legacy.html"
+    render_html_report(loaded, html_path)
+    assert html_path.is_file()
+    legacy_term = _terminal_text(loaded)
+    assert "共同有效 ROI" in legacy_term
+
+
+def test_low_feature_and_shift_verdicts_render_chinese(tmp_path: Path) -> None:
+    blank = np.full((240, 320, 3), 40, dtype=np.uint8)
+    ds_low = tmp_path / "seq_low_render"
+    _write_clean_pair(ds_low, blank, blank)
+    out_low = tmp_path / "out_low_render"
+    rep_low = audit_dataset(ds_low, config=AuditConfig(output_dir=out_low))
+    assert "匹配不足待定" in _terminal_text(rep_low)
+    assert "匹配不足待定" in (out_low / "report.html").read_text(encoding="utf-8")
+
+    left, right = _make_textured_stereo_pair(disparity_px=16, seed=97)
+    ds_shift = tmp_path / "seq_shift_render"
+    _write_clean_pair(ds_shift, left, _shift_vertical(right, 20))
+    out_shift = tmp_path / "out_shift_render"
+    rep_shift = audit_dataset(ds_shift, config=AuditConfig(output_dir=out_shift))
+    verdict = None
+    if rep_shift.stereo_qa and rep_shift.stereo_qa.metrics_alpha0:
+        verdict = rep_shift.stereo_qa.metrics_alpha0.alignment_verdict
+    term = _terminal_text(rep_shift)
+    html = (out_shift / "report.html").read_text(encoding="utf-8")
+    if verdict in {"warn", "fail"}:
+        assert "错位告警" in term and "错位告警" in html
+    elif verdict == "insufficient":
+        assert "匹配不足待定" in term and "匹配不足待定" in html
+    else:
+        raise AssertionError(f"unexpected shift verdict: {verdict}")
+
+
+
+
+def test_verdict_follows_median_error_below_p95_threshold(tmp_path: Path) -> None:
+    left, right = _make_textured_stereo_pair(disparity_px=16, seed=98)
+    ds = tmp_path / "seq_small_shift"
+    _write_clean_pair(ds, left, _shift_vertical(right, 4))
+    report = audit_dataset(ds, config=AuditConfig(output_dir=tmp_path / "out_small_shift"))
+    assert report.stereo_qa is not None and report.stereo_qa.metrics_alpha0 is not None
+    assert report.stereo_qa.metrics_alpha0.epipolar_err_p95_px <= DEFAULT_P95_WARN_PX
+    assert any(f.code == "STEREO_EPIPOLAR_ERROR_HIGH" for f in report.findings)
+    assert report.stereo_qa.alignment_verdict == "fail"

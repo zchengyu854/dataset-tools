@@ -19,6 +19,7 @@ from dataset_tools.analysis.stereo.models import (
     VideoReport,
     VideoStreamReport,
 )
+from dataset_tools.analysis.stereo.rectify_core import center_crop_box
 from dataset_tools.common.discovery import DiscoveredAssets
 
 
@@ -350,17 +351,34 @@ def inspect_videos(
 
     # Check calibration resolution consistency
     res_matches_calib: bool | None = None
+    crop_box: list[int] | None = None
     if calib and calib.left and left_rep:
-        res_matches_calib = (left_rep.eye_width, left_rep.eye_height) == (
-            calib.left.width,
-            calib.left.height,
-        )
+        calib_w, calib_h = int(calib.left.width), int(calib.left.height)
+        res_matches_calib = (left_rep.eye_width, left_rep.eye_height) == (calib_w, calib_h)
         if not res_matches_calib:
-            findings.fail(
-                "video", "VIDEO_CALIB_RES_MISMATCH",
-                f"视频单目分辨率 ({left_rep.eye_width}x{left_rep.eye_height}) "
-                f"与标定分辨率 ({calib.left.width}x{calib.left.height}) 不一致。",
+            eyes_same_size = bool(
+                right_rep is not None
+                and (left_rep.eye_width, left_rep.eye_height)
+                == (right_rep.eye_width, right_rep.eye_height)
             )
+            can_crop = (
+                eyes_same_size
+                and calib_w > 0
+                and calib_h > 0
+                and left_rep.eye_width >= calib_w
+                and left_rep.eye_height >= calib_h
+            )
+            if can_crop:
+                x0, y0, cw, ch = center_crop_box(
+                    left_rep.eye_width, left_rep.eye_height, calib_w, calib_h
+                )
+                crop_box = [x0, y0, cw, ch]
+            else:
+                findings.fail(
+                    "video", "VIDEO_CALIB_RES_MISMATCH",
+                    f"视频单目分辨率 ({left_rep.eye_width}x{left_rep.eye_height}) "
+                    f"与标定分辨率 ({calib.left.width}x{calib.left.height}) 不一致。",
+                )
 
     # Black border & vignette findings
     for rep in (left_rep, right_rep):
@@ -388,6 +406,7 @@ def inspect_videos(
             right=right_rep,
             frame_count_diff=frame_diff,
             resolution_matches_calib=res_matches_calib,
+            center_crop_box=crop_box,
         ),
         findings=findings,
         left_pts_s=left_pts,

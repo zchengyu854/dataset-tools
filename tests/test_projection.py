@@ -250,7 +250,7 @@ def test_nonzero_projection_translation_is_rejected(tmp_path, monkeypatch):
 
 
 def test_unsupported_model_is_rejected(tmp_path):
-    calib = _calib(tmp_path, "none", camera="double_sphere")
+    calib = _calib(tmp_path, "none", camera="omni")
     with pytest.raises(ValueError, match="不支持的相机模型"):
         check_projection(_image(tmp_path), calib, _points(tmp_path), tmp_path / "o")
 
@@ -1486,7 +1486,7 @@ def test_valid_calibration_gate_matches_check_projection(tmp_path):
 ])
 def test_extracted_calibration_gate_matches_check_projection(tmp_path, mutate, expected):
     if mutate is None:
-        calib = _calib(tmp_path, "none", camera="double_sphere")
+        calib = _calib(tmp_path, "none", camera="omni")
     else:
         calib = _edit_calib(tmp_path, mutate)
     _assert_projection_gate_matches(tmp_path, calib, expected)
@@ -1530,3 +1530,109 @@ def test_rectification_gate_matches_check_projection(tmp_path, monkeypatch):
         projection.check_dataset_projection(ds, tmp_path / "ds_out")
     assert str(image_exc.value) == path_check.reason
     assert str(dataset_exc.value) == path_check.reason
+
+
+DS_XI, DS_ALPHA = -0.18, 0.59
+DS_FX = DS_FY = 260.0
+DS_CX, DS_CY = 160.0, 120.0
+
+
+def _ds_project(xyz):
+    x, y, z = xyz
+    d1 = math.sqrt(x * x + y * y + z * z)
+    k = DS_XI * d1 + z
+    d2 = math.sqrt(x * x + y * y + k * k)
+    denom = DS_ALPHA * d2 + (1.0 - DS_ALPHA) * k
+    w1 = DS_ALPHA / (1.0 - DS_ALPHA) if DS_ALPHA <= 0.5 else (1.0 - DS_ALPHA) / DS_ALPHA
+    w2 = (w1 + DS_XI) / math.sqrt(2.0 * w1 * DS_XI + DS_XI * DS_XI + 1.0)
+    if d1 <= 0 or denom <= 1e-12 or z <= -w2 * d1:
+        return None
+    return np.array([DS_FX * x / denom + DS_CX, DS_FY * y / denom + DS_CY])
+
+
+def _ds_calib(tmp: Path, name: str = "ds.json") -> Path:
+    cam = {
+        "camera_model": "ds",
+        "distortion_model": "none",
+        "intrinsics": [DS_XI, DS_ALPHA, DS_FX, DS_FY, DS_CX, DS_CY],
+        "distortion_coeffs": [],
+        "resolution": [W, H],
+    }
+    T = np.eye(4)
+    T[:3, :3] = R_RL
+    T[:3, 3] = T_RL
+    path = tmp / name
+    path.write_text(json.dumps({
+        "cam0": cam,
+        "cam1": {**cam, "T_cn_cnm1": T.tolist()},
+    }))
+    return path
+
+
+def test_double_sphere_single_image_matches_independent_projection(tmp_path):
+    out = tmp_path / "out"
+    crop = (21, 13, 251, 181)
+    check_projection(_image(tmp_path), _ds_calib(tmp_path), _points(tmp_path), out, crop=crop)
+    rows = _read(out)
+    report, _ = inspect_calibration(_ds_calib(tmp_path), AuditConfig())
+    checked = projection.validate_projection_rectification(report, (W, H))
+    assert checked.ok and checked.R1 is not None and checked.P1 is not None
+    for key, xyz in POINTS.items():
+        row = rows[key]
+        raw = _ds_project(xyz)
+        rect = _rect_uv(xyz, checked.R1, checked.P1)
+        np.testing.assert_allclose(_uv(row, "raw"), raw, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(_uv(row, "rect"), rect, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(_uv(row, "crop"), rect - crop[:2], rtol=0, atol=1e-6)
+        assert row["raw_status"] == row["rect_status"] == row["crop_status"] == "ok"
+    assert cv2.imread(str(out / "rectified.png")).shape == (181, 251, 3)
+
+
+def test_double_sphere_dataset_projection_and_domain(tmp_path):
+    ds = tmp_path / "ds_ds"
+    ds.mkdir()
+    _ds_calib(ds, "calib.json")
+    w1 = DS_ALPHA / (1.0 - DS_ALPHA)
+    w2 = (w1 + DS_XI) / math.sqrt(2.0 * w1 * DS_XI + DS_XI * DS_XI + 1.0)
+    z_ok = -0.2
+    behind_ok = (math.sqrt(1.0 - z_ok * z_ok), 0.0, z_ok)  # d1=1, z > -w2
+    assert behind_ok[2] > -w2
+    z_bad = -0.9
+    behind_bad = (math.sqrt(max(0.0, 1.0 - z_bad * z_bad)), 0.0, z_bad)
+    _csv(ds / "projection_points.csv", "frame_index,id,x,y,z", [
+        (0, "ok", *POINTS["a"]),
+        (0, "behind_ok", *behind_ok),
+        (0, "behind_bad", *behind_bad),
+        (0, "origin", 0.0, 0.0, 0.0),
+    ])
+    out = tmp_path / "ds_out"
+    projection.check_dataset_projection(ds, out)
+    rows = {r["id"]: r for r in _read_dataset_csv(out)}
+    np.testing.assert_allclose(_uv(rows["ok"], "raw"), _ds_project(POINTS["a"]), atol=1e-6)
+    assert rows["ok"]["raw_status"] == "ok"
+    assert rows["behind_ok"]["raw_status"] in {"ok", "out_of_bounds"}
+    assert rows["behind_bad"]["raw_status"] == "outside_model_domain"
+    assert rows["origin"]["raw_status"] == "outside_model_domain"
+
+
+def test_invalid_double_sphere_reason_matches_inspect_and_projection(tmp_path):
+    cam = {
+        "camera_model": "ds",
+        "distortion_model": "none",
+        "intrinsics": [DS_XI, 1.2, DS_FX, DS_FY, DS_CX, DS_CY],
+        "distortion_coeffs": [],
+        "resolution": [W, H],
+    }
+    T = np.eye(4)
+    T[0, 3] = -0.12
+    path = tmp_path / "bad_ds.yaml"
+    path.write_text(yaml.safe_dump({"cam0": cam, "cam1": {**cam, "T_cn_cnm1": T.tolist()}}))
+    _report, findings = inspect_calibration(path, AuditConfig())
+    fail = next(f for f in findings if f.severity.value == "FAIL")
+    checked = projection.validate_projection_calibration_path(path)
+    assert checked.ok is False
+    assert checked.reason == fail.message
+    assert "alpha" in fail.message
+    with pytest.raises(ValueError) as exc:
+        check_projection(_image(tmp_path), path, _points(tmp_path), tmp_path / "o")
+    assert str(exc.value) == fail.message

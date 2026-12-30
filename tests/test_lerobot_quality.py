@@ -37,7 +37,7 @@ from typer.testing import CliRunner
 
 from dataset_tools.analysis.lerobot import inspect as inspector
 from dataset_tools.analysis.lerobot import visual
-from dataset_tools.analysis.lerobot.quality import SignalAudit
+from dataset_tools.analysis.lerobot.quality import SignalAudit, detect_action_spike
 from dataset_tools.analysis.lerobot.visual import ImageColumns, VisualAudit
 from dataset_tools.cli import app
 from dataset_tools.common.findings import Findings, Severity
@@ -205,7 +205,12 @@ def test_calibrated_glitch_and_clipping(tmp_path):
     action[2, 40, 0] += 0.3
     finding = _one(inspect_lerobot_dataset(_dataset(tmp_path, action), ALL),
                    "SIGNAL_GLITCH", Severity.WARN)
-    assert finding.detail == {"episode_index": 2, "channels": [0]}
+    assert finding.detail["episode_index"] == 2
+    assert finding.detail["channels"] == [0]
+    assert finding.detail["channel_names"] == ["0"]
+    assert finding.detail["jump"] > finding.detail["abs_threshold"]
+    assert finding.detail["jump"] > finding.detail["ratio_threshold"]
+    assert finding.detail["jumps"] == [finding.detail["jump"]]
 
     action = _motion()
     ceiling = action[..., 1].max() + 0.1
@@ -266,6 +271,152 @@ def test_near_duplicate_memory_is_bounded():
         tracemalloc.stop()
         assert peak < 8 * 2**20
     assert not findings
+
+
+def _stuck_action(kind: str, length: int = 80) -> np.ndarray:
+    action = _motion(n=1, length=length)
+    if kind == "constant":
+        action[0, :, 0] = 0.25
+    elif kind == "step":
+        action[0, :, 0] = 0.25
+        action[0, length // 2, 0] = 0.35
+    elif kind == "hold":
+        action[0, :, 0] = np.where(np.arange(length) < length // 2, 0.25, 0.35)
+    elif kind == "noise":
+        rng = np.random.default_rng(0)
+        action[0, :, 0] = 0.25 + rng.uniform(-1e-4, 1e-4, length)
+    else:
+        action[0, :, 0] = 0.25 + np.arange(length) * 1e-7
+    return action
+
+
+@pytest.mark.parametrize("kind", ["drift", "step", "hold", "noise"])
+def test_near_frozen_channel_is_flagged(tmp_path, kind):
+    report = inspect_lerobot_dataset(_dataset(tmp_path, _stuck_action(kind)), ALL)
+    finding = _one(report, "SIGNAL_NEAR_FROZEN", Severity.WARN)
+    assert finding.detail["episode_index"] == 0
+    assert finding.detail["feature"] == "action"
+    assert finding.detail["channels"] == [0]
+    assert finding.detail["near_zero_fraction"][0] >= 0.97
+
+
+def _channels(report, code: str) -> list[tuple[int, list[int]]]:
+    return [
+        (f.detail["episode_index"], f.detail["channels"])
+        for f in _find(report, code)
+        if f.detail["feature"] == "action"
+    ]
+
+
+@pytest.mark.parametrize("n", [1, 3, N])
+def test_constant_channel_is_only_reported_as_dead(tmp_path, n):
+    action = _motion(n=n)
+    action[..., 0] = 3.0
+    report = inspect_lerobot_dataset(_dataset(tmp_path, action), ALL)
+    assert _channels(report, "FEATURE_DEAD_CHANNEL") == [(ep, [0]) for ep in range(n)]
+    assert "SIGNAL_NEAR_FROZEN" not in _codes(report)
+
+
+@pytest.mark.parametrize("cfg", [ALL, InspectConfig()], ids=["all", "sampled"])
+def test_channel_constant_in_one_episode_is_only_reported_as_dead(tmp_path, cfg):
+    action = _motion(n=3)
+    action[1] = _stuck_action("constant")[0]
+    report = inspect_lerobot_dataset(_dataset(tmp_path, action), cfg)
+    assert _channels(report, "FEATURE_DEAD_CHANNEL") == [(1, [0])]
+    assert "SIGNAL_NEAR_FROZEN" not in _codes(report)
+
+
+@pytest.mark.parametrize("kind", ["drift", "step", "hold"])
+def test_single_near_frozen_episode_is_flagged(tmp_path, kind):
+    action = _motion(n=3)
+    action[1] = _stuck_action(kind)[0]
+    report = inspect_lerobot_dataset(_dataset(tmp_path, action), ALL)
+    assert _channels(report, "SIGNAL_NEAR_FROZEN") == [(1, [0])]
+    assert "FEATURE_DEAD_CHANNEL" not in _codes(report)
+
+
+def test_near_frozen_keeps_other_channels_beside_dead_ones(tmp_path):
+    action = np.concatenate([_motion(n=3, seed=i) for i in range(6)], axis=2)
+    action[..., :9] = 3.0  # more dead channels than one finding lists
+    action[2, :, 10] = 0.5
+    action[:, :, 11] = 0.25 + np.arange(L) * 1e-5
+    report = inspect_lerobot_dataset(_dataset(tmp_path, action), ALL)
+    assert _channels(report, "SIGNAL_NEAR_FROZEN") == [(ep, [11]) for ep in range(3)]
+
+
+def test_globally_zero_signal_keeps_all_zero(tmp_path):
+    report = inspect_lerobot_dataset(_dataset(tmp_path, np.zeros((3, L, 2)), _motion(n=3)), ALL)
+    assert [f.detail["episode_index"] for f in _find(report, "SIGNAL_ALL_ZERO")] == [0, 1, 2]
+    assert "SIGNAL_NEAR_FROZEN" not in _codes(report)
+
+
+def test_all_zero_signal_is_reported(tmp_path):
+    action = np.zeros((1, 80, 2))
+    state = _motion(n=1, length=80)
+    report = inspect_lerobot_dataset(_dataset(tmp_path, action, state), ALL)
+    finding = _one(report, "SIGNAL_ALL_ZERO", Severity.WARN)
+    assert finding.detail == {"episode_index": 0, "feature": "action"}
+    assert "SIGNAL_NEAR_FROZEN" not in {
+        f.code for f in report.findings if f.detail.get("feature") == "action"
+    }
+
+
+def test_normal_signals_are_not_near_frozen_or_all_zero(tmp_path):
+    report = inspect_lerobot_dataset(_dataset(tmp_path, _motion()), ALL)
+    assert "SIGNAL_NEAR_FROZEN" not in _codes(report)
+    assert "SIGNAL_ALL_ZERO" not in _codes(report)
+    assert detect_action_spike(_motion(n=1)[0], names=["motor_0", "motor_1"]) is None
+
+
+def test_short_episode_is_not_near_frozen(tmp_path):
+    report = inspect_lerobot_dataset(_dataset(tmp_path, _stuck_action("drift", 12)), ALL)
+    assert "SIGNAL_NEAR_FROZEN" not in _codes(report)
+
+
+def test_dual_threshold_spike_detects_channel_jump():
+    mat = _motion(n=1, length=40)[0]
+    mat[20, 0] += 80.0
+    hit = detect_action_spike(mat, names=["joint_0", "joint_1"])
+    assert hit is not None
+    assert hit["channels"] == [0]
+    assert hit["channel_names"] == ["joint_0"]
+    assert hit["jump"] > hit["abs_threshold"]
+    assert hit["jump"] > hit["ratio_threshold"]
+    assert hit["max_step"] >= hit["jump"]
+    assert hit["abs_threshold"] == 1.0
+
+
+def test_flat_channel_isolated_spike_is_flagged():
+    mat = np.column_stack([np.full(40, 0.3), np.linspace(0, 1, 40)])
+    mat[20, 0] = 80.0
+    hit = detect_action_spike(mat, names=["joint_0", "joint_1"])
+    assert hit is not None
+    assert hit["channels"] == [0]
+    assert hit["typical_step"] == 0.0
+    assert hit["jump"] > hit["abs_threshold"]
+    assert hit["ratio_threshold"] == 0.0
+
+
+def test_dual_threshold_spike_ignores_smooth_pixels_gripper_and_holds():
+    frames = 60
+    pixels = np.column_stack([
+        200 + np.linspace(0, 80, frames),
+        300 + 12 * np.sin(np.linspace(0, 6, frames)),
+    ])
+    assert detect_action_spike(pixels) is None
+
+    gripper = np.column_stack([
+        np.linspace(0, 1, frames),
+        np.where(np.arange(frames) < 30, 0.0, 1.0),
+    ])
+    assert detect_action_spike(gripper, names=["joint", "gripper"]) is None
+
+    assert detect_action_spike(np.where(np.arange(frames) < 30, -1.0, 1.0)) is None
+    assert detect_action_spike(np.where(np.arange(frames) < 30, 0.0, 80.0)) is not None
+
+    held = np.repeat(np.linspace(100, 160, 20), 4)
+    held = np.column_stack([held, held + 8])
+    assert detect_action_spike(held) is None
 
 
 def test_profile_checks(tmp_path):

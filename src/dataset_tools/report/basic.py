@@ -143,7 +143,7 @@ def render_raw_inspect_report(
     if report.calibrations:
         t_cal = _make_table(
             "相机标定参数 (Calibration)",
-            [("文件", fold), "格式 / 模型", "分辨率 / 参数数", "基线 / 外参约定", "OpenCV 可校正"],
+            [("文件", fold), "格式 / 模型", "分辨率 / 参数数", "基线 / 外参约定", "可校正 / 后端"],
         )
         for cal in report.calibrations:
             res_parts = [

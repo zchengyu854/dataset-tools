@@ -19,14 +19,17 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from PIL import Image
 
+from dataset_tools.analysis.lerobot.integrity import check_lerobot_integrity
 from dataset_tools.analysis.lerobot.quality import (
     MIN_GROUP,
     SignalAudit,
+    channel_names,
     check_info_consistency,
     check_placeholder_tasks,
     check_quantiles,
     check_shard_rows,
     check_unreferenced_files,
+    detect_action_spike,
     episode_quantile_mismatch,
 )
 from dataset_tools.analysis.lerobot.visual import (
@@ -80,6 +83,7 @@ from dataset_tools.convert.lerobot.schema import (
     report_count_problems,
     stats_array,
     task_text_problem,
+    to_serializable,
     undeclared_required_fields,
     validate_path_within_root,
     validate_video_key,
@@ -590,12 +594,74 @@ def _check_shape(
     return True
 
 
+def _spike_channel_names(
+    feature: dict[str, Any], width: int, gripper_dims: list[int]
+) -> list[str] | None:
+    names = channel_names(feature)
+    if not gripper_dims:
+        return names
+    labels = list(names) if names is not None and len(names) == width else [str(i) for i in range(width)]
+    for dim in gripper_dims:
+        try:
+            idx = int(dim)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= idx < width and "gripper" not in labels[idx].lower():
+            labels[idx] = f"gripper_{labels[idx]}"
+    return labels
+
+
+def _json_safe_summary(summary: dict[str, Any] | None) -> dict[str, Any] | None:
+    if summary is None:
+        return None
+    converted = to_serializable(summary)
+    return converted if isinstance(converted, dict) else None
+
+
+def _run_extra_checks(
+    root: Path,
+    info: dict[str, Any],
+    cfg: InspectConfig,
+    findings: Findings,
+    episodes: list[dict[str, Any]],
+    sampled_ep_indices: list[int],
+    video_probes: dict[Any, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    integrity = check_lerobot_integrity(
+        root,
+        info,
+        findings,
+        episodes=episodes,
+        sampled_episodes=sampled_ep_indices,
+        check_all_episodes=cfg.check_all_episodes,
+        sample_episodes=cfg.sample_episodes,
+        video_probes=video_probes,
+    )
+    stereo = None
+    from dataset_tools.analysis.lerobot.stereo_check import check_lerobot_stereo, find_stereo_pairs
+
+    if find_stereo_pairs(info):
+        stereo = check_lerobot_stereo(
+            root,
+            info,
+            findings,
+            episodes=episodes,
+            sampled_episodes=sampled_ep_indices,
+            check_all_episodes=cfg.check_all_episodes,
+            sample_episodes=cfg.sample_episodes,
+            video_probes=video_probes,
+            decode_media=cfg.decode_media,
+        )
+    return _json_safe_summary(integrity), _json_safe_summary(stereo)
+
+
 def _check_action_quality(
     mat: np.ndarray,
     stats: dict[str, Any],
     ep_idx: int,
     fps: float | None,
     findings: Findings,
+    names: list[str] | None = None,
 ) -> None:
     num_rows = len(mat)
     freeze_run = max(10, round(fps)) if fps is not None else 10
@@ -649,15 +715,16 @@ def _check_action_quality(
             detail={"episode_index": ep_idx, "channels": sat_channels[:8]},
         )
     if num_rows > 2:
-        median_step = float(np.median(step))
-        thresh = max(1.0, 25.0 * max(median_step, 1e-6))
-        max_step = float(np.max(step))
-        if max_step > thresh:
+        hit = detect_action_spike(mat, names=names)
+        if hit is not None:
+            channel = (hit.get("channel_names") or hit.get("channels") or ["?"])[0]
             findings.warn(
                 "data",
                 "ACTION_SPIKE",
-                f"Episode {ep_idx}: action 出现尖峰跳变 ({max_step:.4g} > {thresh:.4g})",
-                detail={"episode_index": ep_idx, "max_step": max_step},
+                f"Episode {ep_idx}: action 通道 {channel} 出现尖峰跳变 "
+                f"({hit['jump']:.4g} > {hit['abs_threshold']:.4g} 且 "
+                f"> {hit['ratio_threshold']:.4g})",
+                detail={"episode_index": ep_idx, **hit},
             )
 
 
@@ -691,6 +758,7 @@ def _check_train_feature(
     feat_stats: Any,
     global_feat_stats: Any,
     out: _EpisodeFeatures,
+    gripper_dims: list[int] | None = None,
 ) -> None:
     declared_dtype = feature.get("dtype")
     if declared_dtype == "string":
@@ -771,7 +839,14 @@ def _check_train_feature(
                 detail={**where, "channels": dead[:8]},
             )
     if feat_name == "action" and num_rows > 1:
-        _check_action_quality(mat, stats, ep_idx, fps, findings)
+        _check_action_quality(
+            mat,
+            stats,
+            ep_idx,
+            fps,
+            findings,
+            names=_spike_channel_names(feature, mat.shape[1], gripper_dims or []),
+        )
 
     ep_view = _stats_view(mat, col.shape, feat_stats)
     ep_stats = stats if ep_view is mat else _matrix_stats(ep_view)
@@ -810,6 +885,7 @@ def _check_parquet_episode_table(
     episode_stats: dict[str, Any] | None,
     out: _EpisodeFeatures,
     global_stats: dict[str, Any] | None = None,
+    gripper_dims: list[int] | None = None,
 ) -> tuple[int, bool | None]:
     num_rows = int(table.num_rows)
     if num_rows != expected_length:
@@ -856,6 +932,7 @@ def _check_parquet_episode_table(
                 feat_stats=(episode_stats or {}).get(feat_name),
                 global_feat_stats=(global_stats or {}).get(feat_name),
                 out=out,
+                gripper_dims=gripper_dims,
             )
         else:
             declared = _declared_shape(feature)
@@ -964,7 +1041,7 @@ def _inspect_v21(
     cfg: InspectConfig,
     findings: Findings,
     not_checked: dict[str, str],
-) -> tuple[int, int, int, int, list[int], list[EpisodeCheckDetail]]:
+) -> tuple[int, int, int, int, list[int], list[EpisodeCheckDetail], dict[str, Any] | None, dict[str, Any] | None]:
     features = info.get("features", {}) or {}
     video_keys = [k for k, ft in features.items() if ft.get("dtype") == "video"]
     chunks_size = int(info.get("chunks_size") or DEFAULT_CHUNK_SIZE)
@@ -1031,7 +1108,7 @@ def _inspect_v21(
     episodes: list[dict[str, Any]] = []
     if not episodes_path.is_file():
         findings.fail("meta", "EPISODES_FILE_MISSING", f"缺失 episode 清单文件: {V21_EPISODES_PATH}")
-        return 0, 0, len(tasks_map), 0, [], []
+        return 0, 0, len(tasks_map), 0, [], [], None, None
 
     try:
         episodes = []
@@ -1056,7 +1133,7 @@ def _inspect_v21(
             lengths = [lengths[i] for i in order]
     except (OSError, KeyError, TypeError, ValueError) as exc:
         findings.fail("meta", "EPISODES_FILE_INVALID", f"解析 {V21_EPISODES_PATH} 失败: {exc}")
-        return 0, 0, len(tasks_map), 0, [], []
+        return 0, 0, len(tasks_map), 0, [], [], None, None
 
     total_episodes = len(episodes)
     ep_indices = _check_episode_index(findings, episodes, lengths, "meta/episodes.jsonl")
@@ -1150,12 +1227,15 @@ def _inspect_v21(
             findings, root, str(data_tpl), str(video_tpl) if video_keys else None, referenced
         )
 
-    sampled, details = _check_samples(
+    sampled, details, integrity, stereo = _check_samples(
         root, cfg, findings, features, episodes, lengths, set(tasks_map),
         data_tpl, video_tpl, chunks_size=chunks_size, global_fps=global_fps,
-        stats_by_ep=stats_by_ep, not_checked=not_checked,
+        stats_by_ep=stats_by_ep, not_checked=not_checked, info=info,
     )
-    return total_episodes, total_frames, len(tasks_map), stats_coverage, sampled, details
+    return (
+        total_episodes, total_frames, len(tasks_map), stats_coverage, sampled, details,
+        integrity, stereo,
+    )
 
 
 def _inspect_v30(
@@ -1164,7 +1244,7 @@ def _inspect_v30(
     cfg: InspectConfig,
     findings: Findings,
     not_checked: dict[str, str],
-) -> tuple[int, int, int, int, list[int], list[EpisodeCheckDetail]]:
+) -> tuple[int, int, int, int, list[int], list[EpisodeCheckDetail], dict[str, Any] | None, dict[str, Any] | None]:
     features = info.get("features", {}) or {}
     video_keys = [k for k, ft in features.items() if ft.get("dtype") == "video"]
     data_tpl = info.get("data_path") or V30_DATA_PATH_TEMPLATE
@@ -1191,7 +1271,7 @@ def _inspect_v30(
         episodes = load_v30_episode_records(root)
     except (OSError, ValueError, KeyError, pa.ArrowException) as exc:
         findings.fail("meta", "EPISODES_PARQUET_ERROR", f"读取 meta/episodes/*.parquet 失败: {exc}")
-        return 0, 0, len(tasks_map), 0, [], []
+        return 0, 0, len(tasks_map), 0, [], [], None, None
 
     total_episodes = len(episodes)
     lengths: list[int] = []
@@ -1295,12 +1375,15 @@ def _inspect_v30(
     )
     check_shard_rows(findings, root, data_tpl, episodes, file_min_offset)
 
-    sampled, details = _check_samples(
+    sampled, details, integrity, stereo = _check_samples(
         root, cfg, findings, features, episodes, lengths, set(tasks_map),
         data_tpl, video_tpl, offsets=file_min_offset, global_fps=global_fps,
-        stats_by_ep=stats_by_ep, not_checked=not_checked,
+        stats_by_ep=stats_by_ep, not_checked=not_checked, info=info,
     )
-    return total_episodes, total_frames, len(tasks_map), stats_coverage, sampled, details
+    return (
+        total_episodes, total_frames, len(tasks_map), stats_coverage, sampled, details,
+        integrity, stereo,
+    )
 
 
 def _check_samples(
@@ -1319,7 +1402,8 @@ def _check_samples(
     global_fps: float | None = None,
     stats_by_ep: dict[int, dict[str, Any]] | None = None,
     not_checked: dict[str, str] | None = None,
-) -> tuple[list[int], list[EpisodeCheckDetail]]:
+    info: dict[str, Any] | None = None,
+) -> tuple[list[int], list[EpisodeCheckDetail], dict[str, Any] | None, dict[str, Any] | None]:
     """v2.1 stores individual episodes, v3.0 stores slices of shared files."""
     video_keys = [k for k, ft in features.items() if ft.get("dtype") == "video"]
     non_video_features = [
@@ -1387,6 +1471,7 @@ def _check_samples(
     shard_samples: dict[tuple[str, Path], Any] = {}
     shard_users: dict[tuple[str, Path], list[int]] = {}
     shard_last: dict[int, list[tuple[str, Path]]] = {}
+    video_probes: dict[Any, Any] = {}
 
     def video_rel(vk: str, rec: dict[str, Any]) -> str | None:
         if offsets is None:
@@ -1489,6 +1574,7 @@ def _check_samples(
                     episode_stats=stats_by_ep.get(ep_idx),
                     out=feats,
                     global_stats=global_stats,
+                    gripper_dims=list(cfg.profile.gripper_dims),
                 )
             except (TypeError, ValueError, KeyError, pa.ArrowException) as exc:
                 issues.append(f"parquet 数据格式错误: {exc}")
@@ -1566,6 +1652,7 @@ def _check_samples(
                 continue
             try:
                 vp = read_video(vid_path)
+                video_probes[vid_path] = vp
                 video_codecs[vk] = vp.codec
                 video_resolutions[vk] = f"{vp.width}x{vp.height}"
                 ft_info = video_feature_meta(features.get(vk, {}) or {})
@@ -1696,6 +1783,9 @@ def _check_samples(
     images.close()
     shard_samples.clear()
     read_shard.cache_clear()
+    integrity, stereo = _run_extra_checks(
+        root, info or {}, cfg, findings, episodes, sampled_ep_indices, video_probes
+    )
     video_times.cache_clear()
     read_video.cache_clear()
     dup_groups = [eps for eps in fingerprints.values() if len(eps) > 1]
@@ -1708,7 +1798,7 @@ def _check_samples(
     if not cfg.check_all_episodes:
         not_checked["duplicate_episode"] = "仅在 --all 全量检查时执行"
         not_checked["global_stats"] = "仅在 --all 全量检查时执行"
-        return sampled_ep_indices, details
+        return sampled_ep_indices, details, integrity, stereo
 
     if dup_groups:
         tasks_of = {int(rec["episode_index"]): repr(rec.get("tasks")) for rec in episodes}
@@ -1748,7 +1838,7 @@ def _check_samples(
             stats_by_ep, length_map, lengths,
         )
 
-    return sampled_ep_indices, details
+    return sampled_ep_indices, details, integrity, stereo
 
 
 def _validate_global_feature_stats(
@@ -1928,12 +2018,14 @@ def inspect_lerobot_dataset(
             f"meta/info.json 未声明必需字段: {', '.join(absent)}",
             detail={"source": "meta", "fields": absent},
         )
+    integrity = None
+    stereo = None
     if version == LEROBOT_V21:
-        tot_ep, tot_fr, tot_tasks, stats_cov, sampled_eps, details = _inspect_v21(
+        tot_ep, tot_fr, tot_tasks, stats_cov, sampled_eps, details, integrity, stereo = _inspect_v21(
             root, info, cfg, findings, not_checked
         )
     elif version == LEROBOT_V30:
-        tot_ep, tot_fr, tot_tasks, stats_cov, sampled_eps, details = _inspect_v30(
+        tot_ep, tot_fr, tot_tasks, stats_cov, sampled_eps, details, integrity, stereo = _inspect_v30(
             root, info, cfg, findings, not_checked
         )
     else:
@@ -1969,6 +2061,8 @@ def inspect_lerobot_dataset(
         episode_details=details,
         findings=findings,
         not_checked=not_checked,
+        integrity=integrity,
+        stereo=stereo,
     )
     _maybe_write_json(report, out_path)
     return report

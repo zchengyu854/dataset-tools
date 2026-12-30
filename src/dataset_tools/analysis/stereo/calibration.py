@@ -14,6 +14,7 @@ import numpy as np
 import yaml
 
 from dataset_tools.analysis.stereo.config import AuditConfig
+from dataset_tools.analysis.stereo.double_sphere import camera_ds_error
 from dataset_tools.analysis.stereo.models import (
     CalibrationReport,
     CameraIntrinsics,
@@ -44,9 +45,15 @@ def _normalize_models(camera_model: str | None, distortion_model: str | None) ->
     }:
         cm = "fisheye"
         dm = "equidistant"
-    elif cm in {"ds", "double_sphere", "double-sphere"}:
+    elif cm in {"ds", "double_sphere", "double-sphere", "doublesphere"} or dm in {
+        "ds",
+        "double_sphere",
+        "double-sphere",
+        "doublesphere",
+    }:
         cm = "double_sphere"
-        dm = dm if dm != "radtan" else "none"
+        if dm in {"radtan", "ds", "double_sphere", "double-sphere", "doublesphere"}:
+            dm = "none"
     elif cm in {"eucm", "extended_unified", "ucm"}:
         dm = dm if dm != "radtan" else "none"
     elif cm in {"omni", "mei", "catadioptric"}:
@@ -68,6 +75,8 @@ def _rectify_capability(camera_model: str, distortion_model: str) -> tuple[bool,
         return True, "opencv_fisheye"
     if camera_model in RECTIFIER_REGISTRY:
         return True, f"plugin:{camera_model}"
+    if camera_model == "double_sphere" and distortion_model in {"none", "zero"}:
+        return True, "native_double_sphere"
     return False, None
 
 
@@ -117,12 +126,16 @@ def _intrinsics_from_list(
     cm, dm = _normalize_models(camera_model, distortion_model)
     extra: dict[str, Any] = {}
     raw_K: list[list[float]] | None = None
-    if cm == "double_sphere" and len(intrinsics) >= 6:
+    if cm == "double_sphere" and len(intrinsics) == 6:
         # Kalibr double sphere order: [xi, alpha, fx, fy, cx, cy]
         extra["xi"] = float(intrinsics[0])
         extra["alpha"] = float(intrinsics[1])
         fx, fy, cx, cy = [float(x) for x in intrinsics[2:6]]
         k_count = 6
+    elif cm == "double_sphere" and len(intrinsics) != 6:
+        padded = [float(x) for x in intrinsics] + [0.0, 0.0, 0.0, 0.0]
+        fx, fy, cx, cy = padded[0], padded[1], padded[2], padded[3]
+        k_count = len(intrinsics)
     elif cm in {"eucm"} and len(intrinsics) >= 6:
         # Kalibr EUCM order: [alpha, beta, fx, fy, cx, cy]
         extra["alpha"] = float(intrinsics[0])
@@ -294,7 +307,7 @@ def _parse_camera_dict(
     if K_raw is not None:
         K = _as_3x3(K_raw)
         cm_n, dm_n = _normalize_models(cm, dm)
-        return CameraIntrinsics(
+        parsed = CameraIntrinsics(
             name=name,
             camera_model=cm_n,
             distortion_model=dm_n,
@@ -306,14 +319,20 @@ def _parse_camera_dict(
             distortion_param_count=len(D),
             total_param_count=4 + len(D),
         )
+        return _attach_ds_extra(parsed, cam)
 
     intr_raw = _get_first(cam, ["intrinsics"])
     if intr_raw is not None:
-        return _intrinsics_from_list(name, cm, dm, _as_vec(intr_raw), D, res)
+        return _attach_ds_extra(
+            _intrinsics_from_list(name, cm, dm, _as_vec(intr_raw), D, res), cam
+        )
 
     if all(k in cam for k in ("fx", "fy", "cx", "cy")):
-        return _intrinsics_from_list(
-            name, cm, dm, [cam["fx"], cam["fy"], cam["cx"], cam["cy"]], D, res
+        return _attach_ds_extra(
+            _intrinsics_from_list(
+                name, cm, dm, [cam["fx"], cam["fy"], cam["cx"], cam["cy"]], D, res
+            ),
+            cam,
         )
     raise ValueError(f"Could not find intrinsics (K / intrinsics / fx,fy,cx,cy) for '{name}'")
 
@@ -634,6 +653,45 @@ def _find_kalibr_container(data: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _ds_extra_from_mapping(cam: dict[str, Any]) -> dict[str, float]:
+    extra: dict[str, float] = {}
+    nested = cam.get("extra_params") if isinstance(cam.get("extra_params"), dict) else {}
+    for key in ("xi", "alpha"):
+        for src in (cam, nested):
+            if not isinstance(src, dict):
+                continue
+            if src.get(key) is not None:
+                extra[key] = float(src[key])
+                break
+            alt = f"ds_{key}"
+            if src.get(alt) is not None:
+                extra[key] = float(src[alt])
+                break
+    return extra
+
+
+def _attach_ds_extra(parsed: CameraIntrinsics, cam: dict[str, Any]) -> CameraIntrinsics:
+    if parsed.camera_model != "double_sphere":
+        return parsed
+    extra = dict(parsed.extra_params)
+    extra.update(_ds_extra_from_mapping(cam))
+    parsed.extra_params = extra
+    return parsed
+
+
+def double_sphere_report_error(report: CalibrationReport | None) -> str | None:
+    """Return the unified invalid-DS message for a parsed stereo report, if any."""
+    if report is None:
+        return None
+    for cam in (report.left, report.right):
+        if cam is None:
+            continue
+        err = camera_ds_error(cam)
+        if err is not None:
+            return err
+    return None
+
+
 def inspect_calibration(
     calib_path: Path | None, config: AuditConfig
 ) -> tuple[CalibrationReport | None, list[Finding]]:
@@ -686,13 +744,19 @@ def inspect_calibration(
     if report.baseline_m is not None and (report.baseline_m <= 1e-5 or math.isnan(report.baseline_m)):
         findings.fail("calibration", "CALIB_ZERO_BASELINE", "标定基线长度接近 0，无法构成有效双目立体几何。")
 
+    ds_err = double_sphere_report_error(report)
+    if ds_err is not None:
+        findings.fail("calibration", "CALIB_DOUBLE_SPHERE_INVALID", ds_err)
+        report.rectifiable = False
+        report.rectify_backend = None
+
     if not report.rectifiable:
         if report.R is None or report.t is None:
             findings.warn(
                 "calibration", "CALIB_MISSING_EXTRINSICS",
                 "标定文件缺少左右目外参（R/t 或 4x4 变换矩阵），无法执行双目校正。",
             )
-        else:
+        elif ds_err is None:
             findings.warn(
                 "calibration", "CALIB_MODEL_NOT_OPENCV_RECTIFIABLE",
                 f"标定模型 {report.camera_model}/{report.distortion_model} 已解析参数，"

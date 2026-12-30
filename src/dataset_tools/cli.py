@@ -12,7 +12,7 @@ from rich.markup import escape
 
 app = typer.Typer(
     name="dtools",
-    help="Dataset_Tools CLI — 原始数据集基础内容检测、双目视觉体检与 LeRobot 格式转换/校验工具集。",
+    help="Dataset_Tools CLI — 原始数据集基础内容检测、双目视觉体检、双目校正导出与 LeRobot 格式转换/校验工具集。",
     no_args_is_help=True,
 )
 lerobot_app = typer.Typer(
@@ -20,7 +20,13 @@ lerobot_app = typer.Typer(
     help="LeRobot 数据集格式转换（v2.1 <-> v3.0）与体检校验工具。",
     no_args_is_help=True,
 )
+stereo_app = typer.Typer(
+    name="stereo",
+    help="双目视频校正导出工具。",
+    no_args_is_help=True,
+)
 app.add_typer(lerobot_app, name="lerobot")
+app.add_typer(stereo_app, name="stereo")
 console = Console()
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
@@ -70,13 +76,13 @@ def audit_cmd(
     left: Annotated[Path | None, typer.Option("--left", help="手动指定左目视频路径")] = None,
     right: Annotated[Path | None, typer.Option("--right", help="手动指定右目视频路径")] = None,
     stereo: Annotated[Path | None, typer.Option("--stereo", help="手动指定拼接单视频路径（SBS/TB）")] = None,
-    layout: Annotated[Literal["auto", "separate", "sbs", "tb"], typer.Option("--layout", help="双目视频封装布局")] = "auto",
+    layout: Annotated[Literal["auto", "separate", "sbs", "tb"], typer.Option("--layout", help="双目视频封装布局：auto/separate/sbs/tb")] = "auto",
     calib: Annotated[Path | None, typer.Option("--calib", help="手动指定标定文件路径")] = None,
     timestamps: Annotated[Path | None, typer.Option("--timestamps", help="手动指定共享时间戳文件路径")] = None,
     left_timestamps: Annotated[Path | None, typer.Option("--left-timestamps", help="手动指定左目时间戳文件路径")] = None,
     right_timestamps: Annotated[Path | None, typer.Option("--right-timestamps", help="手动指定右目时间戳文件路径")] = None,
-    extrinsics: Annotated[Literal["auto", "T_rl", "T_lr"], typer.Option("--extrinsics", help="外参变换方向约定")] = "auto",
-    translation_unit: Annotated[Literal["auto", "m", "mm"], typer.Option("--translation-unit", help="外参平移向量单位")] = "auto",
+    extrinsics: Annotated[Literal["auto", "T_rl", "T_lr"], typer.Option("--extrinsics", help="外参变换方向约定：auto/T_rl/T_lr")] = "auto",
+    translation_unit: Annotated[Literal["auto", "m", "mm"], typer.Option("--translation-unit", help="外参平移向量单位：auto/m/mm")] = "auto",
     frame: Annotated[int | None, typer.Option("--frame", help="手动指定可视化抽检帧号（0-based）")] = None,
     samples: Annotated[int, typer.Option("--samples", min=1, max=10, help="自动抽检可视化帧数量")] = 1,
     strict: Annotated[bool, typer.Option("--strict", help="若出现 FAIL 则返回非零退出码 1（适合 CI / 批量筛查）")] = False,
@@ -116,7 +122,7 @@ def check_projection_cmd(
     threshold: Annotated[float | None, typer.Option("--threshold", help="像素误差阈值，误差大于该值记为超差")] = None,
     output: Annotated[Path | None, typer.Option("--output", "-o", help="输出目录（默认 ./audit_reports/<名称>_projection）")] = None,
     overwrite: Annotated[bool, typer.Option("--overwrite", help="覆盖本命令已有的输出文件")] = False,
-    extrinsics: Annotated[Literal["auto", "T_rl", "T_lr"], typer.Option("--extrinsics", help="外参变换方向约定")] = "auto",
+    extrinsics: Annotated[Literal["auto", "T_rl", "T_lr"], typer.Option("--extrinsics", help="外参变换方向约定：auto/T_rl/T_lr")] = "auto",
 ) -> None:
     """将左相机坐标系下的 3D 点投影到原图和校正图，并与标注比较（支持单图或数据集目录）。"""
     import cv2
@@ -215,7 +221,7 @@ def lerobot_inspect_cmd(
     sample_datasets: Annotated[int, typer.Option("--sample-datasets", min=1, help="批量模式下默认抽检的数据集数量（默认 3）")] = 3,
     check_all: Annotated[bool, typer.Option("--all", help="执行全量检查（检查全部 episode；批量模式下同时检查全部数据集）")] = False,
     strict: Annotated[bool, typer.Option("--strict", help="若出现 FAIL 则返回非零退出码 1")] = False,
-    decode: Annotated[bool, typer.Option("--decode", help="抽样解码视频/图片，检查黑屏、冻帧、模糊与相机一致性")] = False,
+    decode: Annotated[bool, typer.Option("--decode", help="抽样解码视频/图片，检查黑屏、冻帧、模糊、相机一致性与双目首帧对齐")] = False,
     profile: Annotated[Path | None, typer.Option("--profile", "-p", exists=True, dir_okay=False, help="可选的 YAML/JSON 检查配置（limits、gripper_dims、tracking_pairs）")] = None,
 ) -> None:
     """体检校验 LeRobot v2.1 / v3.0 数据集（默认抽检 3 条，传 --all 全量检查）。"""
@@ -248,6 +254,53 @@ def lerobot_inspect_cmd(
         raise typer.Exit(code=1) from exc
     render_inspect_report(report, console=console)
     _exit_if_fail(strict, report.overall_status == Severity.FAIL)
+
+
+@stereo_app.command("rectify")
+def stereo_rectify_cmd(
+    path: Annotated[Path, typer.Argument(help="普通双目目录、拼接视频文件或 LeRobot 数据集目录")],
+    output: Annotated[Path | None, typer.Option("--output", "-o", help="输出目录（默认源路径同级 <name>_rectified）")] = None,
+    calib: Annotated[str | None, typer.Option("--calib", help="手动指定标定文件路径")] = None,
+    left: Annotated[str | None, typer.Option("--left", help="手动指定左目视频路径（LeRobot 模式为视频特征名）")] = None,
+    right: Annotated[str | None, typer.Option("--right", help="手动指定右目视频路径（LeRobot 模式为视频特征名）")] = None,
+    stereo: Annotated[str | None, typer.Option("--stereo", help="手动指定拼接单视频路径（SBS/TB）")] = None,
+    layout: Annotated[str, typer.Option("--layout", help="双目视频封装布局：auto/separate/sbs/tb")] = "auto",
+    extrinsics: Annotated[str, typer.Option("--extrinsics", help="外参变换方向约定：auto/T_rl/T_lr")] = "auto",
+    translation_unit: Annotated[str, typer.Option("--translation-unit", help="外参平移向量单位：auto/m/mm")] = "auto",
+    alpha: Annotated[float, typer.Option("--alpha", help="立体校正视野参数，范围 [0, 1]（默认 0）")] = 0.0,
+    crop_valid_roi: Annotated[bool, typer.Option("--crop-valid-roi/--no-crop-valid-roi", help="是否裁剪到左右目共同有效 ROI（默认关闭）")] = False,
+    vcodec: Annotated[str, typer.Option("--vcodec", help="输出视频编码器（默认 libx264）")] = "libx264",
+    pix_fmt: Annotated[str, typer.Option("--pix-fmt", help="输出像素格式（默认 yuv420p）")] = "yuv420p",
+    crf: Annotated[int, typer.Option("--crf", help="x264/x265 质量参数，范围 [0, 51]（默认 18）")] = 18,
+    overwrite: Annotated[bool, typer.Option("--overwrite", help="若输出目录已存在则覆盖")] = False,
+) -> None:
+    """将双目视频校正为标准输出，不修改源数据。支持普通目录、SBS/TB 拼接视频与 LeRobot 数据集。"""
+    import cv2
+
+    from dataset_tools.analysis.stereo.rectify_export import rectify_stereo, render_rectify_report
+
+    try:
+        report = rectify_stereo(
+            path,
+            output,
+            calib_path=calib,
+            left_video=left,
+            right_video=right,
+            stereo_video=stereo,
+            layout=layout,
+            extrinsics_convention=extrinsics,
+            translation_unit=translation_unit,
+            alpha=alpha,
+            crop_valid_roi=crop_valid_roi,
+            vcodec=vcodec,
+            pix_fmt=pix_fmt,
+            crf=crf,
+            overwrite=overwrite,
+        )
+    except (OSError, ValueError, RuntimeError, cv2.error) as exc:
+        console.print(f"[bold red]双目校正失败:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+    render_rectify_report(report, console=console)
 
 
 @app.command("version")

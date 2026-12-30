@@ -283,8 +283,30 @@ def test_conversion_refuses_nan_with_null(tmp_path, version):
 
 
 def test_clean_datasets_have_no_findings(tmp_path):
-    assert inspect_lerobot_dataset(_v30(tmp_path), ALL).findings == []
-    assert inspect_lerobot_dataset(_v21(tmp_path), ALL).findings == []
+    v30 = inspect_lerobot_dataset(_v30(tmp_path), ALL)
+    v21 = inspect_lerobot_dataset(_v21(tmp_path), ALL)
+    assert v30.findings == []
+    assert v21.findings == []
+    assert v30.stereo is None
+    assert v21.stereo is None
+    assert v30.integrity is None
+    assert v21.integrity is None
+
+
+def test_old_inspect_report_json_without_integrity_stereo_loads():
+    from dataset_tools.convert.lerobot.schema import LeRobotInspectReport
+
+    report = LeRobotInspectReport.model_validate(
+        {
+            "dataset_name": "legacy",
+            "dataset_path": "/tmp/legacy",
+            "generated_at": "2026-01-01T00:00:00+00:00",
+            "overall_status": "PASS",
+            "findings": [],
+        }
+    )
+    assert report.integrity is None
+    assert report.stereo is None
 
 
 # ---------------------------------------------------------------- P1-2

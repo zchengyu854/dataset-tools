@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import wave
 from fractions import Fraction
 from pathlib import Path
 
@@ -2086,3 +2088,287 @@ def test_validate_output_path_symlink_with_parent_traversal(
         validate_inspect_output_path(dotdot_name_ds / "meta" / "info.json", [dotdot_name_ds])
     safe_out = tmp_path / "outside_report.json"
     assert validate_inspect_output_path(safe_out, [traversal_root, dotdot_name_ds]) == safe_out.resolve()
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_NEW_INSPECT_CODES = {
+    "SIGNAL_NEAR_FROZEN", "SIGNAL_ALL_ZERO",
+    "VIDEO_REAL_FPS_MISMATCH", "VIDEO_REAL_FRAME_COUNT_MISMATCH", "VIDEO_REAL_FPS_UNREADABLE",
+    "TRAJECTORY_FRAME_MISSING", "TRAJECTORY_TIMESTAMP_GAP", "TRAJECTORY_COORD_OUT_OF_BOUNDS",
+    "TRAJECTORY_UNREADABLE",
+    "AUDIO_WAV_TRUNCATED", "AUDIO_WAV_CORRUPT", "AUDIO_UNREADABLE", "AUDIO_VIDEO_DURATION_MISMATCH",
+    "LEROBOT_STEREO_BOUNDARY_MISMATCH", "LEROBOT_STEREO_CALIB_UNREADABLE",
+    "LEROBOT_STEREO_CALIB_MODEL", "LEROBOT_STEREO_CALIB_INTRINSICS",
+    "LEROBOT_STEREO_CALIB_ROTATION", "LEROBOT_STEREO_CALIB_BASELINE",
+    "LEROBOT_STEREO_ALIGNMENT", "LEROBOT_STEREO_FRAME_TOO_SMALL",
+}
+
+
+def _plain(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def _cli_inspect(path: Path, *args: str, json_path: Path | None = None):
+    runner = CliRunner()
+    cmd = ["lerobot", "inspect", str(path), *args]
+    if json_path is not None:
+        cmd.extend(["-o", str(json_path)])
+    result = runner.invoke(app, cmd)
+    payload = json.loads(json_path.read_text(encoding="utf-8")) if json_path and json_path.is_file() else None
+    return result, _plain(result.output), payload
+
+
+def _codes_from_payload(payload: dict) -> set[str]:
+    return {item["code"] for item in payload.get("findings") or []}
+
+
+def _write_wav(path: Path, *, duration_s: float, rate: int = 8000) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n = round(duration_s * rate)
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes((np.zeros(n, dtype=np.int16)).tobytes())
+
+
+def _v21_with_video(tmp_path: Path, name: str = "v21") -> Path:
+    src = _create_synthetic_v30_dataset(
+        tmp_path / f"{name}_src",
+        episode_lengths=[12, 12, 12],
+        video_keys=["observation.images.top"],
+    )
+    dst = tmp_path / name
+    convert_lerobot_dataset(src, dst, ConvertConfig(verify=False))
+    return dst
+
+
+def test_cli_ordinary_v21_v30_have_no_new_findings(tmp_path: Path) -> None:
+    v30 = _create_synthetic_v30_dataset(
+        tmp_path / "plain_v30",
+        episode_lengths=[12, 12, 12],
+        video_keys=["observation.images.top"],
+    )
+    v21 = _v21_with_video(tmp_path, "plain_v21")
+    for root, version in ((v30, "v3.0"), (v21, "v2.1")):
+        out = tmp_path / f"{root.name}.json"
+        result, text, payload = _cli_inspect(root, "--all", json_path=out)
+        assert result.exit_code == 0, text
+        assert payload is not None
+        assert payload["codebase_version"] == version
+        assert payload["overall_status"] == "PASS"
+        assert _codes_from_payload(payload).isdisjoint(_NEW_INSPECT_CODES)
+        assert payload.get("stereo") is None
+        assert "integrity" in payload
+        assert "视频真实帧率" in text
+        assert "双目一致性" not in text
+        assert "辅助轨迹" not in text
+        assert "音频" not in text.split("3. 告警")[0]
+
+
+def test_cli_old_report_json_without_new_fields_loads() -> None:
+    from dataset_tools.convert.lerobot.schema import LeRobotInspectReport
+
+    report = LeRobotInspectReport.model_validate(
+        {
+            "dataset_name": "legacy",
+            "dataset_path": "/tmp/legacy",
+            "generated_at": "2026-01-01T00:00:00+00:00",
+            "overall_status": "PASS",
+        }
+    )
+    assert report.integrity is None
+    assert report.stereo is None
+
+
+def test_cli_stereo_boundary_calib_and_decode_alignment(tmp_path: Path) -> None:
+    from test_lerobot_stereo_check import _pinhole_calib, _texture, _v21_stereo, _v30_stereo
+
+    mismatch = _v21_stereo(tmp_path / "bound", frames=8, right_frames=4)
+    out = tmp_path / "bound.json"
+    result, text, payload = _cli_inspect(mismatch, json_path=out)
+    assert result.exit_code == 0, text
+    assert "LEROBOT_STEREO_BOUNDARY_MISMATCH" in _codes_from_payload(payload)
+    assert "双目一致性" in text
+    assert "--decode" in text
+
+    bad_r = [[1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    bad_calib = _v21_stereo(tmp_path / "calib", calib=_pinhole_calib(R=bad_r))
+    result, text, payload = _cli_inspect(bad_calib, json_path=tmp_path / "calib.json")
+    assert result.exit_code == 0, text
+    assert "LEROBOT_STEREO_CALIB_ROTATION" in _codes_from_payload(payload)
+    assert "无效" in text
+
+    image = _texture()
+    shifted = _v21_stereo(
+        tmp_path / "align",
+        left_image=image,
+        right_image=_texture(shift_y=20),
+    )
+    result, text, payload = _cli_inspect(shifted, json_path=tmp_path / "align_off.json")
+    assert "LEROBOT_STEREO_ALIGNMENT" not in _codes_from_payload(payload)
+    assert payload["stereo"]["decode_media"] is False
+    result, text, payload = _cli_inspect(shifted, "--decode", json_path=tmp_path / "align_on.json")
+    assert result.exit_code == 0, text
+    assert "LEROBOT_STEREO_ALIGNMENT" in _codes_from_payload(payload)
+    assert payload["stereo"]["decode_media"] is True
+    assert any(token in text for token in ("错位告警", "通过", "匹配不足待定"))
+
+    v30 = _v30_stereo(tmp_path / "v30s", frames=8, right_to=0.4)
+    result, text, payload = _cli_inspect(v30, json_path=tmp_path / "v30s.json")
+    assert result.exit_code == 0, text
+    assert "LEROBOT_STEREO_BOUNDARY_MISMATCH" in _codes_from_payload(payload)
+
+
+def test_cli_signal_near_frozen_all_zero_and_dual_threshold_spike(tmp_path: Path) -> None:
+    frozen = _create_synthetic_v30_dataset(
+        tmp_path / "near_frozen", episode_lengths=[40, 40, 40], video_keys=[]
+    )
+    table = pq.read_table(_v30_data_path(frozen))
+    actions = table.column("action").to_pylist()
+    start, end = _episode_row_slice(table, 0)
+    hold = actions[start][0]
+    for i in range(start, end):
+        actions[i] = [hold + (i - start) * 1e-4, actions[i][1]]
+    _rewrite_v30_column(frozen, "action", actions)
+    result, text, payload = _cli_inspect(frozen, "--all", json_path=tmp_path / "frozen.json")
+    assert result.exit_code == 0, text
+    hit = next(item for item in payload["findings"] if item["code"] == "SIGNAL_NEAR_FROZEN")
+    assert hit["severity"] == "WARN"
+    assert hit["detail"]["episode_index"] == 0
+    assert "feature" in hit["detail"]
+    assert "SIGNAL_NEAR_FROZEN" in text or "接近冻结" in text
+
+    zeros = _create_synthetic_v30_dataset(
+        tmp_path / "all_zero", episode_lengths=[16, 16, 16], video_keys=[]
+    )
+    table = pq.read_table(_v30_data_path(zeros))
+    actions = [[0.0, 0.0] for _ in table.column("action").to_pylist()]
+    _rewrite_v30_column(zeros, "action", actions)
+    result, text, payload = _cli_inspect(zeros, "--all", json_path=tmp_path / "zero.json")
+    assert "SIGNAL_ALL_ZERO" in _codes_from_payload(payload)
+    hit = next(item for item in payload["findings"] if item["code"] == "SIGNAL_ALL_ZERO")
+    assert hit["detail"]["episode_index"] in {0, 1, 2}
+    assert hit["detail"]["feature"] == "action"
+
+    spike = _create_synthetic_v30_dataset(
+        tmp_path / "spike", episode_lengths=[24, 24, 24], video_keys=[]
+    )
+    table = pq.read_table(_v30_data_path(spike))
+    actions = table.column("action").to_pylist()
+    start, _ = _episode_row_slice(table, 0)
+    actions[start + 10] = [actions[start + 10][0] + 80.0, actions[start + 10][1]]
+    _rewrite_v30_column(spike, "action", actions)
+    result, text, payload = _cli_inspect(spike, "--all", json_path=tmp_path / "spike.json")
+    hit = next(item for item in payload["findings"] if item["code"] == "ACTION_SPIKE")
+    assert hit["severity"] == "WARN"
+    assert hit["detail"]["episode_index"] == 0
+    assert "max_step" in hit["detail"]
+    assert "abs_threshold" in hit["detail"]
+    assert "ratio_threshold" in hit["detail"]
+    assert "channels" in hit["detail"]
+    assert "尖峰跳变" in text
+
+
+def test_cli_integrity_fps_trajectory_and_audio(tmp_path: Path) -> None:
+    fps_ds = _v21_with_video(tmp_path, "fps_v21")
+    info_path = fps_ds / "meta" / "info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    info["fps"] = 30
+    feat = info["features"]["observation.images.top"]
+    meta = feat.get("info") or feat.get("video_info") or {}
+    meta["video.fps"] = 30
+    if "info" in feat:
+        feat["info"] = meta
+    else:
+        feat["video_info"] = meta
+    info_path.write_text(json.dumps(info), encoding="utf-8")
+    result, text, payload = _cli_inspect(fps_ds, json_path=tmp_path / "fps.json")
+    assert result.exit_code == 0, text
+    assert "VIDEO_REAL_FPS_MISMATCH" in _codes_from_payload(payload)
+    assert "视频真实帧率" in text
+
+    gaze = _v21_with_video(tmp_path, "gaze_v21")
+    info_path = gaze / "meta" / "info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    info["features"]["eye_gaze_predict"] = {
+        "dtype": "float32",
+        "shape": [2],
+        "names": ["x", "y"],
+        "fps": 10.0,
+        "coordinate_frame": "observation.images.top pixels",
+    }
+    info_path.write_text(json.dumps(info), encoding="utf-8")
+    ts = [0.3 + i / 10.0 for i in range(6)]
+    sidecar = gaze / "data" / "chunk-000" / "episode_000000" / "eye_gaze_predict.parquet"
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table({
+            "timestamp": ts,
+            "episode_index": [0] * len(ts),
+            "x": [10.0] * len(ts),
+            "y": [12.0] * len(ts),
+        }),
+        sidecar,
+    )
+    result, text, payload = _cli_inspect(gaze, json_path=tmp_path / "gaze.json")
+    missing = [item for item in payload["findings"] if item["code"] == "TRAJECTORY_FRAME_MISSING"]
+    kinds = {item["detail"].get("kind") for item in missing}
+    assert "head" in kinds and "tail" in kinds
+    assert "辅助轨迹" in text
+
+    gap = _v21_with_video(tmp_path, "gap_v21")
+    sidecar = gap / "data" / "chunk-000" / "episode_000000" / "eye_gaze_predict.parquet"
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table({
+            "timestamp": [0.0, 0.1, 0.2, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1],
+            "episode_index": [0] * 10,
+            "x": [8.0] * 10,
+            "y": [9.0] * 10,
+        }),
+        sidecar,
+    )
+    result, text, payload = _cli_inspect(gap, json_path=tmp_path / "gap.json")
+    assert "TRAJECTORY_TIMESTAMP_GAP" in _codes_from_payload(payload)
+
+    oob = _v21_with_video(tmp_path, "oob_v21")
+    table_path = oob / "data" / "chunk-000" / "episode_000000.parquet"
+    table = pq.read_table(table_path)
+    gaze_xy = [[10.0, 10.0] for _ in range(table.num_rows)]
+    gaze_xy[3] = [1000.0, 10.0]
+    table = table.append_column(
+        "observation.gaze", pa.array(gaze_xy, type=pa.list_(pa.float32(), 2))
+    )
+    pq.write_table(table, table_path)
+    info_path = oob / "meta" / "info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    info["features"]["observation.gaze"] = {
+        "dtype": "float32",
+        "shape": [2],
+        "names": ["x", "y"],
+        "coordinate_frame": "observation.images.top pixels",
+    }
+    info_path.write_text(json.dumps(info), encoding="utf-8")
+    result, text, payload = _cli_inspect(oob, json_path=tmp_path / "oob.json")
+    assert "TRAJECTORY_COORD_OUT_OF_BOUNDS" in _codes_from_payload(payload)
+
+    trunc = _v21_with_video(tmp_path, "wav_trunc")
+    wav = trunc / "audio" / "episode_000000.wav"
+    _write_wav(wav, duration_s=1.2)
+    wav.write_bytes(wav.read_bytes()[: max(44, wav.stat().st_size // 3)])
+    result, text, payload = _cli_inspect(trunc, json_path=tmp_path / "trunc.json")
+    assert "AUDIO_WAV_TRUNCATED" in _codes_from_payload(payload)
+    assert "音频" in text
+
+    corrupt = _v21_with_video(tmp_path, "wav_corrupt")
+    bad = corrupt / "audio" / "episode_000000.wav"
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_bytes(b"this is not a wav file")
+    result, text, payload = _cli_inspect(corrupt, json_path=tmp_path / "corrupt.json")
+    assert "AUDIO_WAV_CORRUPT" in _codes_from_payload(payload)
+
+    av_mis = _v21_with_video(tmp_path, "wav_av")
+    _write_wav(av_mis / "audio" / "episode_000000.wav", duration_s=8.0)
+    result, text, payload = _cli_inspect(av_mis, json_path=tmp_path / "av.json")
+    assert "AUDIO_VIDEO_DURATION_MISMATCH" in _codes_from_payload(payload)

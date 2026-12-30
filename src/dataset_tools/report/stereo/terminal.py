@@ -10,6 +10,39 @@ from dataset_tools.analysis.stereo.projection import ProjectionResult
 from dataset_tools.report._common import format_bytes, make_table
 from dataset_tools.report._common import severity_badge as _badge
 
+_VERDICT_ZH = {
+    "pass": "通过",
+    "insufficient": "匹配不足待定",
+    "warn": "错位告警",
+    "fail": "错位告警",
+}
+
+
+def _fmt_box(box: list[int] | None) -> str:
+    if not box or len(box) != 4:
+        return "-"
+    return f"({box[0]}, {box[1]}, {box[2]}, {box[3]})"
+
+
+def _fmt_crop(box: list[int] | None, matches: bool | None) -> str:
+    if box:
+        return _fmt_box(box)
+    if matches is None:
+        return "无"
+    return "无（分辨率一致）" if matches else "无（分辨率不一致）"
+
+
+def _fmt_verdict(verdict: str | None) -> str:
+    if not verdict:
+        return "-"
+    return _VERDICT_ZH.get(verdict, verdict)
+
+
+def _fmt_grid(coverage: int | None) -> str:
+    if coverage is None:
+        return "-"
+    return f"{coverage}/12"
+
 
 def render_terminal_report(report: AuditReport, console: Console | None = None) -> None:
     con = console or Console()
@@ -75,7 +108,7 @@ def render_terminal_report(report: AuditReport, console: Console | None = None) 
             else "-"
         )
         t_cal.add_row("基线（米）", b_str)
-        t_cal.add_row("OpenCV 可校正", f"{'是 (' + str(cal.rectify_backend) + ')' if cal.rectifiable else '否'}")
+        t_cal.add_row("可校正", f"{'是 (' + str(cal.rectify_backend) + ')' if cal.rectifiable else '否'}")
     con.print(t_cal)
 
     # 3. Video
@@ -102,6 +135,17 @@ def render_terminal_report(report: AuditReport, console: Console | None = None) 
                 f"{stream.codec} / {stream.pixel_format}",
                 fps_str,
                 bb_str,
+            )
+        if report.video.center_crop_box:
+            t_vid.add_section()
+            t_vid.add_row(
+                "中心裁剪",
+                "-",
+                "-",
+                _fmt_box(report.video.center_crop_box),
+                "视频大于标定，按标定尺寸中心裁剪后校正",
+                "-",
+                "-",
             )
     con.print(t_vid)
 
@@ -144,6 +188,9 @@ def render_terminal_report(report: AuditReport, console: Console | None = None) 
         t_qa = make_table("5. 双目校正与肉眼抽检指标", ["项目", "值"])
         t_qa.add_row("抽检帧号", f"#{qa.selected_frame_index} ({qa.selection_reason})")
         t_qa.add_row("清晰度 / 亮度", f"Laplacian={qa.blur_score} / mean_gray={qa.mean_brightness}")
+        crop_box = qa.center_crop_box or (report.video.center_crop_box if report.video else None)
+        t_qa.add_row("中心裁剪框", _fmt_crop(crop_box, report.video.resolution_matches_calib if report.video else None))
+        t_qa.add_row("共同有效 ROI", _fmt_box(qa.common_valid_roi))
         if qa.metrics_alpha0:
             m = qa.metrics_alpha0
             pos_str = (
@@ -155,6 +202,16 @@ def render_terminal_report(report: AuditReport, console: Console | None = None) 
                 "校正指标 (alpha=0)",
                 f"内点={m.inlier_count} | median |Δy|={m.epipolar_err_median_px} px (p95={m.epipolar_err_p95_px} px) | 正视差={pos_str} | 中位视差={m.disparity_median_px} px",
             )
+            p95 = m.epipolar_err_p95_px
+            t_qa.add_row("P95 垂直误差", "-" if p95 is None else f"{p95} px")
+            t_qa.add_row("4x3 网格覆盖", _fmt_grid(m.grid_coverage if m.grid_coverage is not None else qa.grid_coverage))
+            t_qa.add_row(
+                "对齐判定",
+                _fmt_verdict(m.alignment_verdict or qa.alignment_verdict),
+            )
+        elif qa.alignment_verdict or qa.grid_coverage is not None:
+            t_qa.add_row("4x3 网格覆盖", _fmt_grid(qa.grid_coverage))
+            t_qa.add_row("对齐判定", _fmt_verdict(qa.alignment_verdict))
         if qa.raw_image_path:
             t_qa.add_row("原图 / 校正图", f"{qa.raw_image_path}\n{qa.rect_alpha0_path or '(未校正)'}")
         con.print(t_qa)

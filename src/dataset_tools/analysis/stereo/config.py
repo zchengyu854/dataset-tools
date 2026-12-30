@@ -9,6 +9,13 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, Field
 
+from dataset_tools.analysis.stereo.rectify_core import (
+    DEFAULT_MIN_CELLS,
+    DEFAULT_MIN_MATCHES,
+    DEFAULT_P95_FAIL_PX,
+    DEFAULT_P95_WARN_PX,
+)
+
 
 class AuditThresholds(BaseModel):
     black_pixel_threshold: int = 12
@@ -20,6 +27,10 @@ class AuditThresholds(BaseModel):
     frame_diff_fail: int = 5
     epipolar_warn_px: float = 1.0
     epipolar_fail_px: float = 3.0
+    align_min_matches: int = DEFAULT_MIN_MATCHES
+    align_min_cells: int = DEFAULT_MIN_CELLS
+    align_p95_warn_px: float = DEFAULT_P95_WARN_PX
+    align_p95_fail_px: float = DEFAULT_P95_FAIL_PX
     pos_disparity_fail_ratio: float = 0.80
     min_brightness: float = 15.0
     inventory_group_threshold: int = 50

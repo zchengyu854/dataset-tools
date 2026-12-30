@@ -134,6 +134,7 @@ class VideoReport(BaseModel):
     right: VideoStreamReport | None = None
     frame_count_diff: int | None = None
     resolution_matches_calib: bool | None = None
+    center_crop_box: list[int] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -200,6 +201,8 @@ class RectificationMetrics(BaseModel):
     disparity_max_px: float | None = None
     p2_tx_px: float | None = None
     rectified_baseline_sign_ok: bool | None = None
+    grid_coverage: int | None = None
+    alignment_verdict: str | None = None
 
 
 class DiagnosticHint(BaseModel):
@@ -238,6 +241,10 @@ class StereoQAReport(BaseModel):
     rect_matches_path: str | None = None
     samples: list[FrameSampleQA] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
+    center_crop_box: list[int] | None = None
+    common_valid_roi: list[int] | None = None
+    grid_coverage: int | None = None
+    alignment_verdict: str | None = None
 
 
 # ---------------------------------------------------------------------------

@@ -11,7 +11,7 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 from dataset_tools.analysis.stereo.calibration import RECTIFIER_REGISTRY
-from dataset_tools.analysis.stereo.config import AuditConfig
+from dataset_tools.analysis.stereo.config import AuditConfig, AuditThresholds
 from dataset_tools.analysis.stereo.models import (
     CalibrationReport,
     DiagnosticHint,
@@ -21,6 +21,13 @@ from dataset_tools.analysis.stereo.models import (
     RectificationMetrics,
     StereoQAReport,
     VideoReport,
+)
+from dataset_tools.analysis.stereo.rectify_core import (
+    AlignmentThresholds,
+    alignment_metrics,
+    apply_crop,
+    build_rectification,
+    common_valid_roi,
 )
 from dataset_tools.analysis.stereo.video import (
     FrameCache,
@@ -137,6 +144,54 @@ def _build_rectify_maps(
     raise RuntimeError(f"Unsupported rectification backend: {backend}")
 
 
+def _align_thresholds(th: AuditThresholds) -> AlignmentThresholds:
+    return AlignmentThresholds(
+        min_matches=th.align_min_matches,
+        min_cells=th.align_min_cells,
+        p95_warn_px=th.align_p95_warn_px,
+        p95_fail_px=th.align_p95_fail_px,
+    )
+
+
+def _crop_box_tuple(box: list[int] | tuple[int, ...] | None) -> tuple[int, int, int, int] | None:
+    if box is None or len(box) != 4:
+        return None
+    return int(box[0]), int(box[1]), int(box[2]), int(box[3])
+
+
+def _crop_pair(
+    left_bgr: np.ndarray,
+    right_bgr: np.ndarray,
+    crop: tuple[int, int, int, int] | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    if crop is None:
+        return left_bgr, right_bgr
+    return apply_crop(left_bgr, crop), apply_crop(right_bgr, crop)
+
+
+def _fill_alignment(
+    metrics: RectificationMetrics,
+    pts_l: np.ndarray,
+    pts_r: np.ndarray,
+    image_size: tuple[int, int],
+    thresholds: AlignmentThresholds | None,
+) -> None:
+    align = alignment_metrics(pts_l, pts_r, image_size, thresholds)
+    metrics.grid_coverage = align.grid_coverage
+    metrics.alignment_verdict = align.verdict
+
+
+def _escalate_verdict(metrics: RectificationMetrics, th: AuditThresholds) -> None:
+    """Never report a better verdict than the median epipolar thresholds imply."""
+    median = metrics.epipolar_err_median_px
+    if median is None or metrics.alignment_verdict not in {"pass", "warn"}:
+        return
+    if median > th.epipolar_fail_px:
+        metrics.alignment_verdict = "fail"
+    elif median > th.epipolar_warn_px:
+        metrics.alignment_verdict = "warn"
+
+
 def _rectify_pair(
     left_bgr: np.ndarray,
     right_bgr: np.ndarray,
@@ -145,11 +200,32 @@ def _rectify_pair(
     t_rl: np.ndarray,
     alpha: float,
 ) -> tuple[np.ndarray, np.ndarray, float | None]:
+    rect_l, rect_r, p2_tx, _maps = _rectify_pair_maps(left_bgr, right_bgr, calib, R_rl, t_rl, alpha)
+    return rect_l, rect_r, p2_tx
+
+
+def _rectify_pair_maps(
+    left_bgr: np.ndarray,
+    right_bgr: np.ndarray,
+    calib: CalibrationReport,
+    R_rl: np.ndarray,
+    t_rl: np.ndarray,
+    alpha: float,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    float | None,
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+]:
     h, w = left_bgr.shape[:2]
-    m1_l, m2_l, m1_r, m2_r, p2_tx = _build_rectify_maps(calib, (w, h), R_rl, t_rl, alpha)
+    result = build_rectification(calib, (w, h), alpha, R_rl=R_rl, t_rl=t_rl)
+    if result.maps is None:
+        raise RuntimeError(f"校正后端 {result.backend} 未生成重映射表")
+    m1_l, m2_l, m1_r, m2_r = result.maps
+    p2_tx = float(result.P2[0, 3]) if result.P2 is not None else None
     rect_l = cv2.remap(left_bgr, m1_l, m2_l, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
     rect_r = cv2.remap(right_bgr, m1_r, m2_r, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-    return rect_l, rect_r, p2_tx
+    return rect_l, rect_r, p2_tx, result.maps
 
 
 def _match_and_measure(
@@ -157,6 +233,8 @@ def _match_and_measure(
     rect_r: np.ndarray,
     alpha: float,
     p2_tx: float | None = None,
+    image_size: tuple[int, int] | None = None,
+    align_thresholds: AlignmentThresholds | None = None,
 ) -> tuple[RectificationMetrics, np.ndarray, np.ndarray]:
     """Extract sparse correspondences between rectified stereo pair and measure |dy| & disparity."""
     gray_l = cv2.cvtColor(rect_l, cv2.COLOR_BGR2GRAY)
@@ -193,18 +271,17 @@ def _match_and_measure(
     p2_rounded = round(p2_tx, 3) if p2_tx is not None else None
 
     match_count = len(pts_l)
+    size = image_size if image_size is not None else (rect_l.shape[1], rect_l.shape[0])
     if match_count < 8:
-        return (
-            RectificationMetrics(
-                alpha=alpha,
-                match_count=match_count,
-                inlier_count=0,
-                p2_tx_px=p2_rounded,
-                rectified_baseline_sign_ok=sign_ok,
-            ),
-            pts_l,
-            pts_r,
+        metrics = RectificationMetrics(
+            alpha=alpha,
+            match_count=match_count,
+            inlier_count=0,
+            p2_tx_px=p2_rounded,
+            rectified_baseline_sign_ok=sign_ok,
         )
+        _fill_alignment(metrics, pts_l, pts_r, size, align_thresholds)
+        return metrics, pts_l, pts_r
 
     _, mask = cv2.findFundamentalMat(pts_l, pts_r, cv2.FM_RANSAC, 3.0, 0.99)
     if mask is not None:
@@ -231,6 +308,7 @@ def _match_and_measure(
         p2_tx_px=p2_rounded,
         rectified_baseline_sign_ok=sign_ok,
     )
+    _fill_alignment(metrics, pts_l, pts_r, size, align_thresholds)
     return metrics, pts_l, pts_r
 
 
@@ -523,6 +601,9 @@ def inspect_stereo_qa(
         return report, findings
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    crop_box = _crop_box_tuple(video_report.center_crop_box)
+    report.center_crop_box = list(crop_box) if crop_box is not None else None
+    res_ok = video_report.resolution_matches_calib is not False or crop_box is not None
     can_rectify = bool(
         calib is not None
         and calib.rectifiable
@@ -530,8 +611,9 @@ def inspect_stereo_qa(
         and calib.right is not None
         and calib.R is not None
         and calib.t is not None
-        and video_report.resolution_matches_calib is not False
+        and res_ok
     )
+    align_th = _align_thresholds(th)
 
     R_rl, t_rl = (
         _to_opencv_extrinsics(calib)
@@ -561,10 +643,24 @@ def inspect_stereo_qa(
 
         if can_rectify and calib is not None:
             try:
-                rect0_l, rect0_r, p2_tx0 = _rectify_pair(left_bgr, right_bgr, calib, R_rl, t_rl, alpha=0.0)
-                rect1_l, rect1_r, p2_tx1 = _rectify_pair(left_bgr, right_bgr, calib, R_rl, t_rl, alpha=1.0)
-                m0, pts0_l, pts0_r = _match_and_measure(rect0_l, rect0_r, alpha=0.0, p2_tx=p2_tx0)
-                m1, _, _ = _match_and_measure(rect1_l, rect1_r, alpha=1.0, p2_tx=p2_tx1)
+                crop_l, crop_r = _crop_pair(left_bgr, right_bgr, crop_box)
+                rect0_l, rect0_r, p2_tx0, maps0 = _rectify_pair_maps(
+                    crop_l, crop_r, calib, R_rl, t_rl, alpha=0.0
+                )
+                rect1_l, rect1_r, p2_tx1 = _rectify_pair(crop_l, crop_r, calib, R_rl, t_rl, alpha=1.0)
+                img_size = (rect0_l.shape[1], rect0_l.shape[0])
+                m0, pts0_l, pts0_r = _match_and_measure(
+                    rect0_l, rect0_r, alpha=0.0, p2_tx=p2_tx0,
+                    image_size=img_size, align_thresholds=align_th,
+                )
+                m1, _, _ = _match_and_measure(
+                    rect1_l, rect1_r, alpha=1.0, p2_tx=p2_tx1,
+                    image_size=(rect1_l.shape[1], rect1_l.shape[0]), align_thresholds=align_th,
+                )
+                for metrics in (m0, m1):
+                    _escalate_verdict(metrics, th)
+                if report.common_valid_roi is None:
+                    report.common_valid_roi = list(common_valid_roi(maps0, img_size))
 
                 p0 = output_dir / f"rect_alpha0{suffix}.png"
                 p1 = output_dir / f"rect_alpha1{suffix}.png"
@@ -626,15 +722,18 @@ def inspect_stereo_qa(
     report.metrics_alpha0 = primary.metrics_alpha0
     report.metrics_alpha1 = primary.metrics_alpha1
     report.rectified = primary.rect_alpha0_path is not None
+    if primary.metrics_alpha0 is not None:
+        report.grid_coverage = primary.metrics_alpha0.grid_coverage
+        report.alignment_verdict = primary.metrics_alpha0.alignment_verdict
 
     if not can_rectify:
         if calib is None:
             report.notes.append("无有效标定文件，仅导出原图水平辅助线对比图。")
-        elif video_report.resolution_matches_calib is False:
+        elif video_report.resolution_matches_calib is False and crop_box is None:
             report.notes.append("视频与标定分辨率不匹配，跳过校正，仅导出原图对比图。")
         elif not calib.rectifiable:
             report.notes.append(
-                f"模型 {calib.camera_model}/{calib.distortion_model} 暂不支持 OpenCV 直接校正，已导出原图对比图。"
+                f"模型 {calib.camera_model}/{calib.distortion_model} 暂不支持直接校正，已导出原图对比图。"
             )
         return report, findings
 
@@ -679,10 +778,30 @@ def inspect_stereo_qa(
                     f"（中位视差 {m.disparity_median_px:+.1f} px，要求 >= {th.pos_disparity_fail_ratio * 100:.0f}%），"
                     "疑似左右目视频标反或外参方向错误。",
                 )
+            median_epi_fired = any(
+                f.code in {"STEREO_EPIPOLAR_ERROR_HIGH", "STEREO_EPIPOLAR_ERROR_WARN"}
+                for f in findings
+            )
+            if m.alignment_verdict in {"warn", "fail"} and not median_epi_fired:
+                p95 = m.epipolar_err_p95_px
+                p95_txt = f"{p95:.2f}" if p95 is not None else "-"
+                cover = m.grid_coverage if m.grid_coverage is not None else 0
+                findings.warn(
+                    "stereo_qa", "STEREO_ALIGNMENT_P95_WARN",
+                    f"校正后极线垂直误差 P95 偏大：p95 |Δy|={p95_txt} px，"
+                    f"4x3 网格覆盖 {cover}/12，判定为错位告警"
+                    f"（P95 告警阈值 {th.align_p95_warn_px:.1f} px）。",
+                    detail={
+                        "epipolar_err_p95_px": p95,
+                        "grid_coverage": m.grid_coverage,
+                        "alignment_verdict": m.alignment_verdict,
+                    },
+                )
 
         if need_diag and calib is not None:
             _, left_bgr, right_bgr, _, _, _ = selected[0]
-            hints = _run_diagnostics(left_bgr, right_bgr, calib, R_rl, t_rl, m)
+            crop_l, crop_r = _crop_pair(left_bgr, right_bgr, crop_box)
+            hints = _run_diagnostics(crop_l, crop_r, calib, R_rl, t_rl, m)
             report.diagnostic_hints = hints
             for h in hints:
                 findings.warn(

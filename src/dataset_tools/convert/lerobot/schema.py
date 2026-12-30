@@ -157,6 +157,8 @@ class LeRobotInspectReport(BaseModel):
     episode_details: list[EpisodeCheckDetail] = Field(default_factory=list)
     findings: list[Finding] = Field(default_factory=list)
     not_checked: dict[str, str] = Field(default_factory=dict)
+    integrity: dict[str, Any] | None = None
+    stereo: dict[str, Any] | None = None
 
 
 class BatchInspectRow(BaseModel):

@@ -11,6 +11,39 @@ from dataset_tools.analysis.stereo.models import AuditReport, Severity
 from dataset_tools.report._common import format_bytes
 from dataset_tools.report._common import html_esc as _esc
 
+_VERDICT_ZH = {
+    "pass": "通过",
+    "insufficient": "匹配不足待定",
+    "warn": "错位告警",
+    "fail": "错位告警",
+}
+
+
+def _fmt_box(box: list[int] | None) -> str:
+    if not box or len(box) != 4:
+        return "-"
+    return f"({box[0]}, {box[1]}, {box[2]}, {box[3]})"
+
+
+def _fmt_crop(box: list[int] | None, matches: bool | None) -> str:
+    if box:
+        return _fmt_box(box)
+    if matches is None:
+        return "无"
+    return "无（分辨率一致）" if matches else "无（分辨率不一致）"
+
+
+def _fmt_verdict(verdict: str | None) -> str:
+    if not verdict:
+        return "-"
+    return _VERDICT_ZH.get(verdict, verdict)
+
+
+def _fmt_grid(coverage: int | None) -> str:
+    if coverage is None:
+        return "-"
+    return f"{coverage}/12"
+
 
 def encode_image_data_uri(
     path_str: str | None,
@@ -137,7 +170,7 @@ def render_html_report(report: AuditReport, out_path: Path) -> Path:
         cal_html = f"""
         <div class="kv-grid">
           <div class="kv"><span>格式 / 文件</span><strong>{_esc(cal.format_detected)}</strong><small>{_esc(cal.path)}</small></div>
-          <div class="kv"><span>标定模型</span><strong>{_esc(cal.camera_model)} / {_esc(cal.distortion_model)}</strong><small>后端: {_esc(cal.rectify_backend or '不可直接OpenCV校正')}</small></div>
+          <div class="kv"><span>标定模型</span><strong>{_esc(cal.camera_model)} / {_esc(cal.distortion_model)}</strong><small>后端: {_esc(cal.rectify_backend or '不可直接校正')}</small></div>
           <div class="kv"><span>基线（米）</span><div>{baseline_str}</div></div>
           <div class="kv"><span>左 / 右参数与分辨率</span><div>左: {left_p}<br/>右: {right_p}</div></div>
         </div>
@@ -172,6 +205,12 @@ def render_html_report(report: AuditReport, out_path: Path) -> Path:
     vid_html = (
         f"<table><thead><tr><th>视角</th><th>布局</th><th>帧数</th><th>单目分辨率</th><th>编码 / 像素格式</th><th>帧率 / 时长</th><th>黑边检测 (抽样 {vid.left.black_borders.sample_count if (vid and vid.left) else 0} 帧)</th></tr></thead>"
         f"<tbody>{''.join(vid_rows)}</tbody></table>"
+        + (
+            f"<p class='sync-line'><strong>中心裁剪框：</strong>{_esc(_fmt_box(vid.center_crop_box))} "
+            f"（视频大于标定分辨率，按标定尺寸中心裁剪后校正）</p>"
+            if vid and vid.center_crop_box
+            else ""
+        )
         if vid_rows
         else '<div class="callout fail">未检测到有效视频流。</div>'
     )
@@ -214,19 +253,40 @@ def render_html_report(report: AuditReport, out_path: Path) -> Path:
     rm_uri = encode_image_data_uri(qa.rect_matches_path) if qa else None
 
     qa_metrics_html = ""
-    if qa and qa.metrics_alpha0:
-        m = qa.metrics_alpha0
-        pos_pct = (
-            f"{m.positive_disparity_ratio * 100:.1f}%"
-            if m.positive_disparity_ratio is not None
-            else "-"
+    if qa:
+        crop_box = qa.center_crop_box or (vid.center_crop_box if vid else None)
+        crop_txt = _fmt_crop(crop_box, vid.resolution_matches_calib if vid else None)
+        roi_txt = _fmt_box(qa.common_valid_roi)
+        grid_txt = _fmt_grid(
+            qa.metrics_alpha0.grid_coverage
+            if qa.metrics_alpha0 and qa.metrics_alpha0.grid_coverage is not None
+            else qa.grid_coverage
         )
-        qa_metrics_html = f"""
+        verdict_txt = _fmt_verdict(
+            (qa.metrics_alpha0.alignment_verdict if qa.metrics_alpha0 else None) or qa.alignment_verdict
+        )
+        extra_align = f"""
+          <div class="kv"><span>中心裁剪框</span><strong>{_esc(crop_txt)}</strong><small>共同有效 ROI {_esc(roi_txt)}</small></div>
+          <div class="kv"><span>4x3 网格覆盖 / 对齐判定</span><strong>{_esc(grid_txt)}</strong><small>{_esc(verdict_txt)}</small></div>"""
+        if qa.metrics_alpha0:
+            m = qa.metrics_alpha0
+            pos_pct = (
+                f"{m.positive_disparity_ratio * 100:.1f}%"
+                if m.positive_disparity_ratio is not None
+                else "-"
+            )
+            qa_metrics_html = f"""
         <div class="kv-grid">
           <div class="kv"><span>抽检帧号</span><strong>#{qa.selected_frame_index}</strong><small>{_esc(qa.selection_reason)}</small></div>
-          <div class="kv"><span>极线垂直误差 |Δy| (alpha=0)</span><strong>median {_esc(m.epipolar_err_median_px)} px</strong><small>p95={_esc(m.epipolar_err_p95_px)} px, max={_esc(m.epipolar_err_max_px)} px (内点 {m.inlier_count})</small></div>
+          <div class="kv"><span>极线垂直误差 |Δy| (alpha=0)</span><strong>median {_esc(m.epipolar_err_median_px)} px</strong><small>P95 垂直误差={_esc(m.epipolar_err_p95_px)} px, max={_esc(m.epipolar_err_max_px)} px (内点 {m.inlier_count})</small></div>
           <div class="kv"><span>正视差比例 (x_L &gt; x_R)</span><strong>{pos_pct}</strong><small>视差范围 [{_esc(m.disparity_min_px)}, {_esc(m.disparity_max_px)}] px，中位 {_esc(m.disparity_median_px)} px</small></div>
           <div class="kv"><span>帧质量</span><strong>Laplacian {_esc(qa.blur_score)}</strong><small>平均亮度 {_esc(qa.mean_brightness)}</small></div>
+          {extra_align}
+        </div>"""
+        else:
+            qa_metrics_html = f"""
+        <div class="kv-grid">
+          {extra_align}
         </div>"""
 
     # Build single-copy image cards toggled via CSS classes (compare shows raw + rect0 together)

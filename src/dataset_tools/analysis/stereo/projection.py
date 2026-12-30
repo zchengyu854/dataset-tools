@@ -19,9 +19,19 @@ from typing import Any, overload
 import cv2
 import numpy as np
 
-from dataset_tools.analysis.stereo.calibration import inspect_calibration
+from dataset_tools.analysis.stereo.calibration import (
+    double_sphere_report_error,
+    inspect_calibration,
+)
 from dataset_tools.analysis.stereo.config import AuditConfig
+from dataset_tools.analysis.stereo.double_sphere import (
+    build_ds_rectify_map,
+    camera_ds_error,
+    params_from_camera,
+)
+from dataset_tools.analysis.stereo.double_sphere import project_points as project_double_sphere
 from dataset_tools.analysis.stereo.models import CalibrationReport
+from dataset_tools.analysis.stereo.rectify_core import build_rectification
 from dataset_tools.analysis.stereo.stereo_qa import (
     _rectify_map,
     _stereo_rectify,
@@ -307,7 +317,27 @@ def validate_projection_calibration_report(
         return _calibration_reject(findings[0].message)
     if calib.left is None or calib.right is None:
         return _calibration_reject("标定文件缺少左右相机内参", calib)
+    ds_err = double_sphere_report_error(calib)
+    if ds_err is not None:
+        failure = next((f for f in findings if f.severity == Severity.FAIL), None)
+        return _calibration_reject(failure.message if failure is not None else ds_err, calib)
     for cam in (calib.left, calib.right):
+        if cam.camera_model == "double_sphere":
+            err = camera_ds_error(cam)
+            if err is not None:
+                return _calibration_reject(err, calib)
+            K = np.asarray(cam.K if cam._raw_K is None else cam._raw_K, float)
+            if not np.isfinite(K).all():
+                return _calibration_reject(f"{cam.name} 的内参或畸变系数含非有限值", calib)
+            if K[0, 1] != 0:
+                return _calibration_reject(
+                    f"{cam.name} 的内参矩阵 K 含非零斜切系数 {K[0, 1]:g}", calib
+                )
+            if K[1, 0] != 0 or K[2, 0] != 0 or K[2, 1] != 0 or K[2, 2] != 1:
+                return _calibration_reject(
+                    f"{cam.name} 的内参矩阵 K 形式无效: {K.tolist()}", calib
+                )
+            continue
         model = (cam.camera_model, cam.distortion_model)
         sizes = _DISTORTION_SIZES.get(model)
         if sizes is None:
@@ -432,6 +462,13 @@ def _rectification(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return the left camera K, D and the R1, P1 used for rectification."""
     R, t = _to_opencv_extrinsics(calib)
+    if calib.rectify_backend == "native_double_sphere":
+        rect = build_rectification(calib, size, 0.0, compute_maps=False, R_rl=R, t_rl=t)
+        if calib.left is None or rect.R1 is None or rect.P1 is None:
+            raise ValueError("double_sphere 校正失败")
+        K1 = np.asarray(calib.left.K, dtype=np.float64).reshape(3, 3)
+        D1 = np.asarray(calib.left.D, dtype=np.float64).reshape(-1, 1)
+        return K1, D1, np.asarray(rect.R1, np.float64), np.asarray(rect.P1, np.float64)
     K1, D1, _, _, R1, _, P1, _ = _stereo_rectify(calib, size, R, t, 0.0)
     return K1, D1, np.asarray(R1, np.float64), np.asarray(P1, np.float64)
 
@@ -750,12 +787,23 @@ def _classify(uv: np.ndarray, status: np.ndarray, size: tuple[int, int]) -> None
 
 
 def _project_raw(
-    xyz: np.ndarray, K: np.ndarray, D: np.ndarray, fisheye: bool, size: tuple[int, int]
+    xyz: np.ndarray,
+    K: np.ndarray,
+    D: np.ndarray,
+    fisheye: bool,
+    size: tuple[int, int],
+    ds_params: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     uv = np.full((len(xyz), 2), np.nan)
     status = np.full(len(xyz), "", dtype=object)
     finite = np.isfinite(xyz).all(axis=1)
     status[~finite] = "invalid_xyz"
+    if ds_params is not None:
+        proj, valid = project_double_sphere(xyz, ds_params)
+        uv[valid] = proj[valid]
+        status[finite & ~valid] = "outside_model_domain"
+        _classify(uv, status, size)
+        return uv, status
     front = finite & (xyz[:, 2] > 0)
     status[finite & ~front] = "outside_model_domain" if fisheye else "non_positive_depth"
     if front.any():
@@ -765,6 +813,30 @@ def _project_raw(
         uv[front] = project(pts, zero, zero, K, D)[0].reshape(-1, 2)
     _classify(uv, status, size)
     return uv, status
+
+
+def _ds_params_or_none(calib: CalibrationReport) -> np.ndarray | None:
+    if calib.left is None:
+        return None
+    if calib.rectify_backend == "native_double_sphere" or calib.left.camera_model == "double_sphere":
+        return params_from_camera(calib.left)
+    return None
+
+
+def _left_rectify_maps(
+    calib: CalibrationReport,
+    K1: np.ndarray,
+    D1: np.ndarray,
+    R1: np.ndarray,
+    P1: np.ndarray,
+    size: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray]:
+    if calib.rectify_backend == "native_double_sphere":
+        params = params_from_camera(calib.left) if calib.left is not None else None
+        if params is None:
+            raise ValueError("double_sphere 标定缺少 xi/alpha")
+        return build_ds_rectify_map(params, R1, P1, size)
+    return _rectify_map(calib.rectify_backend, K1, D1, R1, P1, size)
 
 
 def _project_rect(
@@ -1228,7 +1300,7 @@ def check_dataset_projection(
 
     K1, D1, R1, P1 = _prepare_rectification(calib, size)
     fisheye = calib.rectify_backend == "opencv_fisheye"
-    raw_uv, raw_status = _project_raw(xyz, K1, D1, fisheye, size)
+    raw_uv, raw_status = _project_raw(xyz, K1, D1, fisheye, size, _ds_params_or_none(calib))
     rect_uv, rect_status = _project_rect(xyz, R1, P1, size)
     if same_crop:
         crop_uv, crop_status = rect_uv, rect_status
@@ -1318,7 +1390,7 @@ def check_projection(
     ids = list(points)
     xyz = np.array([points[k] for k in ids], dtype=np.float64).reshape(-1, 3)
     fisheye = calib.rectify_backend == "opencv_fisheye"
-    raw = _project_raw(xyz, K1, D1, fisheye, size)
+    raw = _project_raw(xyz, K1, D1, fisheye, size, _ds_params_or_none(calib))
     rect = _project_rect(xyz, R1, P1, size)
     final = _crop_points(*rect, box)
 
@@ -1335,7 +1407,7 @@ def check_projection(
         for i, key in enumerate(ids)
     ]
 
-    m1, m2 = _rectify_map(calib.rectify_backend, K1, D1, R1, P1, size)
+    m1, m2 = _left_rectify_maps(calib, K1, D1, R1, P1, size)
     rectified = cv2.remap(image, m1, m2, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
     rectified = np.ascontiguousarray(rectified[y0:y0 + ch, x0:x0 + cw])
 
