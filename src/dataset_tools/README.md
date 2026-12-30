@@ -123,6 +123,7 @@ print(report.dataset_shape.dataset_type, report.total_files, report.elapsed_s)
 dtools audit /path/to/stereo_dataset
 
 # 批量扫描父目录下所有序列，生成汇总 index.html + summary.csv/json
+# 各序列详报位于 <output>/sequences/<序列相对路径>/；脚本应读取 summary.json/summary.csv 的 report_html_rel
 dtools audit /path/to/datasets_parent --batch -o ./audit_reports/batch_run
 
 # 手动指定文件、SBS 布局、抽检帧号或使用 profile.yaml

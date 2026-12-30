@@ -9,6 +9,7 @@ from pathlib import Path
 import av
 import cv2
 import numpy as np
+import pytest
 import yaml
 from typer.testing import CliRunner
 
@@ -432,4 +433,89 @@ def test_real_world_nested_kalibr_json_and_frames_csv(tmp_path: Path) -> None:
     assert rep_b.timestamps.left.source == "external_file"
     assert rep_b.timestamps.left.unit == "s"
     assert rep_b.timestamps.left.jump_count == 1
+
+
+def test_batch_report_paths_avoid_collisions_under_sequences_dir(tmp_path: Path) -> None:
+    import csv
+
+    batch_root = tmp_path / "stereo_collisions"
+    batch_root.mkdir()
+    l_img, r_img = _make_textured_stereo_pair(disparity_px=16, seed=71)
+
+    seq_rels = ["run/01", "run__01", "summary.json"]
+    expected_paths: dict[str, str] = {}
+    for rel in seq_rels:
+        seq = batch_root / rel
+        seq.mkdir(parents=True)
+        _write_mp4(seq / "left.mp4", [l_img] * 6, fps=30)
+        _write_mp4(seq / "right.mp4", [r_img] * 6, fps=30)
+        (seq / "camchain.yaml").write_text(
+            yaml.safe_dump(_kalibr_radtan_yaml(baseline_m=0.11)),
+            encoding="utf-8",
+        )
+        expected_paths[f"sequences/{rel}/report.html"] = str(seq.resolve())
+
+    out_dir = tmp_path / "batch_out"
+    runner = CliRunner()
+    res = runner.invoke(app, ["audit", str(batch_root), "--batch", "-o", str(out_dir), "--strict"])
+    assert res.exit_code == 0, res.output
+
+    # Summary files remain at batch_out root
+    summary_json = out_dir / "summary.json"
+    summary_csv = out_dir / "summary.csv"
+    index_html = out_dir / "index.html"
+    assert summary_json.is_file()
+    assert summary_csv.is_file()
+    assert index_html.is_file()
+
+    payload = json.loads(summary_json.read_text(encoding="utf-8"))
+    assert payload["total_sequences"] == 3
+    assert payload["pass_count"] == 3
+    assert payload["fail_count"] == 0
+
+    json_rels = [r["report_html_rel"] for r in payload["rows"]]
+    assert sorted(json_rels) == sorted(expected_paths.keys())
+
+    with summary_csv.open("r", encoding="utf-8", newline="") as fh:
+        csv_rows = list(csv.DictReader(fh))
+    assert sorted(r["report_html_rel"] for r in csv_rows) == sorted(expected_paths.keys())
+
+    html_text = index_html.read_text(encoding="utf-8")
+    for rel_html, expected_ds_path in expected_paths.items():
+        report_html = out_dir / rel_html
+        report_json = report_html.parent / "report.json"
+        assert report_html.is_file()
+        assert report_json.is_file()
+        assert f'href="{rel_html}"' in html_text
+        rep_data = json.loads(report_json.read_text(encoding="utf-8"))
+        assert rep_data["dataset_path"] == expected_ds_path
+
+
+@pytest.mark.parametrize("kind", ["empty", "unrelated_only"])
+def test_stereo_empty_batch_cli_message_and_strict_exit(tmp_path: Path, kind: str) -> None:
+    root = tmp_path / f"stereo_empty_{kind}"
+    root.mkdir()
+    if kind == "unrelated_only":
+        (root / "notes.txt").write_text("unrelated\n", encoding="utf-8")
+        (root / ".hidden").mkdir()
+        (root / ".hidden" / "x.txt").write_text("hidden\n", encoding="utf-8")
+
+    out_dir = tmp_path / f"stereo_out_{kind}"
+    runner = CliRunner()
+    res0 = runner.invoke(app, ["audit", str(root), "--batch", "-o", str(out_dir)])
+    assert res0.exit_code == 0, res0.output
+    assert "未发现可处理的双目序列" in res0.output
+    assert (out_dir / "summary.json").is_file()
+    assert (out_dir / "summary.csv").is_file()
+    assert (out_dir / "index.html").is_file()
+    payload = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert payload["total_sequences"] == 0
+    assert payload["fail_count"] == 0
+
+    out_dir_strict = tmp_path / f"stereo_out_{kind}_strict"
+    res1 = runner.invoke(app, ["audit", str(root), "--batch", "-o", str(out_dir_strict), "--strict"])
+    assert res1.exit_code == 1, res1.output
+    assert "未发现可处理的双目序列" in res1.output
+    assert (out_dir_strict / "summary.json").is_file()
+    assert json.loads((out_dir_strict / "summary.json").read_text(encoding="utf-8"))["fail_count"] == 0
 

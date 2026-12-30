@@ -159,6 +159,66 @@ def resolve_path(path: str | Path) -> Path:
     return Path(path).expanduser().resolve()
 
 
+def _is_same_or_inside(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def validate_inspect_output_path(
+    output_json: str | Path | None,
+    protected_roots: Iterable[Path],
+) -> Path | None:
+    """Validate an inspect JSON output path against protected dataset roots."""
+    if output_json is None:
+        return None
+    raw_str = os.fspath(output_json)
+    if not raw_str or raw_str.endswith(os.sep) or (os.altsep and raw_str.endswith(os.altsep)):
+        raise ValueError(f"Output report path must be a file path, not a directory: {output_json}")
+    raw = Path(raw_str).expanduser()
+    if raw.name in ("", ".", ".."):
+        raise ValueError(f"Output report path must be a file path, not a directory: {output_json}")
+
+    raw_abs = Path(os.path.abspath(raw))
+    parent_resolved = raw.parent.resolve() / raw.name
+    full_resolved = raw.resolve()
+
+    if raw.is_dir() or full_resolved.is_dir():
+        raise ValueError(f"Output report path is a directory, not a file: {output_json}")
+
+    resolved_roots = list(dict.fromkeys(Path(r).resolve() for r in protected_roots))
+    lexical_roots = list(dict.fromkeys(Path(os.path.abspath(r)) for r in protected_roots))
+
+    for candidate, roots in (
+        (raw_abs, (*lexical_roots, *resolved_roots)),
+        (parent_resolved, resolved_roots),
+        (full_resolved, resolved_roots),
+    ):
+        for root in roots:
+            if _is_same_or_inside(candidate, root):
+                raise ValueError(
+                    f"Refusing to write inspection report inside protected dataset directory: "
+                    f"{output_json} (resolved: {candidate}, dataset: {root})"
+                )
+
+    return full_resolved
+
+
+def write_json_atomic(path: Path, payload: Any) -> None:
+    """Write JSON atomically via a same-directory temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def assert_non_destructive_paths(src: Path, dst: Path) -> None:
     _assert_disjoint(src.resolve(), dst.resolve())
 

@@ -184,6 +184,10 @@ def render_batch_terminal(batch: BatchAuditReport, console: Console | None = Non
         )
     )
 
+    if batch.total_sequences == 0:
+        con.print("[yellow]未发现可处理的双目序列。[/yellow]")
+        return
+
     t = make_table(
         None,
         ["序列", "状态", "标定 / 基线(m)", "分辨率 / 帧数(L/R)", "黑边", "时间戳 (倒退/跳帧)", "|Δy| / 正视差", "主要告警"],
