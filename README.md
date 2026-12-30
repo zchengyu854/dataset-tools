@@ -14,6 +14,7 @@
 
 - **基础功能 · 通用原始数据基础检测（`dtools inspect`）**：面向任意单文件、单目录或嵌套目录，仅读元数据、文件头与首/中/尾抽样，秒级分类列举全部原始数据信息（视频、图像/深度图、Parquet/CSV/Excel、JSON/JSONL/YAML/XML/文本、NumPy、标定、时间戳及其他未解析文件），自动识别数据集形态并推荐下一步专项分析命令。
 - **后续分析 · 双目视觉数据集体检（`dtools audit`）**：目录清单、相机标定与基线解析、左右视频与黑边检测、时间戳同步分析、原图/校正图肉眼对比与自包含交互式 HTML 报告。
+- **后续分析 · 3D 点投影审计（`dtools check-projection`）**：将左相机坐标系下的 3D 点分别投影到原始左图和校正后的左图，可在校正后裁剪，并与两张图各自的标注比较像素误差，输出逐点 CSV、校正图和叠图。
 - **后续分析 · LeRobot 校验（`dtools lerobot inspect`）**：对 **v2.1 / v3.0** 做统一校验（默认抽检 3 条，支持 `--all` 全量校验与 `--batch` 批量模式）。全量核对 fps、必需字段声明、空/过短 episode、空任务文本与非法任务类型、stats 的 std=0 与 count、v3 索引连续性；抽检核对多维特征 shape/dtype、null/NaN/Inf、索引与 timestamp 必需列是否存在、索引列的 null/类型/连续性、时间戳与 fps 对齐、动作冻结/空闲/死通道/饱和/尖峰、stats 与实值是否一致、视频 fps/编码，并同时识别 `info` 与官方 `video_info`。`--all` 时还会检查数值轨迹重复的 episode（仅比较 action/observation 数值，不比较视频），并校验 `meta/stats.json` 的结构、count 与全量实值。此外会检查未引用文件、占位任务文本、splits、特征 names、stats 分位数、视频帧时间、动作与状态错位，以及按数据集校准的信号异常和近似重复轨迹；`--decode` 可抽样检查画面内容，`--profile` 可配置物理范围、夹爪和跟踪通道。报告会列出未执行的检查及原因。
 - **非数据分析 · LeRobot 转换（`dtools lerobot convert`）**：纯原生实现标准 LeRobot **v2.1 ↔ v3.0** 双向转换（内置 PyAV 智能关键帧流拷贝 / 拼接 / 帧精确重编码，支持 AV1 与 H.264，无需 `lerobot` 或系统 `ffmpeg`）。转换时检查全部 episode 的必需字段与索引列，异常即中止。
 
@@ -28,7 +29,7 @@ dataset-tools/
 │   ├── cli.py                       # Typer CLI 入口（dtools）
 │   ├── basic/                       # 基础功能：通用原始数据集基础内容检测（dtools inspect）
 │   ├── analysis/
-│   │   ├── stereo/                  # 后续数据分析：双目体检（清单、标定、视频、时间戳、校正 QA）
+│   │   ├── stereo/                  # 后续数据分析：双目体检（清单、标定、视频、时间戳、校正 QA、投影审计）
 │   │   └── lerobot/                 # 后续数据分析：LeRobot v2.1 / v3.0 校验
 │   ├── convert/
 │   │   └── lerobot/                 # 非数据分析：LeRobot v2.1 <-> v3.0 格式转换
@@ -38,6 +39,7 @@ dataset-tools/
 └── tests/
     ├── test_raw_inspect.py          # 通用基础内容检测端到端测试
     ├── test_stereo_audit.py         # 双目体检端到端测试
+    ├── test_projection.py           # 3D 点投影审计测试
     ├── test_lerobot.py              # LeRobot 转换与校验端到端测试
     ├── test_lerobot_v21_convert.py  # LeRobot v2.1 → v3.0 转换与事务发布测试
     ├── test_lerobot_acceptance.py   # LeRobot 校验正确性与转换安全回归测试
@@ -68,6 +70,9 @@ dtools inspect /path/to/any_dataset -v
 
 # 后续数据分析：双目数据集体检
 dtools audit /path/to/stereo_dataset
+
+# 后续数据分析：3D 点投影审计
+dtools check-projection left.png --calib calib.yaml --points points.csv
 
 # 后续数据分析：LeRobot v2.1 / v3.0 校验
 dtools lerobot inspect /path/to/dataset_v21

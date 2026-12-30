@@ -45,13 +45,14 @@ def _to_opencv_extrinsics(calib: CalibrationReport) -> tuple[np.ndarray, np.ndar
     return R, t
 
 
-def _build_rectify_maps(
+def _stereo_rectify(
     calib: CalibrationReport,
     img_size: tuple[int, int],
     R_rl: np.ndarray,
     t_rl: np.ndarray,
     alpha: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float | None]:
+) -> tuple[np.ndarray, ...]:
+    """Return (K1, D1, K2, D2, R1, R2, P1, P2) for the OpenCV rectification backends."""
     assert calib.left is not None and calib.right is not None
     K1 = np.asarray(calib.left.K, dtype=np.float64).reshape(3, 3)
     K2 = np.asarray(calib.right.K, dtype=np.float64).reshape(3, 3)
@@ -76,9 +77,7 @@ def _build_rectify_maps(
             flags=cv2.CALIB_ZERO_DISPARITY,
             alpha=alpha,
         )
-        m1_l, m2_l = cv2.initUndistortRectifyMap(K1, D1, R1, P1, (w, h), cv2.CV_32FC1)
-        m1_r, m2_r = cv2.initUndistortRectifyMap(K2, D2, R2, P2, (w, h), cv2.CV_32FC1)
-        return m1_l, m2_l, m1_r, m2_r, float(P2[0, 3])
+        return K1, D1, K2, D2, R1, R2, P1, P2
 
     if backend == "opencv_fisheye":
         d1_4 = np.zeros((4, 1), dtype=np.float64)
@@ -98,8 +97,35 @@ def _build_rectify_maps(
             balance=alpha,
             fov_scale=1.0,
         )
-        m1_l, m2_l = cv2.fisheye.initUndistortRectifyMap(K1, d1_4, R1, P1, (w, h), cv2.CV_32FC1)
-        m1_r, m2_r = cv2.fisheye.initUndistortRectifyMap(K2, d2_4, R2, P2, (w, h), cv2.CV_32FC1)
+        return K1, d1_4, K2, d2_4, R1, R2, P1, P2
+
+    raise RuntimeError(f"Unsupported rectification backend: {backend}")
+
+
+def _rectify_map(
+    backend: str | None, K: np.ndarray, D: np.ndarray, R: np.ndarray, P: np.ndarray,
+    img_size: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray]:
+    build = (
+        cv2.fisheye.initUndistortRectifyMap if backend == "opencv_fisheye"
+        else cv2.initUndistortRectifyMap
+    )
+    return build(K, D, R, P, img_size, cv2.CV_32FC1)
+
+
+def _build_rectify_maps(
+    calib: CalibrationReport,
+    img_size: tuple[int, int],
+    R_rl: np.ndarray,
+    t_rl: np.ndarray,
+    alpha: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float | None]:
+    w, h = img_size
+    backend = calib.rectify_backend
+    if backend in {"opencv_pinhole", "opencv_fisheye"}:
+        K1, D1, K2, D2, R1, R2, P1, P2 = _stereo_rectify(calib, (w, h), R_rl, t_rl, alpha)
+        m1_l, m2_l = _rectify_map(backend, K1, D1, R1, P1, (w, h))
+        m1_r, m2_r = _rectify_map(backend, K2, D2, R2, P2, (w, h))
         return m1_l, m2_l, m1_r, m2_r, float(P2[0, 3])
 
     if backend and backend.startswith("plugin:"):

@@ -7,7 +7,7 @@
 | 分类 | 目录 | 对应命令 |
 | --- | --- | --- |
 | 基础功能 | `basic/` | `dtools inspect` |
-| 后续数据分析 | `analysis/stereo/` | `dtools audit` |
+| 后续数据分析 | `analysis/stereo/` | `dtools audit`、`dtools check-projection` |
 | 后续数据分析 | `analysis/lerobot/` | `dtools lerobot inspect` |
 | 非数据分析 · 转换 | `convert/lerobot/` | `dtools lerobot convert` |
 | 非数据分析 · 报告 | `report/` | 各命令的终端 / HTML / JSON 输出 |
@@ -22,6 +22,7 @@
 | --- | --- | --- |
 | `dtools inspect` | 基础功能 | 秒级扫描任意文件/目录，仅读文件头与少量抽样，分类列举全部原始数据信息与参数，识别形态并推荐下一步命令 |
 | `dtools audit` | 后续数据分析 | 双目视觉数据集 5 维体检（清单、标定/基线、视频/黑边、时间戳同步、原图 vs 校正图交互式 HTML 报告） |
+| `dtools check-projection` | 后续数据分析 | 将左相机坐标系下的 3D 点投影到原图和校正图，并与标注比较 |
 | `dtools lerobot inspect` | 后续数据分析 | LeRobot **v2.1 / v3.0** 统一体检与校验（默认抽检首/中/尾 3 条，`--all` 支持全量校验） |
 | `dtools lerobot convert` | 非数据分析 · 转换 | LeRobot 格式转换（支持标准 **v2.1 ↔ v3.0**，内置 PyAV 智能视频切分/拼接，非破坏性输出与批量转换） |
 | `dtools version` | 工具信息 | 查看当前工具版本 |
@@ -152,6 +153,21 @@ from dataset_tools import audit_dataset, audit_batch
 report = audit_dataset("/path/to/stereo_dataset")
 print(report.overall_status, report.calibration.baseline_m)
 ```
+
+### 3D 点投影审计：`dtools check-projection`
+
+```bash
+dtools check-projection left.png --calib calib.yaml --points points.csv \
+  --raw-labels raw.csv --rect-labels rect.csv \
+  --crop 20,10,251,181 --threshold 2 -o ./projection_out
+```
+
+- `points.csv` 为左相机坐标系下的 `id,x,y,z`。可选的 `--raw-labels` 和 `--rect-labels` 为 `id,u,v`，分别对应原图和裁剪后的最终校正图。
+- 支持 `pinhole` 搭配 `none`、`zero`、`radtan`、`rational_polynomial`，以及 `fisheye+equidistant`。校正使用 `alpha=0` 或 `balance=0`。鱼眼只投影前半球。
+- 左右目标定分辨率必须相同，原图分辨率必须与左目标定一致。标定需满足正焦距、零斜切和有效旋转矩阵 `R`。`--crop` 是校正后的裁剪矩形 `x0,y0,width,height`，默认使用完整画布。
+- `projection.csv` 分别记录原图 `raw_*`、裁剪前校正图 `rect_*` 和裁剪后 `crop_*` 的坐标与状态。偏移为计算值减标注值，误差大于 `--threshold` 时记为 `exceeded`，缺少标注时记为 `偏移未验证`。
+- 同时输出 `rectified.png`、`raw_overlay.png` 和 `rectified_overlay.png`。输出文件已存在时会停止，可更换目录或加 `--overwrite`。
+- 发布期间会在输出目录创建 `.projection.lock`，同一目录的其他 `check-projection` 调用会立即报占用。若进程被强制终止，锁会保留。请先用 `pgrep -af 'check-projection|check_projection'` 并核对调用该 API 的脚本，确认没有相关进程在运行，再检查输出目录中 `.projection-*/backup/` 是否留有旧报告并按需恢复，最后删除 `.projection.lock`。
 
 ---
 

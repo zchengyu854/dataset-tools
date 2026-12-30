@@ -7,6 +7,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from dataset_tools.analysis.stereo.models import AuditReport, BatchAuditReport, Severity
+from dataset_tools.analysis.stereo.projection import ProjectionResult
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -245,3 +246,21 @@ def render_batch_terminal(batch: BatchAuditReport, console: Console | None = Non
             r.findings_summary,
         )
     con.print(t)
+
+
+def render_projection_result(result: ProjectionResult, console: Console | None = None) -> None:
+    con = console or Console()
+    table = Table(title=f"投影检查（{len(result.rows)} 个点）", header_style="bold cyan")
+    table.add_column("阶段")
+    table.add_column("状态统计")
+    for label, column in (
+        ("原图", "raw_status"),
+        ("校正后裁剪前", "rect_status"),
+        ("裁剪后", "crop_status"),
+        ("原图偏移", "raw_offset_status"),
+        ("最终校正图偏移", "crop_offset_status"),
+    ):
+        counts = result.counts(column)
+        table.add_row(label, ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())) or "-")
+    con.print(table)
+    con.print(f"输出目录: {result.output_dir}", markup=False)

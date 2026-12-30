@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from dataset_tools.common.findings import Finding, Findings, Severity
 
@@ -68,6 +68,7 @@ class CameraIntrinsics(BaseModel):
     distortion_param_count: int
     total_param_count: int
     extra_params: dict[str, Any] = Field(default_factory=dict)
+    _raw_K: list[list[float]] | None = PrivateAttr(default=None)
 
 
 class CalibrationReport(BaseModel):

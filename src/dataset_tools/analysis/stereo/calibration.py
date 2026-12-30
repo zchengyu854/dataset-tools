@@ -85,6 +85,27 @@ def _as_vec(val: Any) -> list[float]:
     return [float(x) for x in arr]
 
 
+def _parse_resolution(value: Any, field: str) -> tuple[int, int]:
+    error = ValueError(f"{field} 必须是两个正整数，收到 {value!r}")
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise error
+    dims = []
+    for item in value:
+        if isinstance(item, bool):
+            raise error
+        if isinstance(item, str):
+            try:
+                item = int(item)
+            except ValueError:
+                raise error from None
+        elif isinstance(item, float) and item.is_integer():
+            item = int(item)
+        if not isinstance(item, int) or item <= 0:
+            raise error
+        dims.append(item)
+    return dims[0], dims[1]
+
+
 def _intrinsics_from_list(
     name: str,
     camera_model: str,
@@ -95,6 +116,7 @@ def _intrinsics_from_list(
 ) -> CameraIntrinsics:
     cm, dm = _normalize_models(camera_model, distortion_model)
     extra: dict[str, Any] = {}
+    raw_K: list[list[float]] | None = None
     if cm == "double_sphere" and len(intrinsics) >= 6:
         # Kalibr double sphere order: [xi, alpha, fx, fy, cx, cy]
         extra["xi"] = float(intrinsics[0])
@@ -114,6 +136,7 @@ def _intrinsics_from_list(
         k_count = 5
     elif len(intrinsics) == 9:
         mat = np.asarray(intrinsics, dtype=float).reshape(3, 3)
+        raw_K = mat.tolist()
         fx, fy, cx, cy = float(mat[0, 0]), float(mat[1, 1]), float(mat[0, 2]), float(mat[1, 2])
         k_count = 4
     elif len(intrinsics) >= 4:
@@ -124,7 +147,7 @@ def _intrinsics_from_list(
 
     K = [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]]
     D = [float(x) for x in distortion]
-    return CameraIntrinsics(
+    cam = CameraIntrinsics(
         name=name,
         camera_model=cm,
         distortion_model=dm,
@@ -137,6 +160,8 @@ def _intrinsics_from_list(
         total_param_count=k_count + len(D),
         extra_params=extra,
     )
+    cam._raw_K = raw_K
+    return cam
 
 
 def _compute_baseline(
@@ -165,8 +190,8 @@ def _parse_kalibr_camchain(data: dict[str, Any], config: AuditConfig) -> Calibra
     cam0 = data["cam0"]
     cam1 = data["cam1"]
 
-    res0 = tuple(int(x) for x in cam0["resolution"])
-    res1 = tuple(int(x) for x in cam1["resolution"])
+    res0 = _parse_resolution(cam0["resolution"], "cam0.resolution")
+    res1 = _parse_resolution(cam1["resolution"], "cam1.resolution")
     left = _intrinsics_from_list(
         "cam0",
         cam0.get("camera_model", "pinhole"),
@@ -240,13 +265,15 @@ def _parse_camera_dict(
     cm = _get_first(cam, ["camera_model", "model", "projection_model"], fallback_cm or "pinhole")
     dm = _get_first(cam, ["distortion_model", "dist_model"], fallback_dm or "radtan")
 
-    res_val = _get_first(cam, ["resolution", "image_size", "size"])
-    if res_val is not None:
-        res = (int(res_val[0]), int(res_val[1]))
+    res_key = next((k for k in ("resolution", "image_size", "size") if cam.get(k) is not None), None)
+    if res_key is not None:
+        res = _parse_resolution(cam[res_key], f"{name}.{res_key}")
     elif "width" in cam and "height" in cam:
-        res = (int(cam["width"]), int(cam["height"]))
+        res = _parse_resolution([cam["width"], cam["height"]], f"{name}.width/height")
     elif "image_width" in cam and "image_height" in cam:
-        res = (int(cam["image_width"]), int(cam["image_height"]))
+        res = _parse_resolution(
+            [cam["image_width"], cam["image_height"]], f"{name}.image_width/image_height"
+        )
     elif fallback_res is not None:
         res = fallback_res
     else:
@@ -300,14 +327,16 @@ def _parse_generic_mapping(
 
     global_cm = _get_first(data, ["camera_model", "model"])
     global_dm = _get_first(data, ["distortion_model", "dist_model"])
-    res_val = _get_first(data, ["resolution", "image_size"])
+    res_key = next((k for k in ("resolution", "image_size") if data.get(k) is not None), None)
     fallback_res: tuple[int, int] | None = None
-    if res_val is not None:
-        fallback_res = (int(res_val[0]), int(res_val[1]))
+    if res_key is not None:
+        fallback_res = _parse_resolution(data[res_key], res_key)
     elif "image_width" in data and "image_height" in data:
-        fallback_res = (int(data["image_width"]), int(data["image_height"]))
+        fallback_res = _parse_resolution(
+            [data["image_width"], data["image_height"]], "image_width/image_height"
+        )
     elif "width" in data and "height" in data:
-        fallback_res = (int(data["width"]), int(data["height"]))
+        fallback_res = _parse_resolution([data["width"], data["height"]], "width/height")
 
     # Nested left/right schema
     left_dict = _get_first(data, [left_key, "left", "cam_left", "camera_left", "cam0"])

@@ -5,14 +5,17 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated, Literal
 
+import cv2
 import typer
 import yaml
 from rich.console import Console
+from rich.markup import escape
 
 from dataset_tools.analysis.lerobot.inspect import inspect_lerobot_dataset
 from dataset_tools.analysis.lerobot.pipeline import inspect_lerobot_batch
 from dataset_tools.analysis.stereo.config import AuditConfig, DatasetProfile
 from dataset_tools.analysis.stereo.pipeline import audit_batch, audit_dataset
+from dataset_tools.analysis.stereo.projection import check_projection, parse_crop
 from dataset_tools.basic import (
     RawInspectConfig,
     inspect_raw_dataset,
@@ -35,7 +38,11 @@ from dataset_tools.report.lerobot import (
     render_convert_report,
     render_inspect_report,
 )
-from dataset_tools.report.stereo.terminal import render_batch_terminal, render_terminal_report
+from dataset_tools.report.stereo.terminal import (
+    render_batch_terminal,
+    render_projection_result,
+    render_terminal_report,
+)
 
 app = typer.Typer(
     name="dtools",
@@ -155,6 +162,52 @@ def audit_cmd(
     render_terminal_report(report, console=console)
     if strict and report.overall_status == Severity.FAIL:
         raise typer.Exit(code=1)
+
+
+@app.command("check-projection")
+def check_projection_cmd(
+    image: Annotated[Path, typer.Argument(exists=True, dir_okay=False, help="单帧原始左图")],
+    calib: Annotated[Path, typer.Option("--calib", exists=True, dir_okay=False, help="双目标定文件")],
+    points: Annotated[
+        Path, typer.Option("--points", exists=True, dir_okay=False, help="左相机坐标系 3D 点表 id,x,y,z")
+    ],
+    raw_labels: Annotated[
+        Path | None,
+        typer.Option("--raw-labels", exists=True, dir_okay=False, help="原图标注表 id,u,v"),
+    ] = None,
+    rect_labels: Annotated[
+        Path | None,
+        typer.Option("--rect-labels", exists=True, dir_okay=False, help="最终校正图标注表 id,u,v"),
+    ] = None,
+    crop: Annotated[
+        str | None, typer.Option("--crop", help="校正后裁剪 x0,y0,width,height（默认完整画布）")
+    ] = None,
+    threshold: Annotated[
+        float | None, typer.Option("--threshold", help="像素误差阈值，误差大于该值记为超差")
+    ] = None,
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="输出目录（默认 ./audit_reports/<图像名>_projection）"),
+    ] = None,
+    overwrite: Annotated[bool, typer.Option("--overwrite", help="覆盖本命令已有的输出文件")] = False,
+    extrinsics: Annotated[
+        Literal["auto", "T_rl", "T_lr"], typer.Option("--extrinsics", help="外参变换方向约定")
+    ] = "auto",
+) -> None:
+    """将左相机坐标系下的 3D 点投影到原图和校正图，并与标注比较。"""
+    out = output or Path("audit_reports") / f"{image.stem}_projection"
+    try:
+        result = check_projection(
+            image, calib, points, out,
+            raw_labels=raw_labels, rect_labels=rect_labels,
+            crop=parse_crop(crop) if crop is not None else None,
+            threshold=threshold, overwrite=overwrite,
+            config=AuditConfig(extrinsics_convention=extrinsics),
+        )
+    except (OSError, ValueError, RuntimeError, cv2.error) as exc:
+        console.print(f"[bold red]投影检查失败:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+    render_projection_result(result, console=console)
 
 
 lerobot_app = typer.Typer(
